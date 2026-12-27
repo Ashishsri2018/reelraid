@@ -60,6 +60,7 @@ Copy `.env.example` to `.env` and edit. Real environment variables take preceden
 | `DETAIL_TTL_HOURS` | `168` | Refresh interval for TMDB title details |
 | `SEASON_TTL_HOURS` | `168` | Refresh interval for TMDB season data |
 | `SEED_DEMO` | `true` | Seed the bundled demo catalog (`false` to skip) |
+| `SEED_EMBED_PROVIDERS` | `true` | Seed the 12 free embed providers once per database (`false` to skip) |
 | `PROXY_TOKEN_TTL_HOURS` | `24` | Lifetime of signed proxy URLs |
 | `PROXY_CONNECT_TIMEOUT_MS` | `20000` | Upstream connect timeout in the proxy |
 | `PROXY_ALLOW_HOSTS` | — | Comma-separated extra hostnames allowed for cross-site nested HLS resources |
@@ -77,6 +78,25 @@ If `SECRET` is left unset, changing `data/secret.key` invalidates outstanding pr
 ## Providers
 
 The built-in provider is `demo` ("Open Library"); it cannot be deleted or change kind, only disabled or reprioritized. Admins add providers on `/admin` → Providers.
+
+**Seeded free embed providers** (`SEED_EMBED_PROVIDERS=true`, default): on first boot of a database, 12 free no-key third-party embed players are inserted as ordinary editable `embed` rows (`builtin=0`). Each was opened in headless Chrome from a localhost iframe against TMDB movie 550 / series 1399 S1E1, and the top five were re-checked on movie 693134. Priority follows test order (lower first):
+
+| id | name | priority | movie URL | series URL | notes |
+|---|---|---|---|---|---|
+| `vidfast` | VidFast | 10 | `https://vidfast.vc/movie/{tmdb}` | `https://vidfast.vc/tv/{tmdb}/{season}/{episode}` | HLS, plays |
+| `vidnest` | VidNest | 20 | `https://vidnest.fun/movie/{tmdb}` | `https://vidnest.fun/tv/{tmdb}/{season}/{episode}` | HLS, plays |
+| `vidrift` | VidRift | 30 | `https://embed.vidrift.net/embed/movie/{tmdb}` | `https://embed.vidrift.net/embed/tv/{tmdb}/{season}/{episode}` | MP4/HLS, plays |
+| `vidcine` | VidCine | 40 | `https://player.vidcine.net/embed/movie/{tmdb}` | `https://player.vidcine.net/embed/tv/{tmdb}/{season}/{episode}` | HLS, plays |
+| `cinezo` | Cinezo | 50 | `https://player.cinezo.live/embed/movie/{tmdb}` | `https://player.cinezo.live/embed/tv/{tmdb}/{season}/{episode}` | HLS, plays |
+| `vidcore` | VidCore | 60 | `https://vidcore.org/embed/movie/{tmdb}` | `https://vidcore.org/embed/tv/{tmdb}/{season}/{episode}` | loads streams |
+| `vidy` | Vidy | 70 | `https://vidy.st/movie/{tmdb}` | `https://vidy.st/tv/{tmdb}/{season}/{episode}` | loads 1080p HLS |
+| `videm` | Videm | 80 | `https://videm.cc/embed/movie/{tmdb}` | `https://videm.cc/embed/tv/{tmdb}/{season}/{episode}` | autoplays HLS |
+| `vidbolt` | VidBolt | 90 | `https://vidbolt.xyz/movie/{tmdb}` | `https://vidbolt.xyz/tv/{tmdb}/{season}/{episode}` | plays after click |
+| `vidsrc` | VidSrc | 100 | `https://vidsrc.sh/embed/movie/{tmdb}` | `https://vidsrc.sh/embed/tv/{tmdb}/{season}/{episode}` | player loads; shows ads |
+| `vidlink` | VidLink | 110 | `https://vidlink.pro/movie/{tmdb}` | `https://vidlink.pro/tv/{tmdb}/{season}/{episode}` | player loads; some sources H.265/HEVC |
+| `2embed` | 2Embed | 120 | `https://www.2embed.cc/embed/{tmdb}` | `https://www.2embed.cc/embedtv/{tmdb}&s={season}&e={episode}` | player loads; expect play/ad click |
+
+Seeding is once per database: a meta marker (`default_embed_providers_v1`) records that it ran, so disabling, editing, or deleting any seeded provider in Admin → Providers sticks across restarts. Seeded rows only resolve on titles with a TMDB id, so the built-in demo titles still show only their direct streams. Set `SEED_EMBED_PROVIDERS=false` to skip seeding on a fresh database.
 
 | | `direct` | `embed` |
 |---|---|---|
@@ -174,11 +194,12 @@ The front end is a no-build vanilla JS SPA (`public/js/{app,api,ui,views,player,
 npm test
 ```
 
-Node's built-in test runner (`node:test`) with three suites:
+Node's built-in test runner (`node:test`) with four suites:
 
 - `tests/proxy.test.mjs` — SSRF address classification, URL rejection, token sign/verify/tamper/expiry, HLS manifest rewriting, MP4 Range/HEAD passthrough, redirect handling, HLS master→variant→key/init/segment chain, bad manifests. Uses a public IP literal and a stubbed `fetch`; no external network.
 - `tests/api.test.mjs` — spawns the real server with a temp `DATA_DIR` and TMDB disabled: headers/CSP/SPA fallback/assets, art, home, browse, search, detail/seasons, sources (decode and verify signed tokens), watchlist isolation, progress, reports, validation.
-- `tests/admin.test.mjs` — admin auth on every route, overview counters, provider validation, draft template testing (embed + direct against a local HTML server), provider CRUD, built-in provider rules, disabling the demo provider, reports, TMDB-not-configured errors.
+- `tests/admin.test.mjs` — admin auth on every route, overview counters, provider validation, draft template testing (embed + direct against a local HTML server), provider CRUD, seeded provider list/order, built-in provider rules, disabling the demo provider, reports, TMDB-not-configured errors.
+- `tests/providers.test.mjs` — seeded embed resolution: priority order, movie URLs, series season/episode substitution (including 2Embed's `embedtv/&s=&e=` form), delete/disable stickiness across re-seeding, custom provider ordering, demo direct sources.
 
 ## Docker
 
@@ -222,4 +243,4 @@ tests/            helpers.mjs + *.test.mjs
 - Streams are verified at the moment they are listed, not at the moment the browser plays them; upstream URLs can still die or be geo-blocked later. If a source fails in the player, report it and an admin can disable or replace the provider.
 - Watchlist and progress are per-browser-cookie. Clearing cookies resets them; there are no user accounts.
 - Demo stream availability depends on archive.org and unified-streaming.com staying up.
-- Embed providers are an admin-supplied escape hatch: their pages execute third-party scripts inside an iframe and cannot be checked by the server.
+- Embed providers (the seeded free players and any admin-added ones) execute third-party scripts inside an iframe and cannot be checked by the server. Some seeded players show ads; disable any that misbehave in Admin → Providers (the seed marker keeps them disabled). Free embed domains move and die often — update the template in Admin or disable the row when one breaks.
