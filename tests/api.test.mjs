@@ -352,7 +352,9 @@ test('movie sources are signed proxy URLs for verified demo streams', async () =
   assert.equal(res.json.type, 'movie');
   assert.equal(res.json.season, null);
   assert.equal(res.json.episode, null);
-  assert.deepEqual(res.json.skipped, []);
+  // Demo titles carry no TMDB id, so every seeded embed provider reports why it was skipped.
+  assert.equal(res.json.skipped.length, 12);
+  assert.ok(res.json.skipped.every((s) => s.reason === 'needs a TMDB id' && s.providerId !== 'demo'));
   assert.equal(res.json.sources.length, 2);
 
   const [hd, sd] = res.json.sources;
@@ -418,7 +420,7 @@ test('series sources require season and episode and resolve per episode', async 
   const epNone = await s.get('/api/titles/pioneer-one-2011/sources?season=1&episode=99');
   assert.equal(epNone.status, 200);
   assert.deepEqual(epNone.json.sources, []);
-  assert.deepEqual(epNone.json.skipped, []);
+  assert.ok(epNone.json.skipped.every((x) => x.reason === 'needs a TMDB id'));
 
   const llm = await s.get('/api/titles/caminandes-2013/sources?season=1&episode=3');
   assert.equal(llm.status, 200);

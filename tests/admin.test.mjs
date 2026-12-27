@@ -95,7 +95,7 @@ test('overview reports catalog, provider, report and client counters', async () 
   assert.equal(typeof res.json.ffprobe, 'boolean');
   assert.equal(res.json.adminTokenFromEnv, true);
   assert.deepEqual(res.json.catalog, { total: 10, movies: 8, series: 2, demo: 10, tmdb: 0, episodes: 5 });
-  assert.deepEqual(res.json.providers, { total: 1, enabled: 1, direct: 0, embed: 0 });
+  assert.deepEqual(res.json.providers, { total: 13, enabled: 13, direct: 0, embed: 12 });
   assert.equal(res.json.reportsOpen, 0);
   assert.equal(res.json.watchlistEntries, 0);
   assert.equal(res.json.progressEntries, 0);
@@ -103,7 +103,7 @@ test('overview reports catalog, provider, report and client counters', async () 
 
   const list = await admin.get('/api/admin/providers');
   assert.equal(list.status, 200);
-  assert.equal(list.json.providers.length, 1);
+  assert.equal(list.json.providers.length, 13);
   const demo = list.json.providers[0];
   assert.equal(demo.id, 'demo');
   assert.equal(demo.name, 'Open Library');
@@ -115,6 +115,32 @@ test('overview reports catalog, provider, report and client counters', async () 
   assert.equal(demo.seriesUrl, '');
   assert.deepEqual(demo.headers, {});
   assert.ok(demo.note.length > 0);
+
+  const seeded = list.json.providers.slice(1);
+  assert.deepEqual(
+    seeded.map((p) => [p.id, p.kind, p.enabled, p.builtin, p.priority]),
+    [
+      ['vidfast', 'embed', true, false, 10],
+      ['vidnest', 'embed', true, false, 20],
+      ['vidrift', 'embed', true, false, 30],
+      ['vidcine', 'embed', true, false, 40],
+      ['cinezo', 'embed', true, false, 50],
+      ['vidcore', 'embed', true, false, 60],
+      ['vidy', 'embed', true, false, 70],
+      ['videm', 'embed', true, false, 80],
+      ['vidbolt', 'embed', true, false, 90],
+      ['vidsrc', 'embed', true, false, 100],
+      ['vidlink', 'embed', true, false, 110],
+      ['2embed', 'embed', true, false, 120],
+    ],
+  );
+  for (const p of seeded) {
+    assert.match(p.movieUrl, /\{tmdb\}/);
+    assert.match(p.seriesUrl, /\{tmdb\}/);
+    assert.match(p.seriesUrl, /\{season\}/);
+    assert.match(p.seriesUrl, /\{episode\}/);
+    assert.ok(p.note.length > 0);
+  }
 });
 
 /* ------------------------------------------------------------------ */
@@ -225,9 +251,11 @@ test('embed providers can be added, updated in place and deleted with sanitized 
   assert.equal(p.builtin, false);
 
   let list = await admin.get('/api/admin/providers');
-  assert.deepEqual(list.json.providers.map((x) => x.id), ['demo', 'my-embeds']);
+  assert.equal(list.json.providers.length, 14);
+  assert.equal(list.json.providers[0].id, 'demo');
+  assert.equal(list.json.providers.filter((x) => x.id === 'my-embeds').length, 1);
   let overview = await admin.get('/api/admin/overview');
-  assert.deepEqual(overview.json.providers, { total: 2, enabled: 2, direct: 0, embed: 1 });
+  assert.deepEqual(overview.json.providers, { total: 14, enabled: 14, direct: 0, embed: 13 });
 
   // Unknown provider in a test call is a 404.
   const unknownTest = await admin.post('/api/admin/providers/nope/test');
@@ -269,7 +297,7 @@ test('embed providers can be added, updated in place and deleted with sanitized 
   list = await admin.get('/api/admin/providers');
   assert.equal(list.json.providers.filter((x) => x.id === 'my-embeds').length, 1);
   overview = await admin.get('/api/admin/overview');
-  assert.deepEqual(overview.json.providers, { total: 2, enabled: 1, direct: 0, embed: 1 });
+  assert.deepEqual(overview.json.providers, { total: 14, enabled: 13, direct: 0, embed: 13 });
 
   // Updating with a partial body keeps the existing fields it did not mention.
   const partial = await admin.post('/api/admin/providers', { id: 'my-embeds', enabled: true });
@@ -281,7 +309,7 @@ test('embed providers can be added, updated in place and deleted with sanitized 
   // Validation failures never persist anything.
   const bad = await admin.post('/api/admin/providers', { name: 'Bad', kind: 'embed', movieUrl: 'not-a-url' });
   assert.equal(bad.status, 400);
-  assert.equal((await admin.get('/api/admin/providers')).json.providers.length, 2);
+  assert.equal((await admin.get('/api/admin/providers')).json.providers.length, 14);
 
   const removed = await admin.del('/api/admin/providers/my-embeds');
   assert.equal(removed.status, 200);
@@ -292,7 +320,7 @@ test('embed providers can be added, updated in place and deleted with sanitized 
   assert.equal(gone.json.error.message, 'Provider not found.');
 
   overview = await admin.get('/api/admin/overview');
-  assert.deepEqual(overview.json.providers, { total: 1, enabled: 1, direct: 0, embed: 0 });
+  assert.deepEqual(overview.json.providers, { total: 13, enabled: 13, direct: 0, embed: 12 });
 });
 
 /* ------------------------------------------------------------------ */
@@ -340,10 +368,15 @@ test('built-in demo provider cannot be deleted or change kind, can be disabled a
   const off = await pub.get('/api/titles/sintel-2010/sources');
   assert.equal(off.status, 200);
   assert.deepEqual(off.json.sources, []);
-  assert.deepEqual(off.json.skipped, [{ providerId: 'template-only', reason: 'needs a TMDB id' }]);
+  assert.equal(off.json.skipped.length, 13);
+  assert.deepEqual(off.json.skipped.find((s) => s.providerId === 'template-only'), {
+    providerId: 'template-only',
+    reason: 'needs a TMDB id',
+  });
+  assert.ok(off.json.skipped.filter((s) => s.providerId !== 'template-only').every((s) => s.reason === 'needs a TMDB id'));
 
   const overview = await admin.get('/api/admin/overview');
-  assert.deepEqual(overview.json.providers, { total: 2, enabled: 1, direct: 0, embed: 1 });
+  assert.deepEqual(overview.json.providers, { total: 14, enabled: 13, direct: 0, embed: 13 });
 
   // Re-enable and clean up the extra provider.
   const enabled = await admin.post('/api/admin/providers', { id: 'demo', enabled: true, priority: 1 });
@@ -353,7 +386,7 @@ test('built-in demo provider cannot be deleted or change kind, can be disabled a
 
   const after = await pub.get('/api/titles/sintel-2010/sources');
   assert.equal(after.json.sources.length, 2);
-  assert.deepEqual(after.json.skipped, []);
+  assert.ok(after.json.skipped.every((s) => s.reason === 'needs a TMDB id' && s.providerId !== 'demo'));
 });
 
 /* ------------------------------------------------------------------ */
