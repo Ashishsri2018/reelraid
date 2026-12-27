@@ -1,0 +1,865 @@
+import { h, icon, fmtTime, toast } from './ui.js';
+
+/**
+ * Custom video player: MP4/WebM through <video>, HLS through hls.js (or native HLS),
+ * optional embed iframes, automatic failover across sources, resume, progress reports,
+ * keyboard shortcuts, Picture-in-Picture and fullscreen.
+ */
+export function createPlayer({
+  mount,
+  sources,
+  poster = '',
+  startAt = 0,
+  next = null, // { label: 'S1 E2 · Name', onPlay: fn }
+  onProgress = null, // (position, duration, {final}) => void
+  onSourceChange = null, // (index, source) => void
+  onAllFailed = null, // (failures) => void
+  onEnded = null, // () => void
+}) {
+  const ac = new AbortController();
+  const sig = { signal: ac.signal };
+
+  let currentIndex = -1;
+  let currentSource = null;
+  let mode = 'video';
+  let hls = null;
+  let hlsStarted = false;
+  let hlsNetworkRetries = 0;
+  let hlsMediaRetries = 0;
+  let autoplayTried = false;
+  let resumePoint = Number(startAt) || 0;
+  let loadResume = resumePoint;
+  let loadSeekDone = false;
+  let scrubbing = false;
+  let lastSentAt = 0;
+  let sentFinal = false;
+  let idleTimer = null;
+  let resumeTimer = null;
+  let countdownTimer = null;
+  let countdownLeft = 0;
+  let navigated = false;
+  let destroyed = false;
+  const failed = new Set();
+
+  /* ------------------------------- DOM ------------------------------- */
+
+  const video = h('video', {
+    class: 'player-video',
+    playsinline: true,
+    preload: 'metadata',
+    poster,
+    'aria-label': 'Video player',
+  });
+  const iframe = h('iframe', {
+    class: 'player-embed hidden',
+    allow: 'autoplay; fullscreen; encrypted-media; picture-in-picture',
+    allowfullscreen: true,
+    title: 'Embedded player',
+  });
+
+  const loadingLabel = h('span', null, 'Loading stream…');
+  const loading = h('div', { class: 'player-loading hidden' }, h('span', { class: 'spinner' }), loadingLabel);
+
+  const bigPlay = h(
+    'button',
+    { class: 'player-bigplay hidden', type: 'button', 'aria-label': 'Play' },
+    icon('play', 44),
+  );
+
+  const resumeText = h('span', null, '');
+  const resumeNotice = h(
+    'div',
+    { class: 'player-resume hidden' },
+    resumeText,
+    h('button', { class: 'pill-btn', type: 'button', onclick: startOver }, 'Start over'),
+  );
+
+  const nextLabel = h('div', { class: 'end-title' }, '');
+  const nextCount = h('div', { class: 'end-sub' }, '');
+  const nextOverlay = h(
+    'div',
+    { class: 'player-end hidden' },
+    h('div', { class: 'end-card' },
+      h('div', { class: 'end-kicker' }, 'Up next'),
+      nextLabel,
+      nextCount,
+      h('div', { class: 'end-actions' },
+        h('button', { class: 'btn btn-primary', type: 'button', onclick: goNext }, icon('play', 18), 'Play now'),
+        h('button', { class: 'btn btn-ghost', type: 'button', onclick: replay }, 'Replay'),
+      ),
+    ),
+  );
+  const replayOverlay = h(
+    'div',
+    { class: 'player-end hidden' },
+    h('div', { class: 'end-card' },
+      h('div', { class: 'end-kicker' }, 'Finished'),
+      h('div', { class: 'end-actions' },
+        h('button', { class: 'btn btn-primary', type: 'button', onclick: replay }, icon('refresh', 18), 'Watch again'),
+      ),
+    ),
+  );
+
+  const failText = h('p', { class: 'fail-text' }, 'None of the sources would play here.');
+  const failDetails = h('div', { class: 'fail-details' });
+  const failOverlay = h(
+    'div',
+    { class: 'player-fail hidden' },
+    h('div', { class: 'fail-card' },
+      h('div', { class: 'fail-mark' }, icon('alert', 30)),
+      h('h3', null, 'Playback failed'),
+      failText,
+      failDetails,
+      h('div', { class: 'end-actions' },
+        h('button', { class: 'btn btn-primary', type: 'button', onclick: retryAll }, icon('refresh', 18), 'Try again'),
+        h('button', { class: 'btn btn-ghost', type: 'button', onclick: () => window.dispatchEvent(new CustomEvent('rr:report-source')) }, 'Report a problem'),
+      ),
+    ),
+  );
+
+  const seek = h('input', { class: 'pc-seek', type: 'range', min: '0', max: '1000', step: '1', value: '0', 'aria-label': 'Seek' });
+  const curTime = h('span', { class: 'pc-cur' }, '0:00');
+  const durTime = h('span', { class: 'pc-dur' }, '0:00');
+  const btnPlay = h('button', { class: 'pc-btn', type: 'button', 'aria-label': 'Play', title: 'Play (Space)' }, icon('play', 24));
+  const btnBack = h('button', { class: 'pc-btn', type: 'button', 'aria-label': 'Back 10 seconds', title: 'Back 10s (←)' }, icon('back10', 22));
+  const btnFwd = h('button', { class: 'pc-btn', type: 'button', 'aria-label': 'Forward 10 seconds', title: 'Forward 10s (→)' }, icon('fwd10', 22));
+  const btnMute = h('button', { class: 'pc-btn', type: 'button', 'aria-label': 'Mute', title: 'Mute (M)' }, icon('volume', 22));
+  const vol = h('input', { class: 'pc-vol', type: 'range', min: '0', max: '1', step: '0.05', value: '1', 'aria-label': 'Volume' });
+  const btnPip = h('button', { class: 'pc-btn', type: 'button', 'aria-label': 'Picture in picture', title: 'Picture in picture (P)' }, icon('pip', 22));
+  const btnFs = h('button', { class: 'pc-btn', type: 'button', 'aria-label': 'Fullscreen', title: 'Fullscreen (F)' }, icon('fullscreen', 22));
+
+  const controls = h(
+    'div',
+    { class: 'player-controls' },
+    seek,
+    h(
+      'div',
+      { class: 'pc-row' },
+      btnPlay,
+      btnBack,
+      btnFwd,
+      h('div', { class: 'pc-time' }, curTime, h('span', { class: 'pc-sep' }, ' / '), durTime),
+      h('span', { class: 'pc-spacer' }),
+      h('div', { class: 'pc-volume' }, btnMute, vol),
+      btnPip,
+      btnFs,
+    ),
+  );
+
+  const root = h(
+    'div',
+    { class: 'player', tabindex: '0', 'data-state': 'idle' },
+    video,
+    iframe,
+    loading,
+    bigPlay,
+    resumeNotice,
+    failOverlay,
+    nextOverlay,
+    replayOverlay,
+    controls,
+  );
+  mount.replaceChildren(root);
+
+  if (!document.pictureInPictureEnabled) btnPip.classList.add('hidden');
+
+  /* ------------------------------ helpers ------------------------------ */
+
+  function setBtnIcon(btn, name, size = 22) {
+    btn.replaceChildren(icon(name, size));
+  }
+
+  function setLoading(show, label) {
+    if (label) loadingLabel.textContent = label;
+    loading.classList.toggle('hidden', !show);
+  }
+
+  function showBigPlay(show) {
+    bigPlay.classList.toggle('hidden', !show);
+  }
+
+  function hideEndOverlays() {
+    clearInterval(countdownTimer);
+    countdownTimer = null;
+    nextOverlay.classList.add('hidden');
+    replayOverlay.classList.add('hidden');
+    root.classList.remove('is-ended');
+  }
+
+  function showControls() {
+    root.classList.remove('is-idle');
+    clearTimeout(idleTimer);
+    if (mode === 'video' && !video.paused && !video.ended && !root.classList.contains('is-failed')) {
+      idleTimer = setTimeout(() => {
+        if (!video.paused && !video.ended && !scrubbing) root.classList.add('is-idle');
+      }, 2800);
+    }
+  }
+
+  function updatePlayButton() {
+    const playing = mode === 'video' && !video.paused && !video.ended;
+    setBtnIcon(btnPlay, playing ? 'pause' : 'play', 24);
+    btnPlay.setAttribute('aria-label', playing ? 'Pause' : 'Play');
+    btnPlay.title = playing ? 'Pause (Space)' : 'Play (Space)';
+  }
+
+  function updateVolumeUi() {
+    const muted = video.muted || video.volume === 0;
+    setBtnIcon(btnMute, muted ? 'mute' : 'volume', 22);
+    btnMute.setAttribute('aria-label', muted ? 'Unmute' : 'Mute');
+    vol.value = muted ? '0' : String(video.volume);
+    vol.style.setProperty('--fill', `${(muted ? 0 : video.volume) * 100}%`);
+  }
+
+  function updateProgressUi() {
+    const d = Number.isFinite(video.duration) ? video.duration : 0;
+    const t = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+    if (!scrubbing) seek.value = d > 0 ? String(Math.round((t / d) * 1000)) : '0';
+    curTime.textContent = fmtTime(t);
+    durTime.textContent = d > 0 ? fmtTime(d) : '0:00';
+    seek.style.setProperty('--played', d > 0 ? `${(t / d) * 100}%` : '0%');
+    let bufferedEnd = 0;
+    try {
+      for (let i = 0; i < video.buffered.length; i++) {
+        if (video.buffered.start(i) <= t + 0.5) bufferedEnd = Math.max(bufferedEnd, video.buffered.end(i));
+      }
+    } catch {
+      /* buffered can throw before metadata */
+    }
+    seek.style.setProperty('--buffered', d > 0 ? `${Math.min(100, (bufferedEnd / d) * 100)}%` : '0%');
+  }
+
+  function emitProgress(force = false) {
+    if (destroyed && !force) return;
+    if (mode !== 'video' || !currentSource || currentSource.mode === 'embed') return;
+    const d = Number(video.duration);
+    const p = Number(video.currentTime);
+    if (!Number.isFinite(d) || d <= 0 || !Number.isFinite(p) || p < 0) return;
+    const now = Date.now();
+    if (!force && now - lastSentAt < 5000) return;
+    lastSentAt = now;
+    if (typeof onProgress === 'function') onProgress(p, d, { final: force });
+  }
+
+  function captureResumePoint() {
+    if (mode === 'video' && video.readyState >= 1 && Number.isFinite(video.currentTime) && video.currentTime > 1) {
+      resumePoint = video.currentTime;
+    }
+  }
+
+  /* ------------------------------ source loading ------------------------------ */
+
+  function teardownMedia({ keepResume = true } = {}) {
+    if (keepResume) captureResumePoint();
+    clearTimeout(idleTimer);
+    if (hls) {
+      try {
+        hls.destroy();
+      } catch {
+        /* already dead */
+      }
+      hls = null;
+    }
+    try {
+      video.pause();
+    } catch {
+      /* ignore */
+    }
+    video.removeAttribute('src');
+    try {
+      video.load();
+    } catch {
+      /* ignore */
+    }
+    iframe.src = 'about:blank';
+    iframe.classList.add('hidden');
+    video.classList.remove('hidden');
+    hideEndOverlays();
+    resumeNotice.classList.add('hidden');
+    root.classList.remove('is-failed', 'is-embed', 'is-idle');
+    showBigPlay(false);
+    setLoading(false);
+    root.dataset.state = 'idle';
+    autoplayTried = false;
+    hlsNetworkRetries = 0;
+    hlsMediaRetries = 0;
+    loadResume = resumePoint;
+    loadSeekDone = false;
+    sentFinal = false;
+  }
+
+  function failCurrent(reason) {
+    if (destroyed || currentIndex < 0) return;
+    const failedSource = currentSource;
+    failed.add(currentIndex);
+    teardownMedia({ keepResume: true });
+
+    // Try every other untried source, starting after the current one.
+    const n = sources.length;
+    let nextIndex = -1;
+    for (let step = 1; step < n; step++) {
+      const i = (currentIndex + step) % n;
+      if (!failed.has(i)) {
+        nextIndex = i;
+        break;
+      }
+    }
+    if (nextIndex >= 0) {
+      const ns = sources[nextIndex];
+      toast(`${failedSource?.providerName || 'Source'} failed (${reason || 'unavailable'}) — trying ${ns.providerName}`, 'warn', 4200);
+      loadSource(nextIndex, { auto: true });
+      return;
+    }
+
+    // Every source is exhausted.
+    root.classList.add('is-failed');
+    root.dataset.state = 'failed';
+    setLoading(false);
+    showBigPlay(false);
+    hideEndOverlays();
+    failOverlay.classList.remove('hidden');
+    const list = [...failed].map((i) => {
+      const s = sources[i];
+      return h('div', { class: 'fail-row' }, h('strong', null, s?.providerName || 'Source'), ` · ${s?.label || ''}`);
+    });
+    failDetails.replaceChildren(...list);
+    if (typeof onAllFailed === 'function') onAllFailed([...failed]);
+  }
+
+  function applyResumeIfNeeded() {
+    if (loadSeekDone) return;
+    const d = Number(video.duration);
+    const target = loadResume;
+    loadSeekDone = true;
+    if (!Number.isFinite(d) || target <= 5 || target >= d - 8) return;
+    try {
+      video.currentTime = target;
+      resumeText.textContent = `Resumed from ${fmtTime(target)}`;
+      resumeNotice.classList.remove('hidden');
+      clearTimeout(resumeTimer);
+      resumeTimer = setTimeout(() => resumeNotice.classList.add('hidden'), 7000);
+    } catch {
+      /* seeking not possible yet — harmless */
+    }
+  }
+
+  function tryAutoplay() {
+    if (autoplayTried || destroyed) return;
+    autoplayTried = true;
+    const attempt = video.play();
+    if (attempt && typeof attempt.catch === 'function') {
+      attempt.catch((err) => {
+        if (destroyed) return;
+        if (err?.name === 'NotAllowedError') {
+          showBigPlay(true);
+          updatePlayButton();
+        } else if (err?.name === 'NotSupportedError') {
+          failCurrent('format not supported');
+        }
+        // AbortError means a newer load()/pause() superseded this attempt — ignore it.
+      });
+    }
+  }
+
+  function loadSource(index, { auto = false } = {}) {
+    if (destroyed || index < 0 || index >= sources.length) return;
+    teardownMedia();
+    currentIndex = index;
+    currentSource = sources[index];
+    failed.delete(index);
+    if (typeof onSourceChange === 'function') onSourceChange(index, currentSource);
+    root.classList.remove('is-idle');
+
+    if (currentSource.mode === 'embed') {
+      mode = 'embed';
+      video.classList.add('hidden');
+      iframe.classList.remove('hidden');
+      root.classList.add('is-embed');
+      setLoading(true, 'Loading embed…');
+      iframe.addEventListener(
+        'load',
+        () => {
+          if (mode === 'embed' && currentIndex === index) setLoading(false);
+        },
+        { once: true },
+      );
+      iframe.src = currentSource.url;
+      return;
+    }
+
+    mode = 'video';
+    root.dataset.state = 'loading';
+    setLoading(true, auto ? `Trying ${currentSource.providerName}…` : 'Loading stream…');
+    video.classList.remove('hidden');
+    iframe.classList.add('hidden');
+
+    if (currentSource.kind === 'hls') {
+      const Hls = window.Hls;
+      const nativeHls = video.canPlayType('application/vnd.apple.mpegurl') !== '';
+      if (Hls && Hls.isSupported()) {
+        const instance = new Hls({
+          enableWorker: true,
+          lowLatencyMode: false,
+          backBufferLength: 30,
+          maxBufferLength: 40,
+          capLevelToPlayerSize: true,
+          startLevel: -1,
+        });
+        hls = instance;
+        instance.on(Hls.Events.MANIFEST_PARSED, () => {
+          if (hls !== instance || destroyed) return;
+          setLoading(false);
+          tryAutoplay();
+        });
+        instance.on(Hls.Events.ERROR, (_evt, data) => {
+          if (hls !== instance || destroyed || !data?.fatal) return;
+          if (data.type === Hls.ErrorTypes.NETWORK_ERROR && hlsNetworkRetries < 1) {
+            hlsNetworkRetries += 1;
+            instance.startLoad();
+            return;
+          }
+          if (data.type === Hls.ErrorTypes.MEDIA_ERROR && hlsMediaRetries < 1) {
+            hlsMediaRetries += 1;
+            instance.recoverMediaError();
+            return;
+          }
+          failCurrent(data.details || 'HLS error');
+        });
+        instance.attachMedia(video);
+        instance.loadSource(currentSource.url);
+      } else if (nativeHls) {
+        video.src = currentSource.url;
+      } else {
+        // Let the async failover path run after this call stack.
+        setTimeout(() => failCurrent('HLS is not supported in this browser'), 0);
+      }
+    } else {
+      video.src = currentSource.url;
+    }
+  }
+
+  function selectSource(index) {
+    if (destroyed || index < 0 || index >= sources.length) return;
+    failed.delete(index);
+    loadSource(index);
+  }
+
+  function retryAll() {
+    failed.clear();
+    resumePoint = 0;
+    lastSentAt = 0;
+    failOverlay.classList.add('hidden');
+    root.classList.remove('is-failed');
+    loadSource(0);
+  }
+
+  function startOver() {
+    resumeNotice.classList.add('hidden');
+    resumePoint = 0;
+    loadResume = 0;
+    try {
+      video.currentTime = 0;
+    } catch {
+      /* ignore */
+    }
+    emitProgress(true);
+  }
+
+  function replay() {
+    hideEndOverlays();
+    resumePoint = 0;
+    loadResume = 0;
+    try {
+      video.currentTime = 0;
+    } catch {
+      /* ignore */
+    }
+    const p = video.play();
+    if (p && typeof p.catch === 'function') p.catch(() => showBigPlay(true));
+    showControls();
+  }
+
+  function goNext() {
+    if (navigated || !next) return;
+    navigated = true;
+    clearInterval(countdownTimer);
+    if (typeof next.onPlay === 'function') next.onPlay();
+  }
+
+  /* ------------------------------ playback events ------------------------------ */
+
+  video.addEventListener(
+    'loadedmetadata',
+    () => {
+      applyResumeIfNeeded();
+      updateProgressUi();
+    },
+    sig,
+  );
+
+  video.addEventListener(
+    'durationchange',
+    () => {
+      applyResumeIfNeeded();
+      updateProgressUi();
+    },
+    sig,
+  );
+
+  video.addEventListener(
+    'canplay',
+    () => {
+      if (mode !== 'video') return;
+      setLoading(false);
+      updateProgressUi();
+      tryAutoplay();
+    },
+    sig,
+  );
+
+  video.addEventListener(
+    'playing',
+    () => {
+      setLoading(false);
+      showBigPlay(false);
+      root.dataset.state = 'playing';
+      updatePlayButton();
+      showControls();
+    },
+    sig,
+  );
+
+  video.addEventListener(
+    'waiting',
+    () => {
+      if (mode === 'video' && !video.ended) setLoading(true, 'Buffering…');
+    },
+    sig,
+  );
+
+  video.addEventListener(
+    'play',
+    () => {
+      root.classList.add('is-playing');
+      showBigPlay(false);
+      updatePlayButton();
+      showControls();
+    },
+    sig,
+  );
+
+  video.addEventListener(
+    'pause',
+    () => {
+      root.classList.remove('is-playing');
+      updatePlayButton();
+      if (mode === 'video' && !video.ended && !root.classList.contains('is-failed') && currentSource?.mode === 'direct' && video.readyState >= 2) {
+        showBigPlay(true);
+        showControls();
+        emitProgress(true);
+      }
+    },
+    sig,
+  );
+
+  video.addEventListener(
+    'timeupdate',
+    () => {
+      updateProgressUi();
+      emitProgress(false);
+    },
+    sig,
+  );
+
+  video.addEventListener('progress', updateProgressUi, sig);
+  video.addEventListener('seeked', updateProgressUi, sig);
+
+  video.addEventListener(
+    'ended',
+    () => {
+      if (mode !== 'video') return;
+      root.classList.remove('is-playing');
+      setLoading(false);
+      showBigPlay(false);
+      updatePlayButton();
+      updateProgressUi();
+      emitProgress(true);
+      root.dataset.state = 'ended';
+      root.classList.add('is-ended');
+      if (typeof onEnded === 'function') onEnded();
+      if (next) {
+        countdownLeft = 6;
+        nextLabel.textContent = next.label;
+        nextCount.textContent = `Playing in ${countdownLeft}s`;
+        nextOverlay.classList.remove('hidden');
+        clearInterval(countdownTimer);
+        countdownTimer = setInterval(() => {
+          countdownLeft -= 1;
+          if (countdownLeft <= 0) {
+            clearInterval(countdownTimer);
+            goNext();
+          } else {
+            nextCount.textContent = `Playing in ${countdownLeft}s`;
+          }
+        }, 1000);
+      } else {
+        replayOverlay.classList.remove('hidden');
+      }
+    },
+    sig,
+  );
+
+  video.addEventListener(
+    'error',
+    () => {
+      if (mode !== 'video' || !currentSource || currentSource.mode === 'embed' || currentSource.kind === 'hls') return;
+      if (!video.getAttribute('src')) return;
+      const code = video.error?.code;
+      failCurrent(code === 4 ? 'format not supported' : 'source unreachable');
+    },
+    sig,
+  );
+
+  video.addEventListener(
+    'volumechange',
+    () => {
+      try {
+        localStorage.setItem('rr_volume', String(video.volume));
+        localStorage.setItem('rr_muted', video.muted ? '1' : '0');
+      } catch {
+        /* storage blocked */
+      }
+      updateVolumeUi();
+    },
+    sig,
+  );
+
+  /* ------------------------------ controls wiring ------------------------------ */
+
+  function togglePlay() {
+    if (mode !== 'video' || root.classList.contains('is-failed') || root.classList.contains('is-ended')) return;
+    if (video.paused) {
+      const p = video.play();
+      if (p && typeof p.catch === 'function') {
+        p.catch((err) => {
+          if (err?.name === 'NotAllowedError') showBigPlay(true);
+          else if (err?.name === 'NotSupportedError') failCurrent('format not supported');
+        });
+      }
+    } else {
+      video.pause();
+    }
+  }
+
+  function seekBy(delta) {
+    if (mode !== 'video' || !Number.isFinite(video.duration)) return;
+    try {
+      video.currentTime = Math.min(Math.max(0, video.currentTime + delta), Math.max(0, video.duration - 0.25));
+    } catch {
+      /* ignore */
+    }
+    showControls();
+  }
+
+  function toggleMute() {
+    video.muted = !video.muted;
+    if (!video.muted && video.volume === 0) video.volume = 0.6;
+  }
+
+  async function toggleFullscreen() {
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else await root.requestFullscreen();
+    } catch {
+      /* fullscreen denied */
+    }
+  }
+
+  async function togglePip() {
+    if (!document.pictureInPictureEnabled) return;
+    try {
+      if (document.pictureInPictureElement) await document.exitPictureInPicture();
+      else await video.requestPictureInPicture();
+    } catch {
+      /* PiP unavailable for this stream */
+    }
+  }
+
+  btnPlay.addEventListener('click', togglePlay);
+  bigPlay.addEventListener('click', togglePlay);
+  btnBack.addEventListener('click', () => seekBy(-10));
+  btnFwd.addEventListener('click', () => seekBy(10));
+  btnMute.addEventListener('click', toggleMute);
+  btnPip.addEventListener('click', togglePip);
+  btnFs.addEventListener('click', toggleFullscreen);
+
+  vol.addEventListener('input', () => {
+    const v = Number(vol.value);
+    video.volume = Math.min(1, Math.max(0, v));
+    if (v > 0) video.muted = false;
+    vol.style.setProperty('--fill', `${video.volume * 100}%`);
+  });
+
+  seek.addEventListener('pointerdown', () => {
+    scrubbing = true;
+  });
+  const endScrub = () => {
+    if (!scrubbing) return;
+    scrubbing = false;
+    showControls();
+  };
+  seek.addEventListener('pointerup', endScrub);
+  seek.addEventListener('pointercancel', endScrub);
+  seek.addEventListener('change', endScrub);
+  seek.addEventListener('input', () => {
+    const d = Number(video.duration);
+    if (!Number.isFinite(d) || d <= 0) return;
+    const t = (Number(seek.value) / 1000) * d;
+    curTime.textContent = fmtTime(t);
+    seek.style.setProperty('--played', `${(Number(seek.value) / 10)}%`);
+    try {
+      video.currentTime = t;
+    } catch {
+      /* ignore */
+    }
+    showControls();
+  });
+
+  root.addEventListener('pointermove', showControls, sig);
+  root.addEventListener('pointerdown', showControls, sig);
+  root.addEventListener('pointerleave', () => {
+    if (mode === 'video' && !video.paused && !scrubbing) root.classList.add('is-idle');
+  }, sig);
+  root.addEventListener('focusin', () => {
+    clearTimeout(idleTimer);
+    root.classList.remove('is-idle');
+  }, sig);
+
+  video.addEventListener('dblclick', toggleFullscreen, sig);
+
+  document.addEventListener(
+    'fullscreenchange',
+    () => {
+      const isFs = Boolean(document.fullscreenElement);
+      setBtnIcon(btnFs, isFs ? 'exitFullscreen' : 'fullscreen', 22);
+      btnFs.setAttribute('aria-label', isFs ? 'Exit fullscreen' : 'Fullscreen');
+    },
+    sig,
+  );
+
+  document.addEventListener(
+    'keydown',
+    (e) => {
+      if (destroyed || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
+      const t = e.target;
+      if (t && t.closest && t.closest('input, textarea, select, [contenteditable="true"], .modal-backdrop')) return;
+      const active = document.activeElement;
+      if (active && active.tagName === 'BUTTON' && (e.key === ' ' || e.key === 'Enter')) return; // let focused buttons work natively
+      if (mode === 'embed') return;
+
+      const key = e.key;
+      if (key === ' ' || key === 'k' || key === 'K') {
+        e.preventDefault();
+        togglePlay();
+      } else if (key === 'ArrowLeft') {
+        e.preventDefault();
+        seekBy(e.shiftKey ? -30 : -5);
+      } else if (key === 'ArrowRight') {
+        e.preventDefault();
+        seekBy(e.shiftKey ? 30 : 5);
+      } else if (key === 'ArrowUp') {
+        e.preventDefault();
+        video.volume = Math.min(1, video.volume + 0.05);
+        video.muted = false;
+        showControls();
+      } else if (key === 'ArrowDown') {
+        e.preventDefault();
+        video.volume = Math.max(0, video.volume - 0.05);
+        showControls();
+      } else if (key === 'f' || key === 'F') {
+        e.preventDefault();
+        toggleFullscreen();
+      } else if (key === 'm' || key === 'M') {
+        e.preventDefault();
+        toggleMute();
+      } else if (key === 'p' || key === 'P') {
+        e.preventDefault();
+        togglePip();
+      } else if ((key === 'n' || key === 'N') && next && root.classList.contains('is-ended')) {
+        e.preventDefault();
+        goNext();
+      }
+    },
+    sig,
+  );
+
+  // Page leaving: flush the last position before the tab closes.
+  window.addEventListener(
+    'pagehide',
+    () => {
+      if (mode === 'video' && currentSource && !destroyed) emitProgress(true);
+    },
+    sig,
+  );
+
+  /* ------------------------------ init ------------------------------ */
+
+  try {
+    const savedVol = Number.parseFloat(localStorage.getItem('rr_volume') ?? '1');
+    video.volume = Number.isFinite(savedVol) ? Math.min(1, Math.max(0, savedVol)) : 1;
+    video.muted = localStorage.getItem('rr_muted') === '1';
+  } catch {
+    /* storage blocked */
+  }
+  updateVolumeUi();
+  updatePlayButton();
+  updateProgressUi();
+
+  // Start on the first direct source when there is one; otherwise just the first source.
+  const first = Math.max(0, sources.findIndex((s) => s.mode === 'direct'));
+  loadSource(first);
+
+  return {
+    selectSource,
+    retryAll,
+    destroy() {
+      if (destroyed) return;
+      emitProgress(true);
+      destroyed = true;
+      clearTimeout(idleTimer);
+      clearTimeout(resumeTimer);
+      clearInterval(countdownTimer);
+      ac.abort();
+      if (hls) {
+        try {
+          hls.destroy();
+        } catch {
+          /* ignore */
+        }
+        hls = null;
+      }
+      try {
+        video.pause();
+      } catch {
+        /* ignore */
+      }
+      video.removeAttribute('src');
+      try {
+        video.load();
+      } catch {
+        /* ignore */
+      }
+      iframe.src = 'about:blank';
+      mount.replaceChildren();
+    },
+    getState() {
+      return {
+        index: currentIndex,
+        source: currentSource,
+        mode,
+        position: Number.isFinite(video.currentTime) ? video.currentTime : 0,
+        duration: Number.isFinite(video.duration) ? video.duration : 0,
+      };
+    },
+  };
+}

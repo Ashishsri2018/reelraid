@@ -1,0 +1,20 @@
+{
+  "name": "reelraid",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Reelraid — self-hosted movie & series streaming site with a browser-playable source gate and signed HLS/MP4 proxy.",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "start": "node --no-warnings server/index.js",
+    "dev": "node --no-warnings --watch server/index.js",
+    "seed": "node --no-warnings scripts/seed.js",
+    "test": "node --no-warnings --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "express": "^5.1.0",
+    "hls.js": "^1.5.0"
+  }
+}

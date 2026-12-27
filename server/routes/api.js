@@ -1,0 +1,144 @@
+import express from 'express';
+import { config, tmdbConfigured } from '../config.js';
+import * as catalog from '../catalog.js';
+import { resolveSources } from '../providers.js';
+import { proxyHandler } from '../proxy.js';
+import { ApiError, toInt } from '../util.js';
+import { clientId } from '../auth.js';
+import { posterSvg, backdropSvg } from '../art.js';
+
+export const api = express.Router();
+
+/* ---------------------------------- public ---------------------------------- */
+
+api.get('/health', (_req, res) => {
+  res.json({ ok: true, site: config.siteName, version: config.version, tmdb: tmdbConfigured() });
+});
+
+api.get('/config', (_req, res) => {
+  res.json({
+    siteName: config.siteName,
+    tagline: config.siteTagline,
+    tmdb: tmdbConfigured(),
+    version: config.version,
+  });
+});
+
+// Generated poster/backdrop art for titles without an image, and for the bundled demo catalog.
+api.get('/art/:kind/:file', (req, res) => {
+  const { kind } = req.params;
+  if (kind !== 'poster' && kind !== 'backdrop') throw new ApiError(404, 'not_found', 'Unknown art kind.');
+  let id = String(req.params.file || '').replace(/\.svg$/i, '');
+  try {
+    id = decodeURIComponent(id);
+  } catch {
+    /* keep raw */
+  }
+  const row = catalog.getTitleRow(id);
+  const meta = row
+    ? { title: row.title, year: row.year, type: row.type, tagline: row.tagline, rating: row.rating }
+    : {
+        title: id.replace(/^demo:/, '').replace(/[-_]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
+        year: null,
+        type: 'movie',
+        rating: 0,
+      };
+  const svg = kind === 'poster' ? posterSvg(meta) : backdropSvg(meta);
+  res.set({
+    'Content-Type': 'image/svg+xml; charset=utf-8',
+    'Cache-Control': 'public, max-age=86400',
+  });
+  res.send(svg);
+});
+
+api.get('/proxy', proxyHandler);
+api.head('/proxy', proxyHandler);
+
+// Everything below gets an anonymous client cookie for watchlist/progress.
+api.use(clientId);
+
+api.get('/home', async (_req, res) => {
+  res.json(await catalog.getHome());
+});
+
+api.get('/genres', (req, res) => {
+  const type = req.query.type === 'movie' || req.query.type === 'series' ? req.query.type : null;
+  res.json({ genres: catalog.listGenres(type) });
+});
+
+api.get('/titles', (req, res) => {
+  const type = req.query.type === 'movie' || req.query.type === 'series' ? req.query.type : null;
+  res.json(
+    catalog.browse({
+      type,
+      genre: typeof req.query.genre === 'string' ? req.query.genre.trim().slice(0, 40) : '',
+      sort: typeof req.query.sort === 'string' ? req.query.sort : 'popular',
+      q: typeof req.query.q === 'string' ? req.query.q : '',
+      page: toInt(req.query.page, 1) ?? 1,
+      perPage: toInt(req.query.perPage, 30) ?? 30,
+    }),
+  );
+});
+
+api.get('/search', async (req, res) => {
+  const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 80) : '';
+  res.json({ query: q, items: await catalog.searchTitles(q) });
+});
+
+api.get('/titles/:slug', async (req, res) => {
+  res.json(await catalog.getTitleDetail(req.params.slug, { clientId: req.clientId }));
+});
+
+api.get('/titles/:slug/season/:season', async (req, res) => {
+  const row = catalog.getTitleRow(req.params.slug);
+  if (!row) throw new ApiError(404, 'not_found', 'Title not found.');
+  if (row.type !== 'series') throw new ApiError(400, 'bad_request', 'Title is not a series.');
+  const season = toInt(req.params.season, null);
+  if (season === null || season < 0) throw new ApiError(400, 'bad_request', 'Invalid season number.');
+  const episodes = await catalog.ensureSeason(row, season);
+  res.json({ titleId: row.id, season, episodes });
+});
+
+api.get('/titles/:slug/sources', async (req, res) => {
+  let row = catalog.getTitleRow(req.params.slug);
+  if (!row) throw new ApiError(404, 'not_found', 'Title not found.');
+  let season = null;
+  let episode = null;
+  if (row.type === 'series') {
+    season = toInt(req.query.season, null);
+    episode = toInt(req.query.episode, null);
+    if (season === null || episode === null || season < 0 || episode < 1) {
+      throw new ApiError(400, 'bad_request', 'season and episode are required for a series.');
+    }
+  }
+  row = await catalog.ensureDetail(row);
+  const result = await resolveSources(row, { season, episode });
+  res.json({ titleId: row.id, type: row.type, season, episode, ...result });
+});
+
+/* ------------------------------- watchlist / progress ------------------------------- */
+
+api.post('/watchlist/:id', (req, res) => {
+  res.json(catalog.toggleWatchlist(req.clientId, req.params.id));
+});
+
+api.get('/list', (req, res) => {
+  res.json({
+    watchlist: catalog.getWatchlist(req.clientId),
+    continue: catalog.getContinueWatching(req.clientId),
+  });
+});
+
+api.post('/progress', (req, res) => {
+  const body = req.body || {};
+  res.json(catalog.saveProgress(req.clientId, body));
+});
+
+api.delete('/progress/:id', (req, res) => {
+  res.json(catalog.removeProgress(req.clientId, req.params.id));
+});
+
+api.post('/reports', (req, res) => {
+  const body = req.body || {};
+  res.status(201).json(catalog.addReport(req.clientId, body));
+});

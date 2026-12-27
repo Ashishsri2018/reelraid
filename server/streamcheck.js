@@ -1,0 +1,213 @@
+import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
+import { config } from './config.js';
+import { get, run } from './db.js';
+
+export const DEFAULT_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+
+// Codecs every current desktop + mobile browser can decode inside <video>/MediaSource.
+const BROWSER_VIDEO = new Set(['h264', 'vp8', 'vp9', 'av1']);
+const BROWSER_AUDIO = new Set(['aac', 'mp3', 'opus', 'vorbis', 'flac']);
+const DIRECT_EXTENSIONS = new Set(['.mp4', '.m4v', '.mov', '.webm']);
+
+let ffprobeProbe = null;
+
+export function ffprobeAvailable() {
+  if (!ffprobeProbe) {
+    ffprobeProbe = new Promise((resolve) => {
+      execFile(config.ffprobePath, ['-version'], { timeout: 5000 }, (err) => resolve(!err));
+    });
+  }
+  return ffprobeProbe;
+}
+
+function execFfprobe(args, timeoutMs) {
+  return new Promise((resolve) => {
+    execFile(
+      config.ffprobePath,
+      args,
+      { timeout: timeoutMs, maxBuffer: 1024 * 1024, killSignal: 'SIGKILL' },
+      (err, stdout) => resolve(err ? null : String(stdout).trim()),
+    );
+  });
+}
+
+async function probeCodecs(url, headers) {
+  if (!(await ffprobeAvailable())) return { available: false, ok: false };
+  const args = ['-v', 'error', '-rw_timeout', '15000000'];
+  const ua = headers['User-Agent'] || DEFAULT_UA;
+  args.push('-user_agent', ua);
+  if (headers.Referer) args.push('-referer', headers.Referer);
+  args.push('-show_entries', 'stream=codec_type,codec_name', '-of', 'json', url);
+  const out = await execFfprobe(args, 25000);
+  if (!out) return { available: true, ok: false, detail: 'ffprobe could not read the stream' };
+  let streams;
+  try {
+    streams = JSON.parse(out).streams || [];
+  } catch {
+    return { available: true, ok: false, detail: 'ffprobe returned unreadable output' };
+  }
+  const video = streams.find((s) => s.codec_type === 'video');
+  const audio = streams.find((s) => s.codec_type === 'audio');
+  if (!video) return { available: true, ok: false, detail: 'no video stream found' };
+  if (!BROWSER_VIDEO.has(video.codec_name)) {
+    return { available: true, ok: false, detail: `video codec "${video.codec_name}" is not browser-playable` };
+  }
+  if (audio && !BROWSER_AUDIO.has(audio.codec_name)) {
+    return { available: true, ok: false, detail: `audio codec "${audio.codec_name}" is not browser-playable` };
+  }
+  return {
+    available: true,
+    ok: true,
+    video: video.codec_name,
+    audio: audio?.codec_name || null,
+  };
+}
+
+function cacheKey(url, headers) {
+  const entries = Object.entries(headers || {}).sort(([a], [b]) => a.localeCompare(b));
+  return crypto.createHash('sha256').update(`${url}|${JSON.stringify(entries)}`).digest('hex');
+}
+
+function readCache(key) {
+  const row = get('SELECT * FROM stream_checks WHERE url_hash = ?', key);
+  if (!row) return null;
+  if (Date.now() - row.checked_at > config.streamCheckTtlMs) return null;
+  return { ok: Boolean(row.ok), kind: row.kind, detail: row.detail, cached: true };
+}
+
+function writeCache(key, result) {
+  run(
+    `INSERT INTO stream_checks (url_hash, ok, kind, detail, checked_at) VALUES (?,?,?,?,?)
+     ON CONFLICT(url_hash) DO UPDATE SET ok = excluded.ok, kind = excluded.kind, detail = excluded.detail, checked_at = excluded.checked_at`,
+    key,
+    result.ok ? 1 : 0,
+    result.kind || null,
+    result.detail || '',
+    Date.now(),
+  );
+  if (Math.random() < 0.05) {
+    run('DELETE FROM stream_checks WHERE checked_at < ?', Date.now() - 7 * 86400 * 1000);
+  }
+}
+
+function prettyCodecs(probe) {
+  if (!probe.available) return 'ffprobe not installed; container check only';
+  return `${probe.video}${probe.audio ? ` / ${probe.audio}` : ''}`;
+}
+
+/**
+ * Decides whether a direct stream URL will play in a browser:
+ * HLS manifest must be readable (and H.264/AAC when ffprobe is present);
+ * progressive files must be video/* with browser-decodable codecs.
+ */
+export async function checkStream(url, headers = {}, { useCache = true } = {}) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return { ok: false, kind: null, detail: 'Invalid URL' };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, kind: null, detail: 'Only http(s) streams are supported' };
+  }
+
+  const key = cacheKey(url, headers);
+  if (useCache) {
+    const hit = readCache(key);
+    if (hit) return hit;
+  }
+
+  const result = await performCheck(parsed, headers);
+  writeCache(key, result);
+  return result;
+}
+
+async function performCheck(parsed, headers) {
+  const reqHeaders = {
+    'User-Agent': DEFAULT_UA,
+    Accept: '*/*',
+    'Accept-Language': 'en-US,en;q=0.9',
+    ...headers,
+  };
+  const looksManifest = /\.m3u8$/i.test(parsed.pathname);
+
+  if (looksManifest) {
+    return checkManifest(parsed.href, reqHeaders);
+  }
+
+  let res;
+  try {
+    res = await fetch(parsed.href, {
+      headers: { ...reqHeaders, Range: 'bytes=0-65535' },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch (err) {
+    return { ok: false, kind: null, detail: `Unreachable: ${err?.name === 'TimeoutError' ? 'timed out' : err.message}` };
+  }
+
+  const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+  const finalUrl = res.url || parsed.href;
+  const tooBig = res.ok || res.status === 206;
+
+  if (!tooBig) {
+    res.body?.cancel().catch(() => {});
+    // Some CDNs reject ranged GETs but accept a plain HEAD.
+    return { ok: false, kind: null, detail: `Upstream responded ${res.status}` };
+  }
+
+  if (contentType.includes('mpegurl')) {
+    res.body?.cancel().catch(() => {});
+    return checkManifest(finalUrl, reqHeaders);
+  }
+
+  if (contentType.startsWith('video/') || contentType === 'application/octet-stream' || contentType === '') {
+    res.body?.cancel().catch(() => {});
+    const ext = (parsed.pathname.match(/\.[a-z0-9]+$/i) || [''])[0].toLowerCase();
+    if (contentType === '' || contentType === 'application/octet-stream') {
+      if (!DIRECT_EXTENSIONS.has(ext)) {
+        return { ok: false, kind: null, detail: `Unexpected content-type "${contentType || 'none'}"` };
+      }
+    }
+    const probe = await probeCodecs(finalUrl, reqHeaders);
+    if (probe.available && !probe.ok) {
+      return { ok: false, kind: null, detail: probe.detail || 'Codec check failed' };
+    }
+    const kind = ext === '.webm' ? 'webm' : 'mp4';
+    return { ok: true, kind, detail: `Progressive ${kind.toUpperCase()} (${contentType || 'no content-type'}; ${prettyCodecs(probe)})` };
+  }
+
+  res.body?.cancel().catch(() => {});
+  if (contentType.startsWith('text/html') || contentType.includes('json')) {
+    return { ok: false, kind: null, detail: 'URL returned a web page, not a video stream' };
+  }
+  return { ok: false, kind: null, detail: `Unsupported content-type "${contentType}"` };
+}
+
+async function checkManifest(url, reqHeaders) {
+  let res;
+  try {
+    res = await fetch(url, {
+      headers: { ...reqHeaders, Accept: '*/*' },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch (err) {
+    return { ok: false, kind: 'hls', detail: `Unreachable: ${err?.name === 'TimeoutError' ? 'timed out' : err.message}` };
+  }
+  if (!res.ok) {
+    res.body?.cancel().catch(() => {});
+    return { ok: false, kind: 'hls', detail: `Manifest responded ${res.status}` };
+  }
+  const text = (await res.text()).slice(0, 262144);
+  if (!text.trimStart().startsWith('#EXTM3U')) {
+    return { ok: false, kind: 'hls', detail: 'Not an HLS manifest (missing #EXTM3U)' };
+  }
+  const probe = await probeCodecs(res.url || url, reqHeaders);
+  if (probe.available && !probe.ok) {
+    return { ok: false, kind: 'hls', detail: probe.detail || 'Codec check failed' };
+  }
+  return { ok: true, kind: 'hls', detail: `HLS manifest (${prettyCodecs(probe)})` };
+}

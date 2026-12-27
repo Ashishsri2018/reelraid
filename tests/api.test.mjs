@@ -1,0 +1,630 @@
+import test, { before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import { startTestServer, Session } from './helpers.mjs';
+
+let srv;
+
+before(async () => {
+  srv = await startTestServer();
+});
+
+after(async () => {
+  await srv?.stop();
+});
+
+function decodeProxyToken(url, secret = 'test-secret') {
+  const m = String(url).match(/^\/api\/proxy\?t=([^&]+)$/);
+  assert.ok(m, `expected a /api/proxy?t=... URL, got: ${url}`);
+  const [body, sig] = m[1].split('.');
+  const expected = crypto.createHmac('sha256', secret).update(body).digest('base64url');
+  assert.equal(sig, expected, 'proxy token signature should verify with the configured SECRET');
+  const payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
+  assert.ok(payload.exp > Date.now(), 'proxy token should not be expired');
+  return payload;
+}
+
+/* ------------------------------------------------------------------ */
+/* Shell, headers, static assets                                       */
+/* ------------------------------------------------------------------ */
+
+test('health, config, security headers and SPA shell', async () => {
+  const s = new Session(srv.base);
+
+  const health = await s.get('/api/health');
+  assert.equal(health.status, 200);
+  assert.deepEqual(health.json, { ok: true, site: 'Reelraid', version: '1.0.0', tmdb: false });
+
+  const cfg = await s.get('/api/config');
+  assert.equal(cfg.status, 200);
+  assert.deepEqual(cfg.json, {
+    siteName: 'Reelraid',
+    tagline: 'Movies and series. Press play.',
+    tmdb: false,
+    version: '1.0.0',
+  });
+
+  const home = await s.get('/');
+  assert.equal(home.status, 200);
+  assert.match(home.headers.get('content-type'), /^text\/html/);
+  assert.match(home.text, /<div id="app">/);
+  assert.match(home.text, /\/vendor\/hls\.min\.js/);
+  assert.match(home.text, /\/js\/app\.js/);
+  const csp = home.headers.get('content-security-policy');
+  assert.ok(csp.includes("script-src 'self'"));
+  assert.ok(csp.includes("object-src 'none'"));
+  assert.ok(csp.includes("frame-ancestors 'self'"));
+  assert.ok(csp.includes("base-uri 'none'"));
+  assert.equal(home.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(home.headers.get('x-frame-options'), 'SAMEORIGIN');
+  assert.equal(home.headers.get('referrer-policy'), 'strict-origin-when-cross-origin');
+  assert.equal(home.headers.get('x-powered-by'), null);
+
+  // Client-side routes fall back to index.html with no-cache.
+  for (const route of ['/movies', '/series', '/search?q=sintel', '/title/sintel-2010', '/watch/pioneer-one-2011?season=1&episode=1', '/list', '/admin']) {
+    const res = await s.get(route);
+    assert.equal(res.status, 200, `${route} status`);
+    assert.equal(res.headers.get('cache-control'), 'no-cache', `${route} cache-control`);
+    assert.match(res.text, /<div id="app">/, `${route} should serve the SPA shell`);
+  }
+
+  const assets = [
+    ['/favicon.svg', /^image\/svg\+xml/],
+    ['/css/app.css', /^text\/css/],
+    ['/js/app.js', /^text\/javascript|^application\/javascript/],
+    ['/js/player.js', /^text\/javascript|^application\/javascript/],
+    ['/vendor/hls.min.js', /^text\/javascript|^application\/javascript/],
+  ];
+  for (const [asset, type] of assets) {
+    const res = await s.get(asset);
+    assert.equal(res.status, 200, `${asset} status`);
+    assert.match(res.headers.get('content-type'), type, `${asset} content-type`);
+    assert.ok(res.text.length > 100, `${asset} should be non-empty`);
+  }
+
+  const api404 = await s.get('/api/nope');
+  assert.equal(api404.status, 404);
+  assert.deepEqual(api404.json, { error: { code: 'not_found', message: 'API route not found.' } });
+
+  const bareApi = await s.get('/api');
+  assert.equal(bareApi.status, 404);
+  assert.equal(bareApi.json.error.code, 'not_found');
+
+  const file404 = await s.get('/does-not-exist.js');
+  assert.equal(file404.status, 404);
+  assert.equal(file404.text, 'Not found');
+});
+
+test('generated poster/backdrop art serves SVG for known and unknown ids', async () => {
+  const s = new Session(srv.base);
+  const poster = await s.get('/api/art/poster/demo%3Asintel.svg');
+  assert.equal(poster.status, 200);
+  assert.match(poster.headers.get('content-type'), /^image\/svg\+xml/);
+  assert.match(poster.text, /^<svg/);
+  assert.match(poster.text, /Sintel/);
+
+  const backdrop = await s.get('/api/art/backdrop/unknown-title.svg');
+  assert.equal(backdrop.status, 200);
+  assert.match(backdrop.text, /^<svg/);
+
+  const badKind = await s.get('/api/art/banner/anything.svg');
+  assert.equal(badKind.status, 404);
+  assert.equal(badKind.json.error.message, 'Unknown art kind.');
+});
+
+/* ------------------------------------------------------------------ */
+/* Home, browse, genres, search                                        */
+/* ------------------------------------------------------------------ */
+
+test('home returns the demo library rows, billboard and an anonymous client cookie', async () => {
+  const s = new Session(srv.base);
+  const res = await s.get('/api/home');
+  assert.equal(res.status, 200);
+  assert.equal(res.json.tmdb, false);
+  assert.deepEqual(
+    res.json.rows.map((r) => r.key),
+    ['demo_movies', 'demo_series', 'demo_shorts', 'demo_new', 'demo_top'],
+  );
+  const byKey = Object.fromEntries(res.json.rows.map((r) => [r.key, r]));
+  assert.equal(byKey.demo_movies.items.length, 8);
+  assert.equal(byKey.demo_series.items.length, 2);
+  assert.equal(byKey.demo_shorts.items.length, 8);
+  assert.equal(byKey.demo_new.items.length, 10);
+  assert.equal(byKey.demo_top.items.length, 10);
+  assert.equal(byKey.demo_movies.items[0].title, 'Big Buck Bunny');
+  assert.equal(res.json.billboard.length, 5);
+  for (const slide of res.json.billboard) {
+    assert.ok(slide.title && slide.slug && slide.overview && slide.backdrop);
+  }
+
+  const card = byKey.demo_movies.items[0];
+  assert.equal(card.id, 'demo:big-buck-bunny');
+  assert.equal(card.slug, 'big-buck-bunny-2008');
+  assert.equal(card.type, 'movie');
+  assert.equal(card.source, 'demo');
+  assert.match(card.poster, /^\/api\/art\/poster\//);
+  assert.match(card.backdrop, /^\/api\/art\/backdrop\//);
+
+  assert.equal(res.setCookies.length, 1);
+  assert.match(res.setCookies[0], /^rr_cid=[0-9a-f-]{36};/);
+  assert.match(res.setCookies[0], /HttpOnly/);
+  assert.match(res.setCookies[0], /SameSite=Lax/);
+  assert.match(res.setCookies[0], /Path=\//);
+  assert.match(res.setCookies[0], /Max-Age=31536000/);
+
+  // Reusing the cookie must not mint a new one.
+  const again = await s.get('/api/home');
+  assert.equal(again.setCookies.length, 0);
+});
+
+test('browse filters by type, genre, query and clamps paging and sorting', async () => {
+  const s = new Session(srv.base);
+  await s.get('/api/list');
+
+  const movies = await s.get('/api/titles?type=movie');
+  assert.equal(movies.status, 200);
+  assert.equal(movies.json.total, 8);
+  assert.equal(movies.json.items.length, 8);
+  assert.equal(movies.json.page, 1);
+  assert.equal(movies.json.pages, 1);
+  assert.ok(movies.json.items.every((i) => i.type === 'movie'));
+
+  const series = await s.get('/api/titles?type=series');
+  assert.equal(series.json.total, 2);
+  assert.deepEqual(series.json.items.map((i) => i.title).sort(), ['Caminandes', 'Pioneer One']);
+
+  const paged = await s.get('/api/titles?type=movie&perPage=3&page=2');
+  assert.equal(paged.json.perPage, 3);
+  assert.equal(paged.json.pages, 3);
+  assert.equal(paged.json.page, 2);
+  assert.equal(paged.json.items.length, 3);
+
+  const clamped = await s.get('/api/titles?type=movie&perPage=999&page=99');
+  assert.equal(clamped.json.perPage, 60);
+  assert.equal(clamped.json.pages, 1);
+  assert.equal(clamped.json.page, 1);
+
+  const byTitle = await s.get('/api/titles?type=movie&sort=title');
+  assert.equal(byTitle.json.items[0].title, 'Agent 327: Operation Barbershop');
+  assert.deepEqual(
+    byTitle.json.items.map((i) => i.title),
+    [
+      'Agent 327: Operation Barbershop',
+      'Big Buck Bunny',
+      'Coffee Run',
+      'Cosmos Laundromat: First Cycle',
+      'Elephants Dream',
+      'Sintel',
+      'Sprite Fright',
+      'Tears of Steel',
+    ],
+  );
+
+  const byRating = await s.get('/api/titles?type=movie&sort=rating');
+  assert.equal(byRating.json.items[0].title, 'Sintel');
+
+  const animatedMovies = await s.get('/api/titles?type=movie&genre=Animation');
+  assert.equal(animatedMovies.json.total, 7);
+  assert.ok(animatedMovies.json.items.every((i) => i.genres.includes('Animation')));
+  assert.ok(!animatedMovies.json.items.some((i) => i.title === 'Tears of Steel'));
+
+  const animatedSeries = await s.get('/api/titles?type=series&genre=Animation');
+  assert.equal(animatedSeries.json.total, 1);
+  assert.equal(animatedSeries.json.items[0].title, 'Caminandes');
+
+  const none = await s.get('/api/titles?genre=NoSuchGenre');
+  assert.equal(none.json.total, 0);
+  assert.deepEqual(none.json.items, []);
+
+  const q = await s.get('/api/titles?q=sintel');
+  assert.equal(q.json.total, 1);
+  assert.equal(q.json.items[0].title, 'Sintel');
+
+  const qCase = await s.get('/api/titles?type=series&q=PIONEER');
+  assert.equal(qCase.json.total, 1);
+  assert.equal(qCase.json.items[0].title, 'Pioneer One');
+
+  const qNone = await s.get('/api/titles?q=llama');
+  assert.equal(qNone.json.total, 0);
+
+  const genres = await s.get('/api/genres?type=movie');
+  assert.equal(genres.status, 200);
+  const movieAnimation = genres.json.genres.find((g) => g.name === 'Animation');
+  assert.equal(movieAnimation.count, 7);
+  assert.ok(genres.json.genres.every((g) => typeof g.name === 'string' && Number.isInteger(g.count)));
+
+  const seriesGenres = await s.get('/api/genres?type=series');
+  assert.equal(seriesGenres.json.genres.find((g) => g.name === 'Animation').count, 1);
+  assert.equal(seriesGenres.json.genres.find((g) => g.name === 'Science Fiction').count, 1);
+
+  const allGenres = await s.get('/api/genres');
+  const bogusGenres = await s.get('/api/genres?type=bogus');
+  assert.ok(allGenres.json.genres.length >= genres.json.genres.length);
+  assert.deepEqual(bogusGenres.json, allGenres.json);
+});
+
+test('search matches local titles case-insensitively and handles empty queries', async () => {
+  const s = new Session(srv.base);
+  await s.get('/api/list');
+
+  const hit = await s.get('/api/search?q=sintel');
+  assert.equal(hit.status, 200);
+  assert.equal(hit.json.query, 'sintel');
+  assert.deepEqual(hit.json.items.map((i) => i.title), ['Sintel']);
+
+  const upper = await s.get('/api/search?q=SINTEL');
+  assert.deepEqual(upper.json.items.map((i) => i.title), ['Sintel']);
+
+  const series = await s.get('/api/search?q=pioneer');
+  assert.deepEqual(series.json.items.map((i) => i.title), ['Pioneer One']);
+
+  const none = await s.get('/api/search?q=zzzzzz');
+  assert.deepEqual(none.json.items, []);
+
+  const empty = await s.get('/api/search?q=');
+  assert.deepEqual(empty.json, { query: '', items: [] });
+});
+
+/* ------------------------------------------------------------------ */
+/* Detail, seasons, episodes                                           */
+/* ------------------------------------------------------------------ */
+
+test('title detail serves movies and series with seasons and episodes', async () => {
+  const s = new Session(srv.base);
+  await s.get('/api/list');
+
+  const movie = await s.get('/api/titles/sintel-2010');
+  assert.equal(movie.status, 200);
+  assert.equal(movie.json.id, 'demo:sintel');
+  assert.equal(movie.json.title, 'Sintel');
+  assert.equal(movie.json.type, 'movie');
+  assert.equal(movie.json.year, 2010);
+  assert.equal(movie.json.runtime, 15);
+  assert.ok(movie.json.tagline.length > 0);
+  assert.ok(movie.json.genres.includes('Animation'));
+  assert.equal(movie.json.inWatchlist, false);
+  assert.equal(movie.json.progress, null);
+  assert.deepEqual(movie.json.seasons, []);
+  assert.deepEqual(movie.json.episodes, []);
+  assert.ok(Array.isArray(movie.json.similar));
+  assert.ok(movie.json.similar.length > 0);
+  assert.ok(movie.json.similar.every((i) => i.type === 'movie' && i.id !== 'demo:sintel'));
+
+  // Lookup by internal id works the same as by slug.
+  const byId = await s.get('/api/titles/demo%3Asintel');
+  assert.equal(byId.status, 200);
+  assert.equal(byId.json.slug, 'sintel-2010');
+
+  const series = await s.get('/api/titles/pioneer-one-2011');
+  assert.equal(series.status, 200);
+  assert.equal(series.json.type, 'series');
+  assert.equal(series.json.initialSeason, 1);
+  assert.deepEqual(
+    series.json.seasons.map((x) => ({ season: x.season, name: x.name, episodeCount: x.episodeCount })),
+    [{ season: 1, name: 'Season 1', episodeCount: 2 }],
+  );
+  assert.deepEqual(series.json.episodes.map((e) => [e.season, e.episode, e.name]), [
+    [1, 1, 'Earthfall'],
+    [1, 2, 'The Man from Mars'],
+  ]);
+  assert.match(series.json.episodes[0].still, /^\/api\/art\/backdrop\//);
+
+  const missing = await s.get('/api/titles/no-such-title');
+  assert.equal(missing.status, 404);
+  assert.deepEqual(missing.json, { error: { code: 'not_found', message: 'Title not found.' } });
+
+  const season1 = await s.get('/api/titles/pioneer-one-2011/season/1');
+  assert.equal(season1.status, 200);
+  assert.equal(season1.json.titleId, 'demo:pioneer-one');
+  assert.equal(season1.json.season, 1);
+  assert.equal(season1.json.episodes.length, 2);
+
+  const season9 = await s.get('/api/titles/pioneer-one-2011/season/9');
+  assert.equal(season9.status, 200);
+  assert.deepEqual(season9.json.episodes, []);
+
+  const notSeries = await s.get('/api/titles/sintel-2010/season/1');
+  assert.equal(notSeries.status, 400);
+  assert.equal(notSeries.json.error.message, 'Title is not a series.');
+
+  const badSeason = await s.get('/api/titles/pioneer-one-2011/season/abc');
+  assert.equal(badSeason.status, 400);
+  assert.equal(badSeason.json.error.message, 'Invalid season number.');
+
+  const negativeSeason = await s.get('/api/titles/pioneer-one-2011/season/-1');
+  assert.equal(negativeSeason.status, 400);
+
+  const unknownSeason = await s.get('/api/titles/nope/season/1');
+  assert.equal(unknownSeason.status, 404);
+});
+
+/* ------------------------------------------------------------------ */
+/* Sources                                                             */
+/* ------------------------------------------------------------------ */
+
+test('movie sources are signed proxy URLs for verified demo streams', async () => {
+  const s = new Session(srv.base);
+  await s.get('/api/list');
+
+  const res = await s.get('/api/titles/sintel-2010/sources');
+  assert.equal(res.status, 200);
+  assert.equal(res.json.titleId, 'demo:sintel');
+  assert.equal(res.json.type, 'movie');
+  assert.equal(res.json.season, null);
+  assert.equal(res.json.episode, null);
+  assert.deepEqual(res.json.skipped, []);
+  assert.equal(res.json.sources.length, 2);
+
+  const [hd, sd] = res.json.sources;
+  assert.deepEqual(
+    { id: hd.id, providerId: hd.providerId, providerName: hd.providerName, mode: hd.mode, kind: hd.kind, label: hd.label, quality: hd.quality, verified: hd.verified },
+    { id: 'demo:0', providerId: 'demo', providerName: 'Open Library', mode: 'direct', kind: 'mp4', label: 'MP4 · 872p', quality: '872p', verified: 'demo' },
+  );
+  const hdPayload = decodeProxyToken(hd.url);
+  assert.equal(hdPayload.u, 'https://archive.org/download/Sintel/sintel-2048-stereo.mp4');
+  assert.deepEqual(hdPayload.h, {});
+  const sdPayload = decodeProxyToken(sd.url);
+  assert.equal(sdPayload.u, 'https://archive.org/download/Sintel/sintel-2048-stereo_512kb.mp4');
+  assert.equal(sd.label, 'MP4 · 240p');
+
+  const tos = await s.get('/api/titles/tears-of-steel-2012/sources');
+  assert.equal(tos.status, 200);
+  assert.deepEqual(tos.json.sources.map((x) => [x.kind, x.label, x.quality]), [
+    ['hls', 'HLS · Adaptive', 'Auto'],
+    ['mp4', 'MP4 · 360p', '360p'],
+  ]);
+  assert.equal(
+    decodeProxyToken(tos.json.sources[0].url).u,
+    'https://demo.unified-streaming.com/k8s/features/stable/video/tears-of-steel/tears-of-steel.ism/.m3u8',
+  );
+  assert.equal(
+    decodeProxyToken(tos.json.sources[1].url).u,
+    'https://archive.org/download/Tears-of-Steel/tears_of_steel_720p.mp4',
+  );
+});
+
+test('series sources require season and episode and resolve per episode', async () => {
+  const s = new Session(srv.base);
+  await s.get('/api/list');
+
+  const missing = await s.get('/api/titles/pioneer-one-2011/sources');
+  assert.equal(missing.status, 400);
+  assert.equal(missing.json.error.message, 'season and episode are required for a series.');
+
+  const onlySeason = await s.get('/api/titles/pioneer-one-2011/sources?season=1');
+  assert.equal(onlySeason.status, 400);
+
+  const bad = await s.get('/api/titles/pioneer-one-2011/sources?season=abc&episode=1');
+  assert.equal(bad.status, 400);
+
+  const ep1 = await s.get('/api/titles/pioneer-one-2011/sources?season=1&episode=1');
+  assert.equal(ep1.status, 200);
+  assert.equal(ep1.json.season, 1);
+  assert.equal(ep1.json.episode, 1);
+  assert.equal(ep1.json.sources.length, 1);
+  assert.equal(ep1.json.sources[0].label, 'MP4 · 480p');
+  assert.equal(
+    decodeProxyToken(ep1.json.sources[0].url).u,
+    'https://archive.org/download/pioneer-one/data/season%201/01.mp4',
+  );
+
+  const ep2 = await s.get('/api/titles/pioneer-one-2011/sources?season=1&episode=2');
+  assert.equal(ep2.status, 200);
+  assert.equal(
+    decodeProxyToken(ep2.json.sources[0].url).u,
+    'https://archive.org/download/pioneer-one/data/season%201/02.mp4',
+  );
+
+  const epNone = await s.get('/api/titles/pioneer-one-2011/sources?season=1&episode=99');
+  assert.equal(epNone.status, 200);
+  assert.deepEqual(epNone.json.sources, []);
+  assert.deepEqual(epNone.json.skipped, []);
+
+  const llm = await s.get('/api/titles/caminandes-2013/sources?season=1&episode=3');
+  assert.equal(llm.status, 200);
+  assert.equal(llm.json.sources.length, 1);
+  assert.equal(
+    decodeProxyToken(llm.json.sources[0].url).u,
+    'https://archive.org/download/CaminandesLlamigos/Caminandes_%20Llamigos-1080p.mp4',
+  );
+
+  const unknown = await s.get('/api/titles/nope/sources');
+  assert.equal(unknown.status, 404);
+});
+
+/* ------------------------------------------------------------------ */
+/* Watchlist, progress, reports                                        */
+/* ------------------------------------------------------------------ */
+
+test('watchlist is isolated per anonymous cookie and toggles cleanly', async () => {
+  const a = new Session(srv.base);
+  const b = new Session(srv.base);
+
+  const initial = await a.get('/api/list');
+  assert.equal(initial.status, 200);
+  assert.deepEqual(initial.json, { watchlist: [], continue: [] });
+
+  const on = await a.post('/api/watchlist/sintel-2010');
+  assert.equal(on.status, 200);
+  assert.deepEqual(on.json, { titleId: 'demo:sintel', inWatchlist: true });
+
+  const listA = await a.get('/api/list');
+  assert.equal(listA.json.watchlist.length, 1);
+  assert.equal(listA.json.watchlist[0].title, 'Sintel');
+  assert.equal(listA.json.watchlist[0].slug, 'sintel-2010');
+
+  const detailA = await a.get('/api/titles/sintel-2010');
+  assert.equal(detailA.json.inWatchlist, true);
+
+  // A different browser gets its own cookie and sees nothing from A.
+  const listB = await b.get('/api/list');
+  assert.deepEqual(listB.json, { watchlist: [], continue: [] });
+  const detailB = await b.get('/api/titles/sintel-2010');
+  assert.equal(detailB.json.inWatchlist, false);
+
+  const off = await a.post('/api/watchlist/sintel-2010');
+  assert.deepEqual(off.json, { titleId: 'demo:sintel', inWatchlist: false });
+  assert.deepEqual((await a.get('/api/list')).json.watchlist, []);
+
+  const missing = await a.post('/api/watchlist/nope');
+  assert.equal(missing.status, 404);
+  assert.equal(missing.json.error.message, 'Title not found.');
+
+  // Series can be saved too, and a fresh client can save by slug.
+  const series = await b.post('/api/watchlist/pioneer-one-2011');
+  assert.deepEqual(series.json, { titleId: 'demo:pioneer-one', inWatchlist: true });
+  assert.equal((await b.get('/api/list')).json.watchlist[0].title, 'Pioneer One');
+});
+
+test('progress tracks movies and series, resumes episodes and hides finished items', async () => {
+  const s = new Session(srv.base);
+  await s.get('/api/list');
+
+  const saved = await s.post('/api/progress', { titleId: 'sintel-2010', position: 60, duration: 600 });
+  assert.equal(saved.status, 200);
+  assert.deepEqual(saved.json, { titleId: 'demo:sintel', season: 0, episode: 0, position: 60, duration: 600 });
+
+  let list = (await s.get('/api/list')).json;
+  assert.equal(list.continue.length, 1);
+  assert.equal(list.continue[0].title, 'Sintel');
+  assert.equal(list.continue[0].slug, 'sintel-2010');
+  assert.equal(list.continue[0].progress.position, 60);
+  assert.equal(list.continue[0].progress.duration, 600);
+  assert.equal(list.continue[0].progress.percent, 10);
+  assert.equal(list.continue[0].progress.season, 0);
+  assert.equal(list.continue[0].progress.episode, 0);
+
+  let detail = (await s.get('/api/titles/sintel-2010')).json;
+  assert.equal(detail.progress.position, 60);
+  assert.equal(detail.progress.percent, 10);
+  assert.equal(detail.progress.finished, false);
+
+  // Saving again updates the same row instead of duplicating it.
+  await s.post('/api/progress', { titleId: 'sintel-2010', position: 120, duration: 600 });
+  list = (await s.get('/api/list')).json;
+  assert.equal(list.continue.length, 1);
+  assert.equal(list.continue[0].progress.percent, 20);
+
+  // Series progress is per episode.
+  const ep2 = await s.post('/api/progress', { titleId: 'pioneer-one-2011', season: 1, episode: 2, position: 150, duration: 1000 });
+  assert.equal(ep2.status, 200);
+  assert.deepEqual(ep2.json, { titleId: 'demo:pioneer-one', season: 1, episode: 2, position: 150, duration: 1000 });
+
+  list = (await s.get('/api/list')).json;
+  assert.equal(list.continue.length, 2);
+  assert.equal(list.continue[0].title, 'Pioneer One');
+  assert.equal(list.continue[0].progress.season, 1);
+  assert.equal(list.continue[0].progress.episode, 2);
+  assert.equal(list.continue[0].progress.percent, 15);
+
+  detail = (await s.get('/api/titles/pioneer-one-2011')).json;
+  assert.equal(detail.progress.season, 1);
+  assert.equal(detail.progress.episode, 2);
+  assert.equal(detail.progress.episodeName, 'The Man from Mars');
+  assert.equal(detail.progress.finished, false);
+  assert.equal(detail.progress.next, null);
+  assert.equal(detail.initialSeason, 1);
+
+  // Finishing episode 1 marks it finished, points at episode 2, and leaves ep 2 as the continue entry.
+  await s.post('/api/progress', { titleId: 'pioneer-one-2011', season: 1, episode: 1, position: 990, duration: 1000 });
+  detail = (await s.get('/api/titles/pioneer-one-2011')).json;
+  assert.equal(detail.progress.finished, true);
+  assert.deepEqual(detail.progress.next, { season: 1, episode: 2 });
+  assert.equal(detail.progress.episodeName, 'Earthfall');
+
+  list = (await s.get('/api/list')).json;
+  const pioneerEntry = list.continue.find((i) => i.id === 'demo:pioneer-one');
+  assert.equal(pioneerEntry.progress.season, 1);
+  assert.equal(pioneerEntry.progress.episode, 2);
+  assert.equal(pioneerEntry.progress.percent, 15);
+
+  // A movie watched past 95% drops out of Continue Watching.
+  await s.post('/api/progress', { titleId: 'sintel-2010', position: 590, duration: 600 });
+  list = (await s.get('/api/list')).json;
+  assert.deepEqual(list.continue.map((i) => i.id), ['demo:pioneer-one']);
+  detail = (await s.get('/api/titles/sintel-2010')).json;
+  assert.equal(detail.progress.finished, true);
+
+  // Values are clamped to 24h.
+  await s.post('/api/progress', { titleId: 'coffee-run-2020', position: 1e9, duration: 1e9 });
+  const clamped = (await s.get('/api/titles/coffee-run-2020')).json;
+  assert.equal(clamped.progress.position, 86400);
+  assert.equal(clamped.progress.duration, 86400);
+  assert.equal(clamped.progress.percent, 100);
+
+  // Bad input fails closed with a clear error.
+  const negative = await s.post('/api/progress', { titleId: 'sintel-2010', position: -1, duration: 600 });
+  assert.equal(negative.status, 400);
+  assert.equal(negative.json.error.message, 'Position and duration must be non-negative numbers.');
+
+  const nan = await s.post('/api/progress', { titleId: 'sintel-2010', position: 'abc', duration: 600 });
+  assert.equal(nan.status, 400);
+
+  const noDuration = await s.post('/api/progress', { titleId: 'sintel-2010', position: 10 });
+  assert.equal(noDuration.status, 400);
+
+  const badEpisode = await s.post('/api/progress', { titleId: 'pioneer-one-2011', season: 1, episode: 0, position: 10, duration: 100 });
+  assert.equal(badEpisode.status, 400);
+  assert.equal(badEpisode.json.error.message, 'Season and episode are required for a series.');
+
+  const badSeason = await s.post('/api/progress', { titleId: 'pioneer-one-2011', season: -1, episode: 1, position: 10, duration: 100 });
+  assert.equal(badSeason.status, 400);
+
+  const unknown = await s.post('/api/progress', { titleId: 'nope', position: 10, duration: 100 });
+  assert.equal(unknown.status, 404);
+
+  // Removing progress clears all episodes of the title for this client only.
+  const removed = await s.del('/api/progress/pioneer-one-2011');
+  assert.equal(removed.status, 200);
+  assert.deepEqual(removed.json, { titleId: 'demo:pioneer-one' });
+  assert.deepEqual((await s.get('/api/list')).json.continue, []);
+  assert.equal((await s.get('/api/titles/pioneer-one-2011')).json.progress, null);
+
+  const removedMissing = await s.del('/api/progress/nope');
+  assert.equal(removedMissing.status, 404);
+});
+
+test('reports accept movie and series feedback and validate the payload', async () => {
+  const s = new Session(srv.base);
+  await s.get('/api/list');
+
+  const movieReport = await s.post('/api/reports', {
+    titleId: 'sintel-2010',
+    providerId: 'demo',
+    note: '  Audio drifts around the five minute mark.  ',
+  });
+  assert.equal(movieReport.status, 201);
+  assert.equal(movieReport.json.titleId, 'demo:sintel');
+  assert.ok(Number.isInteger(movieReport.json.id) && movieReport.json.id > 0);
+
+  const seriesReport = await s.post('/api/reports', {
+    titleId: 'pioneer-one-2011',
+    season: 1,
+    episode: 2,
+    note: 'Subtitles out of sync.',
+  });
+  assert.equal(seriesReport.status, 201);
+  assert.equal(seriesReport.json.titleId, 'demo:pioneer-one');
+  assert.ok(seriesReport.json.id > movieReport.json.id);
+
+  const missingTitle = await s.post('/api/reports', { titleId: 'nope', note: 'x' });
+  assert.equal(missingTitle.status, 404);
+
+  const malformed = await s.request('/api/reports', { method: 'POST', raw: '{"titleId": ' });
+  assert.equal(malformed.status, 400);
+  assert.equal(malformed.json.error.code, 'bad_json');
+
+  const tooLarge = await s.request('/api/reports', {
+    method: 'POST',
+    raw: JSON.stringify({ titleId: 'sintel-2010', note: 'a'.repeat(140_000) }),
+  });
+  assert.equal(tooLarge.status, 413);
+  assert.equal(tooLarge.json.error.code, 'too_large');
+});
+
+test('proxy route is mounted on the public API and rejects unsigned requests', async () => {
+  const s = new Session(srv.base);
+  const res = await s.get('/api/proxy?t=unsigned');
+  assert.equal(res.status, 403);
+  assert.equal(res.json.error.code, 'bad_token');
+});

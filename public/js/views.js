@@ -1,0 +1,1674 @@
+import { api, sendProgressBeacon } from './api.js';
+import { createPlayer } from './player.js';
+import {
+  h,
+  icon,
+  toast,
+  openModal,
+  cardEl,
+  rowSection,
+  loadingEl,
+  emptyEl,
+  fmtRuntime,
+  fmtDate,
+  fmtRating,
+  epCode,
+  watchHref,
+  titleHref,
+  resumeTarget,
+  watchTargetFor,
+  progressLabel,
+} from './ui.js';
+
+/* ---------------------------------- helpers ---------------------------------- */
+
+function mountKids(el, ...kids) {
+  const frag = document.createDocumentFragment();
+  const add = (k) => {
+    if (k === null || k === undefined || k === false) return;
+    if (Array.isArray(k)) k.forEach(add);
+    else if (k instanceof Node) frag.appendChild(k);
+    else frag.appendChild(document.createTextNode(String(k)));
+  };
+  kids.forEach(add);
+  el.replaceChildren(frag);
+}
+
+function toIntParam(v) {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  return Number.isInteger(n) ? n : null;
+}
+
+function notFoundEl(title = 'Page not found', text = 'That page does not exist.') {
+  return emptyEl(title, text, [
+    h('a', { class: 'btn btn-primary', href: '/', 'data-link': '' }, 'Go home'),
+    h('a', { class: 'btn btn-ghost', href: '/movies', 'data-link': '' }, 'Browse movies'),
+  ]);
+}
+
+function errorEl(title, text, onRetry) {
+  return emptyEl(title, text || 'Something went wrong.', [
+    onRetry
+      ? h('button', { class: 'btn btn-primary', type: 'button', onclick: onRetry }, icon('refresh', 18), 'Try again')
+      : null,
+    h('a', { class: 'btn btn-ghost', href: '/', 'data-link': '' }, 'Go home'),
+  ]);
+}
+
+function watchSeasonHref(detail, season) {
+  return `/watch/${encodeURIComponent(detail.slug)}?season=${season}`;
+}
+
+/* ---------------------------------- modals ---------------------------------- */
+
+function openReportModal({ titleId, title, season = null, episode = null, providerId = null }) {
+  const note = h('textarea', {
+    class: 'input',
+    rows: '5',
+    maxlength: '500',
+    placeholder: 'Wrong episode, audio out of sync, the stream will not play…',
+  });
+  const errBox = h('p', { class: 'form-error hidden' });
+  const submitBtn = h('button', { class: 'btn btn-primary', type: 'button' }, 'Send report');
+  let busy = false;
+
+  const form = h(
+    'form',
+    { class: 'form' },
+    h('p', { class: 'modal-lead' }, `Tell us what is wrong with “${title}”.`),
+    season !== null
+      ? h('p', { class: 'form-hint' }, `Episode: ${epCode(season, episode)}`)
+      : null,
+    providerId ? h('p', { class: 'form-hint' }, `Source: ${providerId}`) : null,
+    h(
+      'label',
+      { class: 'field' },
+      h('span', { class: 'field-label' }, 'What happened?'),
+      note,
+    ),
+    errBox,
+  );
+
+  const modal = openModal({
+    title: 'Report a problem',
+    body: form,
+    footer: [
+      h('button', { class: 'btn btn-ghost', type: 'button', onclick: () => modal.close() }, 'Cancel'),
+      submitBtn,
+    ],
+  });
+
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    submitBtn.click();
+  });
+
+  submitBtn.addEventListener('click', async () => {
+    if (busy) return;
+    busy = true;
+    submitBtn.disabled = true;
+    errBox.classList.add('hidden');
+    try {
+      await api.report({
+        titleId,
+        season: season ?? null,
+        episode: episode ?? null,
+        providerId: providerId || null,
+        note: note.value.trim(),
+      });
+      modal.close();
+      toast('Report sent — an admin will take a look.', 'ok');
+    } catch (err) {
+      errBox.textContent = err.message || 'Could not send the report.';
+      errBox.classList.remove('hidden');
+      submitBtn.disabled = false;
+      busy = false;
+    }
+  });
+}
+
+function openTrailerModal(title, key) {
+  if (!key) return;
+  const frame = h('iframe', {
+    class: 'trailer-frame',
+    src: `https://www.youtube-nocookie.com/embed/${encodeURIComponent(key)}?autoplay=1&rel=0`,
+    title: `${title} trailer`,
+    allow: 'autoplay; encrypted-media; fullscreen; picture-in-picture',
+    allowfullscreen: true,
+  });
+  openModal({
+    title: `${title} — Trailer`,
+    body: h('div', { class: 'trailer-wrap' }, frame),
+    wide: true,
+    onClose: () => {
+      frame.src = 'about:blank';
+    },
+  });
+}
+
+/* --------------------------------- billboard --------------------------------- */
+
+function buildBillboard(slides) {
+  const root = h('section', {
+    class: 'billboard',
+    'aria-roledescription': 'carousel',
+    'aria-label': 'Featured titles',
+  });
+  const slideEls = [];
+  const dotBtns = [];
+  let index = 0;
+  let timer = null;
+  let paused = false;
+  const reduced = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+
+  slides.forEach((item, i) => {
+    const kind = item.type === 'series' ? 'Series' : 'Film';
+    const metaParts = [kind];
+    if (item.year) metaParts.push(String(item.year));
+    if (item.type === 'movie' && item.runtime) metaParts.push(fmtRuntime(item.runtime));
+    if (item.type === 'series' && item.seasonsCount) {
+      metaParts.push(`${item.seasonsCount} season${item.seasonsCount === 1 ? '' : 's'}`);
+    }
+    if (item.rating) metaParts.push(`★ ${fmtRating(item.rating)}`);
+
+    const slide = h(
+      'div',
+      {
+        class: 'bb-slide',
+        role: 'group',
+        'aria-roledescription': 'slide',
+        'aria-label': `${i + 1} of ${slides.length}: ${item.title}`,
+      },
+      h('img', {
+        class: 'bb-img',
+        src: item.backdrop || item.poster,
+        alt: '',
+        decoding: 'async',
+      }),
+      h('div', { class: 'bb-shade' }),
+      h(
+        'div',
+        { class: 'bb-content' },
+        h(
+          'div',
+          { class: 'bb-badges' },
+          h('span', { class: 'badge badge-accent' }, kind),
+          item.rating ? h('span', { class: 'badge' }, `★ ${fmtRating(item.rating)}`) : null,
+          h('span', { class: 'bb-genres' }, (item.genres || []).slice(0, 3).join(' · ')),
+        ),
+        h('h1', { class: 'bb-title' }, item.title),
+        h('p', { class: 'bb-meta' }, metaParts.join(' · ')),
+        item.overview ? h('p', { class: 'bb-overview' }, item.overview) : null,
+        h(
+          'div',
+          { class: 'bb-actions' },
+          h(
+            'a',
+            {
+              class: 'btn btn-primary btn-lg',
+              href: watchHref(item),
+              'data-link': '',
+              'aria-label': `Watch ${item.title}`,
+            },
+            icon('play', 20),
+            'Watch now',
+          ),
+          h(
+            'a',
+            {
+              class: 'btn btn-ghost btn-lg',
+              href: titleHref(item),
+              'data-link': '',
+              'aria-label': `More info about ${item.title}`,
+            },
+            icon('info', 20),
+            'More info',
+          ),
+        ),
+      ),
+    );
+    slideEls.push(slide);
+    root.appendChild(slide);
+  });
+
+  const dots = h('div', { class: 'bb-dots', role: 'tablist', 'aria-label': 'Choose featured title' });
+  slides.forEach((item, i) => {
+    const dot = h('button', {
+      class: 'bb-dot',
+      type: 'button',
+      role: 'tab',
+      'aria-label': `Show ${item.title}`,
+      onclick: () => show(i, true),
+    });
+    dotBtns.push(dot);
+    dots.appendChild(dot);
+  });
+  root.appendChild(dots);
+
+  function show(next, manual = false) {
+    if (!slides.length) return;
+    index = ((next % slides.length) + slides.length) % slides.length;
+    slideEls.forEach((s, i) => {
+      const active = i === index;
+      s.classList.toggle('is-active', active);
+      if (active) s.removeAttribute('inert');
+      else s.setAttribute('inert', '');
+      s.setAttribute('aria-hidden', active ? 'false' : 'true');
+    });
+    dotBtns.forEach((d, i) => {
+      d.classList.toggle('is-active', i === index);
+      d.setAttribute('aria-selected', i === index ? 'true' : 'false');
+    });
+    if (manual) restart();
+  }
+
+  function restart() {
+    clearInterval(timer);
+    timer = null;
+    if (reduced || paused || slides.length < 2) return;
+    timer = setInterval(() => show(index + 1), 9000);
+  }
+
+  root.addEventListener('pointerenter', () => {
+    paused = true;
+    clearInterval(timer);
+    timer = null;
+  });
+  root.addEventListener('pointerleave', () => {
+    paused = false;
+    restart();
+  });
+  root.addEventListener('focusin', () => {
+    paused = true;
+    clearInterval(timer);
+    timer = null;
+  });
+  root.addEventListener('focusout', (e) => {
+    if (e.relatedTarget && root.contains(e.relatedTarget)) return;
+    paused = false;
+    restart();
+  });
+
+  show(0);
+  restart();
+
+  return {
+    el: root,
+    cleanup() {
+      clearInterval(timer);
+      timer = null;
+    },
+  };
+}
+
+/* ----------------------------------- home ----------------------------------- */
+
+export function homeView(el, ctx) {
+  const ac = new AbortController();
+  let disposed = false;
+  let billboardCleanup = null;
+  ctx.setSearchInput('');
+  mountKids(el, loadingEl('Loading home…'));
+
+  (async () => {
+    let home;
+    let list = { continue: [] };
+    try {
+      const [homeRes, listRes] = await Promise.all([
+        api.home(ac.signal),
+        api.list(ac.signal).catch(() => ({ continue: [] })),
+      ]);
+      home = homeRes;
+      list = listRes;
+    } catch (err) {
+      if (disposed || err?.name === 'AbortError') return;
+      mountKids(el, errorEl('Could not load the home page', err.message, () => ctx.navigate('/')));
+      return;
+    }
+    if (disposed) return;
+
+    const frag = document.createDocumentFragment();
+
+    if (home.billboard?.length) {
+      const bb = buildBillboard(home.billboard);
+      billboardCleanup = bb.cleanup;
+      frag.appendChild(bb.el);
+    }
+
+    const wrap = h('div', { class: 'page home-page' });
+
+    if (!home.billboard?.length) {
+      wrap.appendChild(
+        h(
+          'div',
+          { class: 'page-head' },
+          h('h1', { class: 'page-title' }, 'Movies and series'),
+          h('p', { class: 'page-sub' }, 'Press play on anything below.'),
+        ),
+      );
+    }
+
+    const cont = list.continue || [];
+    if (cont.length) {
+      const continueNodes = new Map();
+      const section = rowSection('Continue Watching', cont, {
+        renderItem: (item) => {
+          const node = cardEl(item, {
+            href: watchHref(
+              item,
+              item.type === 'series' ? item.progress.season : null,
+              item.type === 'series' ? item.progress.episode : null,
+            ),
+            progress: { percent: item.progress.percent },
+            note: progressLabel(item),
+            removeLabel: 'Remove progress for',
+            onRemove: async (it) => {
+              try {
+                await api.removeProgress(it.id);
+                continueNodes.get(it.id)?.remove();
+                continueNodes.delete(it.id);
+                toast(`Removed “${it.title}” from Continue Watching.`, 'ok');
+                if (section.querySelector('.row-track')?.children.length === 0) section.remove();
+              } catch (err) {
+                toast(err.message || 'Could not remove progress.', 'error');
+              }
+            },
+          });
+          continueNodes.set(item.id, node);
+          return node;
+        },
+      });
+      wrap.appendChild(section);
+    }
+
+    for (const row of home.rows || []) {
+      if (!row.items?.length) continue;
+      const allSeries = row.items.every((i) => i.type === 'series');
+      const allMovies = row.items.every((i) => i.type === 'movie');
+      const seeAllHref = allSeries ? '/series' : allMovies ? '/movies' : null;
+      wrap.appendChild(rowSection(row.title, row.items, { seeAllHref }));
+    }
+
+    frag.appendChild(wrap);
+    mountKids(el, frag);
+    ctx.setTitle('');
+  })();
+
+  return () => {
+    disposed = true;
+    ac.abort();
+    if (billboardCleanup) billboardCleanup();
+  };
+}
+
+/* ---------------------------------- browse ---------------------------------- */
+
+const SORT_OPTIONS = [
+  ['popular', 'Most popular'],
+  ['rating', 'Top rated'],
+  ['newest', 'Recently added'],
+  ['release', 'Newest releases'],
+  ['title', 'A to Z'],
+];
+const SORT_KEYS = new Set(SORT_OPTIONS.map(([value]) => value));
+
+export function browseView(el, ctx, params = {}) {
+  const type = params.type === 'series' ? 'series' : 'movie';
+  const noun = type === 'series' ? 'Series' : 'Movies';
+  const basePath = type === 'series' ? '/series' : '/movies';
+  const state = {
+    genre: String(params.genre || '').trim(),
+    sort: SORT_KEYS.has(params.sort) ? params.sort : 'popular',
+    page: 1,
+    pages: 1,
+  };
+  let disposed = false;
+  let reqSeq = 0;
+  let currentAc = null;
+  let genreData = [];
+
+  ctx.setSearchInput('');
+
+  const chipRow = h('div', { class: 'chips', role: 'group', 'aria-label': 'Filter by genre' });
+  const countEl = h('span', { class: 'result-count' });
+  const sortSelect = h(
+    'select',
+    { class: 'select', 'aria-label': 'Sort titles' },
+    SORT_OPTIONS.map(([value, label]) => h('option', { value, selected: value === state.sort }, label)),
+  );
+  const grid = h('div', { class: 'grid grid-cards' });
+  const moreWrap = h('div', { class: 'load-more' });
+
+  const pageRoot = h(
+    'div',
+    { class: 'page page-browse' },
+    h(
+      'div',
+      { class: 'page-head' },
+      h('h1', { class: 'page-title' }, noun),
+      h(
+        'p',
+        { class: 'page-sub' },
+        type === 'series'
+          ? 'Every series in the library, season by season.'
+          : 'Every film in the library, ready to play.',
+      ),
+    ),
+    h(
+      'div',
+      { class: 'browse-controls' },
+      chipRow,
+      h('div', { class: 'browse-sort' }, countEl, sortSelect),
+    ),
+    grid,
+    moreWrap,
+  );
+  mountKids(el, pageRoot);
+  mountKids(grid, loadingEl('Loading titles…'));
+
+  function syncUrl() {
+    const sp = new URLSearchParams();
+    if (state.genre) sp.set('genre', state.genre);
+    if (state.sort !== 'popular') sp.set('sort', state.sort);
+    const query = sp.toString();
+    ctx.setUrl(`${basePath}${query ? `?${query}` : ''}`);
+  }
+
+  function selectGenre(name) {
+    if (state.genre === name) return;
+    state.genre = name;
+    state.page = 1;
+    renderChips();
+    syncUrl();
+    load(true);
+  }
+
+  function renderChips() {
+    const list = [{ name: '', label: 'All', count: null }].concat(
+      genreData.map((g) => ({ name: g.name, label: g.name, count: g.count })),
+    );
+    if (state.genre && !genreData.some((g) => g.name === state.genre)) {
+      list.push({ name: state.genre, label: state.genre, count: null });
+    }
+    const btns = list.map((g) =>
+      h(
+        'button',
+        {
+          class: `chip ${state.genre === g.name ? 'is-active' : ''}`,
+          type: 'button',
+          'aria-pressed': state.genre === g.name ? 'true' : 'false',
+          onclick: () => selectGenre(g.name),
+        },
+        g.label,
+        g.count !== null ? h('span', { class: 'chip-count' }, String(g.count)) : null,
+      ),
+    );
+    chipRow.replaceChildren(...btns);
+  }
+
+  function renderMore() {
+    if (state.page < state.pages) {
+      moreWrap.replaceChildren(
+        h(
+          'button',
+          {
+            class: 'btn btn-ghost',
+            type: 'button',
+            onclick: () => {
+              state.page += 1;
+              load(false);
+            },
+          },
+          'Load more',
+        ),
+      );
+    } else {
+      moreWrap.replaceChildren();
+    }
+  }
+
+  async function load(reset) {
+    if (reset) state.page = 1;
+    const seq = ++reqSeq;
+    if (currentAc) currentAc.abort();
+    const ac = new AbortController();
+    currentAc = ac;
+    if (reset) {
+      mountKids(grid, loadingEl('Loading titles…'));
+      moreWrap.replaceChildren();
+    } else {
+      const btn = moreWrap.querySelector('button');
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Loading…';
+      }
+    }
+    try {
+      const data = await api.titles(
+        { type, genre: state.genre, sort: state.sort, page: state.page, perPage: 30 },
+        ac.signal,
+      );
+      if (disposed || seq !== reqSeq) return;
+      state.page = data.page;
+      state.pages = data.pages;
+      countEl.textContent = `${data.total} title${data.total === 1 ? '' : 's'}`;
+      const cards = data.items.map((it) => cardEl(it));
+      if (reset) {
+        if (!cards.length) {
+          mountKids(
+            grid,
+            emptyEl('Nothing matches those filters', 'Try another genre, or clear the filter.', [
+              h('button', { class: 'btn btn-primary', type: 'button', onclick: () => selectGenre('') }, 'Show all'),
+            ]),
+          );
+        } else {
+          mountKids(grid, cards);
+        }
+      } else if (cards.length) {
+        grid.append(...cards);
+      }
+      renderMore();
+    } catch (err) {
+      if (disposed || seq !== reqSeq || err?.name === 'AbortError') return;
+      if (reset) {
+        mountKids(
+          grid,
+          errorEl('Could not load titles', err.message, () => {
+            load(true);
+          }),
+        );
+      } else {
+        toast(err.message || 'Could not load more titles.', 'error');
+        renderMore();
+      }
+    }
+  }
+
+  sortSelect.addEventListener('change', () => {
+    state.sort = SORT_KEYS.has(sortSelect.value) ? sortSelect.value : 'popular';
+    state.page = 1;
+    syncUrl();
+    load(true);
+  });
+
+  (async () => {
+    const [genresRes] = await Promise.allSettled([api.genres(type), load(true)]);
+    if (disposed) return;
+    genreData = genresRes.status === 'fulfilled' ? genresRes.value.genres || [] : [];
+    renderChips();
+  })();
+
+  return () => {
+    disposed = true;
+    if (currentAc) currentAc.abort();
+  };
+}
+
+/* ---------------------------------- search ---------------------------------- */
+
+export function searchView(el, ctx, params = {}) {
+  const q = String(params.q || '').trim();
+  ctx.setSearchInput(q);
+  const ac = new AbortController();
+  let disposed = false;
+
+  const headTitle = q ? `Results for “${q}”` : 'Search';
+  const headSub = h(
+    'p',
+    { class: 'page-sub' },
+    q ? '' : 'Find a movie or series by name — or jump into what is popular right now.',
+  );
+  const gridHost = h('div', { class: 'grid grid-cards' });
+
+  mountKids(
+    el,
+    h(
+      'div',
+      { class: 'page page-search' },
+      h('div', { class: 'page-head' }, h('h1', { class: 'page-title' }, headTitle), headSub),
+      h('h2', { class: 'section-title' }, q ? 'Results' : 'Popular right now'),
+      gridHost,
+    ),
+  );
+  mountKids(gridHost, loadingEl(q ? 'Searching…' : 'Loading popular titles…'));
+
+  function isEmptyMessage() {
+    return emptyEl(
+      q ? `No matches for “${q}”` : 'Nothing in the library yet',
+      q ? 'Check the spelling or try a shorter title.' : 'Seed the catalog or add titles from the admin panel.',
+      [
+        h('a', { class: 'btn btn-primary', href: '/movies', 'data-link': '' }, 'Browse movies'),
+        h('a', { class: 'btn btn-ghost', href: '/series', 'data-link': '' }, 'Browse series'),
+      ],
+    );
+  }
+
+  (async () => {
+    try {
+      const items = q
+        ? (await api.search(q, ac.signal)).items || []
+        : (await api.titles({ sort: 'popular', perPage: 24 }, ac.signal)).items || [];
+      if (disposed) return;
+      if (!items.length) {
+        mountKids(gridHost, isEmptyMessage());
+        return;
+      }
+      if (q) headSub.textContent = `${items.length} result${items.length === 1 ? '' : 's'}`;
+      mountKids(gridHost, items.map((it) => cardEl(it)));
+    } catch (err) {
+      if (disposed || err?.name === 'AbortError') return;
+      mountKids(
+        gridHost,
+        errorEl('Search failed', err.message, () => {
+          ctx.navigate(location.pathname + location.search);
+        }),
+      );
+    }
+  })();
+
+  return () => {
+    disposed = true;
+    ac.abort();
+  };
+}
+
+/* ---------------------------------- detail ---------------------------------- */
+
+export function detailView(el, ctx, params = {}) {
+  const slug = String(params.slug || '');
+  const ac = new AbortController();
+  let disposed = false;
+  ctx.setSearchInput('');
+  mountKids(el, loadingEl('Loading title…'));
+
+  (async () => {
+    let detail;
+    try {
+      detail = await api.title(slug, ac.signal);
+    } catch (err) {
+      if (disposed || err?.name === 'AbortError') return;
+      if (err?.status === 404) {
+        mountKids(el, notFoundEl('Title not found', 'That title is not in the library (yet).'));
+      } else {
+        mountKids(
+          el,
+          errorEl('Could not load this title', err.message, () => ctx.navigate(location.pathname)),
+        );
+      }
+      return;
+    }
+    if (disposed) return;
+    ctx.setTitle(detail.title);
+    renderDetail(el, ctx, detail, () => disposed);
+  })();
+
+  return () => {
+    disposed = true;
+    ac.abort();
+  };
+}
+
+function renderDetail(el, ctx, detail, isDisposed) {
+  const isSeries = detail.type === 'series';
+  const target = watchTargetFor(detail);
+  const primaryHref = watchHref(detail, target.season, target.episode);
+  const seasonCount =
+    (detail.seasons || []).filter((s) => s.episodeCount > 0).length ||
+    detail.seasonsCount ||
+    (isSeries ? 1 : 0);
+
+  const metaBits = [];
+  if (detail.year) metaBits.push(String(detail.year));
+  if (isSeries) metaBits.push(`${seasonCount} season${seasonCount === 1 ? '' : 's'}`);
+  else if (detail.runtime) metaBits.push(fmtRuntime(detail.runtime));
+  if (detail.rating) {
+    metaBits.push(
+      `★ ${fmtRating(detail.rating)}${detail.votes ? ` (${Number(detail.votes).toLocaleString()})` : ''}`,
+    );
+  }
+  if (detail.status && !['Released', 'Ended', 'Returning Series'].includes(detail.status)) {
+    metaBits.push(detail.status);
+  }
+
+  /* ------------------------------- primary actions ------------------------------- */
+
+  const watchBtn = h(
+    'a',
+    { class: 'btn btn-primary btn-lg', href: primaryHref, 'data-link': '' },
+    icon('play', 20),
+    target.label,
+  );
+
+  const restart = isSeries ? resumeTarget(detail) : null;
+  const firstSeason = (detail.seasons || []).find((s) => s.episodeCount > 0 && s.season > 0) ||
+    (detail.seasons || []).find((s) => s.episodeCount > 0) ||
+    (detail.seasons || [])[0];
+  const restartHref = firstSeason ? watchHref(detail, firstSeason.season, 1) : null;
+  const restartBtn =
+    restart && restartHref && restartHref !== primaryHref
+      ? h(
+          'a',
+          { class: 'btn btn-ghost btn-lg', href: restartHref, 'data-link': '' },
+          icon('refresh', 20),
+          'Start over',
+        )
+      : null;
+
+  let inList = Boolean(detail.inWatchlist);
+  const listBtn = h('button', {
+    class: 'btn btn-ghost btn-lg',
+    type: 'button',
+    'aria-pressed': inList ? 'true' : 'false',
+  });
+  function paintListBtn() {
+    listBtn.replaceChildren(icon(inList ? 'check' : 'plus', 20), inList ? 'In My List' : 'My List');
+    listBtn.setAttribute('aria-pressed', inList ? 'true' : 'false');
+  }
+  paintListBtn();
+  listBtn.addEventListener('click', async () => {
+    if (listBtn.disabled) return;
+    listBtn.disabled = true;
+    try {
+      const res = await api.toggleWatchlist(detail.id);
+      inList = Boolean(res.inWatchlist);
+      paintListBtn();
+      toast(
+        inList ? `Added “${detail.title}” to My List.` : `Removed “${detail.title}” from My List.`,
+        'ok',
+      );
+    } catch (err) {
+      toast(err.message || 'Could not update My List.', 'error');
+    } finally {
+      listBtn.disabled = false;
+    }
+  });
+
+  const trailerBtn = detail.trailerKey
+    ? h(
+        'button',
+        {
+          class: 'btn btn-ghost btn-lg',
+          type: 'button',
+          onclick: () => openTrailerModal(detail.title, detail.trailerKey),
+        },
+        icon('film', 20),
+        'Trailer',
+      )
+    : null;
+
+  const reportBtn = h(
+    'button',
+    {
+      class: 'btn btn-ghost btn-lg',
+      type: 'button',
+      onclick: () =>
+        openReportModal({
+          titleId: detail.id,
+          title: detail.title,
+          season: isSeries ? target.season : null,
+          episode: isSeries ? target.episode : null,
+        }),
+    },
+    icon('alert', 20),
+    'Report',
+  );
+
+  const hero = h(
+    'section',
+    { class: 'detail-hero' },
+    h('img', {
+      class: 'detail-backdrop',
+      src: detail.backdrop || detail.poster,
+      alt: '',
+      decoding: 'async',
+    }),
+    h('div', { class: 'detail-shade' }),
+    h(
+      'div',
+      { class: 'detail-hero-inner' },
+      h(
+        'div',
+        { class: 'detail-poster' },
+        h('img', { src: detail.poster, alt: `${detail.title} poster`, width: 300, height: 450 }),
+      ),
+      h(
+        'div',
+        { class: 'detail-info' },
+        h(
+          'div',
+          { class: 'detail-badges' },
+          h('span', { class: 'badge badge-accent' }, isSeries ? 'Series' : 'Film'),
+          detail.originalTitle && detail.originalTitle !== detail.title
+            ? h('span', { class: 'detail-original' }, detail.originalTitle)
+            : null,
+        ),
+        h('h1', { class: 'detail-title' }, detail.title),
+        detail.tagline ? h('p', { class: 'detail-tagline' }, detail.tagline) : null,
+        metaBits.length ? h('div', { class: 'detail-meta' }, metaBits.join(' · ')) : null,
+        detail.genres?.length
+          ? h(
+              'div',
+              { class: 'detail-genres' },
+              detail.genres.map((g) =>
+                h(
+                  'a',
+                  {
+                    class: 'chip chip-sm',
+                    href: `/${isSeries ? 'series' : 'movies'}?genre=${encodeURIComponent(g)}`,
+                    'data-link': '',
+                  },
+                  g,
+                ),
+              ),
+            )
+          : null,
+        h('p', { class: 'detail-overview' }, detail.overview || 'No overview yet.'),
+        h(
+          'div',
+          { class: 'detail-actions' },
+          watchBtn,
+          restartBtn,
+          listBtn,
+          trailerBtn,
+          reportBtn,
+        ),
+      ),
+    ),
+  );
+
+  const body = h('div', { class: 'detail-body' });
+
+  if (isSeries) {
+    body.appendChild(buildSeriesSection(detail, isDisposed));
+  }
+
+  if (detail.similar?.length) {
+    body.appendChild(rowSection('More like this', detail.similar));
+  }
+
+  mountKids(el, h('div', { class: 'page-detail' }, hero, body));
+}
+
+function buildSeriesSection(detail, isDisposed) {
+  const progress = detail.progress;
+  const seasons = (detail.seasons || []).filter((s) => s.episodeCount > 0 || s.season === 0);
+  let currentSeason = detail.initialSeason ?? seasons[0]?.season ?? 1;
+  let episodes = currentSeason === detail.initialSeason ? detail.episodes || [] : [];
+  let loadSeq = 0;
+
+  const listHost = h('div', { class: 'ep-list' });
+  const select =
+    seasons.length > 1
+      ? h(
+          'select',
+          { class: 'select', 'aria-label': 'Season' },
+          seasons.map((s) =>
+            h('option', { value: String(s.season), selected: s.season === currentSeason }, s.name || `Season ${s.season}`),
+          ),
+        )
+      : null;
+
+  function epState(ep) {
+    if (!progress || progress.season !== ep.season || progress.episode !== ep.episode) {
+      return { watched: false, current: false, percent: 0 };
+    }
+    if (progress.finished || progress.percent >= 95) {
+      return { watched: true, current: false, percent: 100 };
+    }
+    return { watched: false, current: true, percent: progress.percent };
+  }
+
+  function epRow(ep) {
+    const st = epState(ep);
+    return h(
+      'a',
+      {
+        class: `ep-card ${st.current ? 'is-current' : ''} ${st.watched ? 'is-watched' : ''}`,
+        href: watchHref(detail, ep.season, ep.episode),
+        'data-link': '',
+        'aria-label': `${epCode(ep.season, ep.episode)} ${ep.name || ''}`,
+      },
+      h(
+        'div',
+        { class: 'ep-thumb' },
+        h('img', { src: ep.still, alt: '', loading: 'lazy', decoding: 'async' }),
+        h('span', { class: 'ep-play' }, icon('play', 22)),
+        st.percent > 0 && !st.watched
+          ? h(
+              'span',
+              { class: 'ep-progress' },
+              h('span', { style: { width: `${Math.max(3, Math.min(100, st.percent))}%` } }),
+            )
+          : null,
+      ),
+      h(
+        'div',
+        { class: 'ep-info' },
+        h(
+          'div',
+          { class: 'ep-top' },
+          h('span', { class: 'ep-code' }, epCode(ep.season, ep.episode)),
+          ep.runtime ? h('span', { class: 'ep-runtime' }, fmtRuntime(ep.runtime)) : null,
+          ep.airDate ? h('span', { class: 'ep-air' }, fmtDate(ep.airDate)) : null,
+          ep.rating ? h('span', { class: 'ep-rating' }, `★ ${fmtRating(ep.rating)}`) : null,
+          st.current
+            ? h(
+                'span',
+                { class: 'ep-tag ep-tag-resume' },
+                st.percent >= 1 ? `Resume · ${Math.round(st.percent)}%` : 'Resume',
+              )
+            : null,
+          st.watched ? h('span', { class: 'ep-tag' }, 'Watched') : null,
+        ),
+        h('div', { class: 'ep-name' }, ep.name || `Episode ${ep.episode}`),
+        ep.overview ? h('p', { class: 'ep-overview' }, ep.overview) : null,
+      ),
+    );
+  }
+
+  function renderEpisodes() {
+    if (!episodes.length) {
+      mountKids(listHost, h('p', { class: 'muted-note' }, 'No episodes listed for this season yet.'));
+      return;
+    }
+    mountKids(listHost, episodes.map(epRow));
+  }
+
+  if (select) {
+    select.addEventListener('change', async () => {
+      const n = Number(select.value);
+      currentSeason = n;
+      const seq = ++loadSeq;
+      if (n === detail.initialSeason && detail.episodes?.length) {
+        episodes = detail.episodes;
+        renderEpisodes();
+        return;
+      }
+      mountKids(listHost, loadingEl('Loading episodes…'));
+      try {
+        const res = await api.season(detail.slug, n);
+        if (isDisposed() || seq !== loadSeq) return;
+        episodes = res.episodes || [];
+        renderEpisodes();
+      } catch (err) {
+        if (isDisposed() || seq !== loadSeq) return;
+        mountKids(listHost, h('p', { class: 'form-error' }, err.message || 'Could not load that season.'));
+      }
+    });
+  }
+
+  renderEpisodes();
+
+  return h(
+    'section',
+    { class: 'detail-section ep-section' },
+    h(
+      'div',
+      { class: 'section-head' },
+      h('h2', { class: 'section-title' }, 'Episodes'),
+      select,
+    ),
+    listHost,
+  );
+}
+
+/* ---------------------------------- watch ---------------------------------- */
+
+export function watchView(el, ctx, params = {}) {
+  const slug = String(params.slug || '');
+  const ac = new AbortController();
+  let disposed = false;
+  let player = null;
+  let reportHandler = null;
+  ctx.setSearchInput('');
+  mountKids(el, loadingEl('Preparing player…'));
+
+  (async () => {
+    let detail;
+    try {
+      detail = await api.title(slug, ac.signal);
+    } catch (err) {
+      if (disposed || err?.name === 'AbortError') return;
+      if (err?.status === 404) {
+        mountKids(el, notFoundEl('Title not found', 'That title is not in the library.'));
+      } else {
+        mountKids(
+          el,
+          errorEl('Could not load the player', err.message, () => ctx.navigate(location.pathname + location.search)),
+        );
+      }
+      return;
+    }
+    if (disposed) return;
+
+    const isSeries = detail.type === 'series';
+    let season = null;
+    let episode = null;
+    let episodes = [];
+    let explicitEpisode = null;
+
+    if (isSeries) {
+      const qs = toIntParam(params.season);
+      const qe = toIntParam(params.episode);
+      const firstSeason = (detail.seasons || []).find((s) => s.episodeCount > 0) || (detail.seasons || [])[0];
+      const baseSeason = detail.initialSeason ?? firstSeason?.season ?? 1;
+      if (qs !== null && qs >= 0) {
+        season = qs;
+        if (qe !== null && qe >= 1) explicitEpisode = qe;
+      } else {
+        const t = resumeTarget(detail);
+        if (t) {
+          season = t.season;
+          episode = t.episode;
+          explicitEpisode = t.episode;
+        } else {
+          season = baseSeason;
+        }
+      }
+
+      try {
+        if (season === detail.initialSeason && detail.episodes?.length) {
+          episodes = detail.episodes;
+        } else {
+          const res = await api.season(slug, season, ac.signal);
+          episodes = res.episodes || [];
+        }
+      } catch (err) {
+        if (err?.name === 'AbortError' || disposed) return;
+        episodes = [];
+      }
+      if (disposed) return;
+      episode = explicitEpisode ?? episodes[0]?.episode ?? null;
+      if (episode !== null && !episodes.some((e) => e.episode === episode)) {
+        // Explicit episode does not exist in this season — fall back to the first one.
+        episode = episodes[0]?.episode ?? null;
+      }
+    }
+
+    const renderSeriesPlaceholder = (heading, message) => {
+      ctx.setTitle(detail.title);
+      mountKids(
+        el,
+        h(
+          'div',
+          { class: 'page-watch' },
+          h(
+            'div',
+            { class: 'watch-wrap' },
+            h(
+              'div',
+              { class: 'watch-top' },
+              h(
+                'a',
+                { class: 'btn btn-ghost btn-sm watch-back', href: titleHref(detail), 'data-link': '' },
+                icon('arrowLeft', 18),
+                h('span', null, 'Back'),
+              ),
+              h('div', { class: 'watch-heading' }, h('h1', { class: 'watch-title' }, heading)),
+            ),
+            h(
+              'div',
+              { class: 'watch-stage' },
+              h(
+                'div',
+                { class: 'no-sources' },
+                h('div', { class: 'no-sources-mark' }, icon('alert', 30)),
+                h('h3', null, 'No episodes to play'),
+                h('p', null, message),
+                h(
+                  'div',
+                  { class: 'empty-actions' },
+                  h('a', { class: 'btn btn-primary', href: titleHref(detail), 'data-link': '' }, 'Back to title'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    };
+
+    if (isSeries && episode === null) {
+      renderSeriesPlaceholder(detail.title, 'This season has no episodes listed yet. Pick another season from the title page.');
+      return;
+    }
+
+    /* --------------------------------- sources --------------------------------- */
+
+    let sourceData = { sources: [], skipped: [] };
+    let sourcesError = null;
+    try {
+      sourceData = await api.sources(slug, isSeries ? { season, episode } : {}, ac.signal);
+    } catch (err) {
+      if (disposed || err?.name === 'AbortError') return;
+      sourcesError = err;
+    }
+    if (disposed) return;
+
+    const sources = sourcesError ? [] : sourceData.sources || [];
+    const skipped = sourcesError ? [] : sourceData.skipped || [];
+
+    /* ------------------------------ prev / next episode ------------------------------ */
+
+    let prevEp = null;
+    let nextEp = null;
+    if (isSeries) {
+      const idx = episodes.findIndex((e) => e.episode === episode);
+      if (idx > 0) prevEp = episodes[idx - 1];
+      if (idx >= 0 && idx < episodes.length - 1) nextEp = episodes[idx + 1];
+      if (season !== 0) {
+        const seasonsWithEps = (detail.seasons || [])
+          .filter((s) => s.episodeCount > 0 && s.season > 0)
+          .sort((a, b) => a.season - b.season);
+        const jobs = [];
+        if (!nextEp) {
+          const later = seasonsWithEps.find((s) => s.season > season);
+          if (later) {
+            jobs.push(
+              api
+                .season(slug, later.season, ac.signal)
+                .then((res) => {
+                  if (res.episodes?.length) nextEp = res.episodes[0];
+                })
+                .catch(() => {}),
+            );
+          }
+        }
+        if (!prevEp) {
+          const earlier = [...seasonsWithEps].reverse().find((s) => s.season < season);
+          if (earlier) {
+            jobs.push(
+              api
+                .season(slug, earlier.season, ac.signal)
+                .then((res) => {
+                  if (res.episodes?.length) prevEp = res.episodes[res.episodes.length - 1];
+                })
+                .catch(() => {}),
+            );
+          }
+        }
+        if (jobs.length) await Promise.all(jobs);
+        if (disposed) return;
+      }
+    }
+
+    /* -------------------------------- start position -------------------------------- */
+
+    const progress = detail.progress;
+    let startAt = 0;
+    if (progress && progress.duration > 0 && progress.percent < 95 && progress.position > 1) {
+      const sameTarget = isSeries
+        ? progress.season === season && progress.episode === episode
+        : true;
+      if (sameTarget) startAt = progress.position;
+    }
+
+    if (isSeries) ctx.setUrl(watchHref(detail, season, episode));
+    const currentEpisode = isSeries ? episodes.find((e) => e.episode === episode) ?? null : null;
+    const epName = currentEpisode?.name || `Episode ${episode}`;
+    ctx.setTitle(isSeries ? `${detail.title} · ${epCode(season, episode)}` : detail.title);
+
+    /* ----------------------------------- DOM ----------------------------------- */
+
+    const backHref = titleHref(detail);
+    const playerMount = h('div', { class: 'player-mount' });
+    let activeSourceIndex = -1;
+
+    const openReport = () =>
+      openReportModal({
+        titleId: detail.id,
+        title: detail.title,
+        season: isSeries ? season : null,
+        episode: isSeries ? episode : null,
+        providerId: sources[activeSourceIndex]?.providerId || null,
+      });
+
+    const prevHref = prevEp ? watchHref(detail, prevEp.season, prevEp.episode) : null;
+    const nextHref = nextEp ? watchHref(detail, nextEp.season, nextEp.episode) : null;
+    const navLink = (label, iconName, dir, href, title) =>
+      href
+        ? h(
+            'a',
+            { class: 'btn btn-ghost btn-sm watch-nav', href, 'data-link': '', title: title || label, 'aria-label': title || label },
+            dir === 'prev' ? icon(iconName, 18) : null,
+            h('span', null, label),
+            dir === 'next' ? icon(iconName, 18) : null,
+          )
+        : h(
+            'span',
+            { class: 'btn btn-ghost btn-sm watch-nav is-disabled', 'aria-disabled': 'true', title: title || label },
+            dir === 'prev' ? icon(iconName, 18) : null,
+            h('span', null, label),
+            dir === 'next' ? icon(iconName, 18) : null,
+          );
+
+    const topbar = h(
+      'div',
+      { class: 'watch-top' },
+      h(
+        'div',
+        { class: 'watch-top-left' },
+        h(
+          'a',
+          { class: 'btn btn-ghost btn-sm watch-back', href: backHref, 'data-link': '', 'aria-label': `Back to ${detail.title}` },
+          icon('arrowLeft', 18),
+          h('span', null, 'Back'),
+        ),
+        h(
+          'div',
+          { class: 'watch-heading' },
+          h('h1', { class: 'watch-title' }, detail.title),
+          h(
+            'div',
+            { class: 'watch-sub' },
+            isSeries
+              ? `${epCode(season, episode)} · ${epName}`
+              : [detail.year, detail.runtime ? fmtRuntime(detail.runtime) : '', detail.rating ? `★ ${fmtRating(detail.rating)}` : '']
+                  .filter(Boolean)
+                  .join(' · '),
+          ),
+        ),
+      ),
+      h(
+        'div',
+        { class: 'watch-top-right' },
+        isSeries
+          ? navLink('Prev', 'arrowLeft', 'prev', prevHref, prevEp ? `Previous: ${epCode(prevEp.season, prevEp.episode)}` : 'No previous episode')
+          : null,
+        isSeries
+          ? navLink('Next', 'arrowRight', 'next', nextHref, nextEp ? `Next: ${epCode(nextEp.season, nextEp.episode)}` : 'No next episode')
+          : null,
+        h(
+          'button',
+          { class: 'btn btn-ghost btn-sm watch-nav', type: 'button', onclick: openReport },
+          icon('alert', 18),
+          h('span', null, 'Report'),
+        ),
+      ),
+    );
+
+    /* ------------------------------ no-source panel ------------------------------ */
+
+    function noSourcesPanel() {
+      const skippedList = skipped.length
+        ? h(
+            'ul',
+            { class: 'skipped-list' },
+            skipped.map((s) => h('li', null, h('strong', null, s.providerId), ' — ', s.reason || 'not playable in a browser')),
+          )
+        : null;
+      return h(
+        'div',
+        { class: 'no-sources' },
+        h('div', { class: 'no-sources-mark' }, icon('alert', 30)),
+        h('h3', null, sourcesError ? 'Could not check the sources' : 'No playable sources for this one yet'),
+        h(
+          'p',
+          null,
+          sourcesError
+            ? sourcesError.message || 'The source resolver did not answer.'
+            : `Nothing currently in the catalog passes the browser-playability check for this ${isSeries ? 'episode' : 'film'}. A direct MP4/HLS provider added in the admin panel will show up here once it verifies.`,
+        ),
+        skippedList,
+        h(
+          'div',
+          { class: 'empty-actions' },
+          h('a', { class: 'btn btn-primary', href: backHref, 'data-link': '' }, icon('arrowLeft', 18), 'Back to title'),
+          sourcesError
+            ? h('button', { class: 'btn btn-ghost', type: 'button', onclick: () => ctx.navigate(location.pathname + location.search) }, icon('refresh', 18), 'Try again')
+            : null,
+          h('button', { class: 'btn btn-ghost', type: 'button', onclick: openReport }, icon('alert', 18), 'Report a problem'),
+        ),
+      );
+    }
+
+    /* ------------------------------- sources block ------------------------------- */
+
+    const sourceBtns = [];
+    const sourceList = h('div', { class: 'source-list', role: 'group', 'aria-label': 'Playback sources' });
+    sources.forEach((s, i) => {
+      const btn = h(
+        'button',
+        {
+          class: 'source-btn',
+          type: 'button',
+          'aria-pressed': 'false',
+          onclick: () => {
+            if (player) player.selectSource(i);
+          },
+        },
+        h('span', { class: 'source-radio', 'aria-hidden': 'true' }),
+        h(
+          'span',
+          { class: 'source-main' },
+          h('span', { class: 'source-name' }, s.providerName),
+          h(
+            'span',
+            { class: 'source-label' },
+            s.quality && s.quality !== 'Auto' && !String(s.label || '').includes(s.quality)
+              ? `${s.label} · ${s.quality}`
+              : s.label,
+          ),
+        ),
+        s.mode === 'embed'
+          ? h('span', { class: 'badge badge-soft' }, 'Embed')
+          : h('span', { class: 'badge badge-ok' }, String(s.kind || 'direct').toUpperCase()),
+      );
+      sourceBtns.push(btn);
+      sourceList.appendChild(btn);
+    });
+
+    function paintSources(idx) {
+      sourceBtns.forEach((b, i) => {
+        const on = i === idx;
+        b.classList.toggle('is-active', on);
+        b.setAttribute('aria-pressed', on ? 'true' : 'false');
+      });
+    }
+
+    const aboutBits = [];
+    if (detail.year) aboutBits.push(String(detail.year));
+    if (isSeries) {
+      if (currentEpisode?.airDate) aboutBits.push(fmtDate(currentEpisode.airDate));
+      if (currentEpisode?.runtime) aboutBits.push(fmtRuntime(currentEpisode.runtime));
+    } else if (detail.runtime) {
+      aboutBits.push(fmtRuntime(detail.runtime));
+    }
+    if (detail.rating) aboutBits.push(`★ ${fmtRating(detail.rating)}`);
+    if (detail.genres?.length) aboutBits.push(detail.genres.join(', '));
+
+    const aboutText = isSeries ? currentEpisode?.overview || detail.overview : detail.overview;
+
+    const infoColumn = h(
+      'div',
+      { class: 'watch-info' },
+      h(
+        'div',
+        { class: 'watch-about' },
+        h('h2', { class: 'watch-about-title' }, isSeries ? `${epCode(season, episode)} · ${epName}` : detail.title),
+        aboutBits.length ? h('div', { class: 'watch-about-meta' }, aboutBits.join(' · ')) : null,
+        aboutText ? h('p', { class: 'watch-overview' }, aboutText) : null,
+      ),
+      h(
+        'div',
+        { class: 'watch-sources' },
+        h(
+          'div',
+          { class: 'watch-sources-head' },
+          h('h3', null, 'Sources'),
+          sources.length
+            ? h('span', { class: 'form-hint' }, 'Every direct source passed the browser-playability check.')
+            : null,
+        ),
+        sources.length ? sourceList : null,
+      ),
+      isSeries && currentEpisode
+        ? h(
+            'div',
+            { class: 'watch-ep-meta' },
+            currentEpisode.airDate ? h('span', null, `Aired ${fmtDate(currentEpisode.airDate)}`) : null,
+            currentEpisode.runtime ? h('span', null, fmtRuntime(currentEpisode.runtime)) : null,
+          )
+        : null,
+    );
+
+    const stage = h('div', { class: 'watch-stage' }, sources.length ? playerMount : noSourcesPanel());
+
+    const layout = h(
+      'div',
+      { class: 'watch-layout' },
+      stage,
+      infoColumn,
+    );
+
+    let stripEl = null;
+    if (isSeries && episodes.length) {
+      const seasonOptions = (detail.seasons || [])
+        .filter((s) => s.episodeCount > 0 || s.season === 0)
+        .sort((a, b) => (a.season === 0 ? 1 : 0) - (b.season === 0 ? 1 : 0) || a.season - b.season);
+      const seasonSelect =
+        seasonOptions.length > 1
+          ? h(
+              'select',
+              {
+                class: 'select',
+                'aria-label': 'Season',
+                onchange: (e) => ctx.navigate(watchSeasonHref(detail, Number(e.target.value))),
+              },
+              seasonOptions.map((s) =>
+                h('option', { value: String(s.season), selected: s.season === season }, s.name || `Season ${s.season}`),
+              ),
+            )
+          : null;
+      const strip = h(
+        'div',
+        { class: 'ep-strip', role: 'list' },
+        episodes.map((ep) =>
+          h(
+            'a',
+            {
+              class: `ep-chip ${ep.episode === episode ? 'is-active' : ''}`,
+              href: watchHref(detail, ep.season, ep.episode),
+              'data-link': '',
+              'aria-current': ep.episode === episode ? 'page' : null,
+              role: 'listitem',
+            },
+            h('span', { class: 'ep-chip-code' }, epCode(ep.season, ep.episode)),
+            h('span', { class: 'ep-chip-name' }, ep.name || `Episode ${ep.episode}`),
+          ),
+        ),
+      );
+      stripEl = h(
+        'section',
+        { class: 'watch-episodes' },
+        h('div', { class: 'section-head' }, h('h2', { class: 'section-title' }, 'Episodes'), seasonSelect),
+        strip,
+      );
+    }
+
+    mountKids(
+      el,
+      h('div', { class: 'page-watch' }, h('div', { class: 'watch-wrap' }, topbar, layout, stripEl)),
+    );
+
+    /* ---------------------------------- player ---------------------------------- */
+
+    if (sources.length) {
+      try {
+        player = createPlayer({
+          mount: playerMount,
+          sources,
+          poster: detail.backdrop || '',
+          startAt,
+          next: nextEp
+            ? {
+                label: `${epCode(nextEp.season, nextEp.episode)}${nextEp.name ? ` · ${nextEp.name}` : ''}`,
+                onPlay: () => ctx.navigate(watchHref(detail, nextEp.season, nextEp.episode)),
+              }
+            : null,
+          onProgress: (position, duration, meta) => {
+            if (!Number.isFinite(duration) || duration <= 0) return;
+            if (!Number.isFinite(position) || position < 0) return;
+            const payload = {
+              titleId: detail.id,
+              season: isSeries ? season : 0,
+              episode: isSeries ? episode : 0,
+              position: Math.round(position * 100) / 100,
+              duration: Math.round(duration * 100) / 100,
+            };
+            if (meta?.final) sendProgressBeacon(payload);
+            else api.saveProgress(payload).catch(() => {});
+          },
+          onSourceChange: (idx) => {
+            activeSourceIndex = idx;
+            paintSources(idx);
+          },
+        });
+      } catch (err) {
+        console.error('[watch] player failed to start', err);
+        mountKids(
+          playerMount,
+          h(
+            'div',
+            { class: 'no-sources' },
+            h('h3', null, 'Player failed to start'),
+            h('p', null, err?.message || 'Unknown player error.'),
+          ),
+        );
+      }
+    }
+
+    reportHandler = () => openReport();
+    window.addEventListener('rr:report-source', reportHandler);
+  })();
+
+  return () => {
+    disposed = true;
+    ac.abort();
+    if (reportHandler) {
+      window.removeEventListener('rr:report-source', reportHandler);
+      reportHandler = null;
+    }
+    if (player) {
+      try {
+        player.destroy();
+      } catch {
+        /* already gone */
+      }
+      player = null;
+    }
+  };
+}
+
+/* ----------------------------------- list ----------------------------------- */
+
+export function listView(el, ctx) {
+  const ac = new AbortController();
+  let disposed = false;
+  ctx.setSearchInput('');
+  mountKids(el, loadingEl('Loading your list…'));
+
+  (async () => {
+    let data;
+    try {
+      data = await api.list(ac.signal);
+    } catch (err) {
+      if (disposed || err?.name === 'AbortError') return;
+      mountKids(el, errorEl('Could not load your list', err.message, () => ctx.navigate('/list')));
+      return;
+    }
+    if (disposed) return;
+
+    const contHost = h('div', { class: 'list-block' });
+    const wlHost = h('div', { class: 'list-block' });
+
+    mountKids(
+      el,
+      h(
+        'div',
+        { class: 'page page-list' },
+        h(
+          'div',
+          { class: 'page-head' },
+          h('h1', { class: 'page-title' }, 'My List'),
+          h(
+            'p',
+            { class: 'page-sub' },
+            'Saved titles and everything you are part-way through. Stored for this browser.',
+          ),
+        ),
+        h('section', { class: 'list-section' }, h('h2', { class: 'section-title' }, 'Continue watching'), contHost),
+        h('section', { class: 'list-section' }, h('h2', { class: 'section-title' }, 'Saved titles'), wlHost),
+      ),
+    );
+
+    function renderContinue(items) {
+      if (!items.length) {
+        mountKids(
+          contHost,
+          h(
+            'div',
+            { class: 'inline-empty' },
+            h('p', null, 'Nothing in progress. Press play on something and it will show up here.'),
+            h('a', { class: 'btn btn-ghost btn-sm', href: '/movies', 'data-link': '' }, 'Browse movies'),
+          ),
+        );
+        return;
+      }
+      const grid = h('div', { class: 'grid grid-cards' });
+      for (const item of items) {
+        const href = watchHref(
+          item,
+          item.type === 'series' ? item.progress.season : null,
+          item.type === 'series' ? item.progress.episode : null,
+        );
+        const node = cardEl(item, {
+          href,
+          progress: { percent: item.progress.percent },
+          note: progressLabel(item),
+          removeLabel: 'Remove progress for',
+          onRemove: async (it) => {
+            try {
+              await api.removeProgress(it.id);
+              node.remove();
+              toast(`Removed “${it.title}” from Continue Watching.`, 'ok');
+              if (!grid.children.length) renderContinue([]);
+            } catch (err) {
+              toast(err.message || 'Could not remove progress.', 'error');
+            }
+          },
+        });
+        grid.appendChild(node);
+      }
+      mountKids(contHost, grid);
+    }
+
+    function renderWatchlist(items) {
+      if (!items.length) {
+        mountKids(
+          wlHost,
+          h(
+            'div',
+            { class: 'inline-empty' },
+            h('p', null, 'No saved titles yet. Hit “My List” on any title to keep it here.'),
+            h('a', { class: 'btn btn-ghost btn-sm', href: '/movies', 'data-link': '' }, 'Browse movies'),
+          ),
+        );
+        return;
+      }
+      const grid = h('div', { class: 'grid grid-cards' });
+      for (const item of items) {
+        const node = cardEl(item, {
+          removeLabel: 'Remove from My List:',
+          onRemove: async (it) => {
+            try {
+              await api.toggleWatchlist(it.id);
+              node.remove();
+              toast(`Removed “${it.title}” from My List.`, 'ok');
+              if (!grid.children.length) renderWatchlist([]);
+            } catch (err) {
+              toast(err.message || 'Could not update My List.', 'error');
+            }
+          },
+        });
+        grid.appendChild(node);
+      }
+      mountKids(wlHost, grid);
+    }
+
+    renderContinue(data.continue || []);
+    renderWatchlist(data.watchlist || []);
+  })();
+
+  return () => {
+    disposed = true;
+    ac.abort();
+  };
+}
+
+/* --------------------------------- not found --------------------------------- */
+
+export function notFoundView(el, ctx) {
+  ctx.setSearchInput('');
+  mountKids(el, h('div', { class: 'page' }, notFoundEl('Page not found', 'That page does not exist or has moved.')));
+}

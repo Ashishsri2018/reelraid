@@ -1,0 +1,188 @@
+import { DatabaseSync } from 'node:sqlite';
+import fs from 'node:fs';
+import path from 'node:path';
+import { config } from './config.js';
+
+fs.mkdirSync(path.dirname(config.dbFile), { recursive: true });
+
+export const db = new DatabaseSync(config.dbFile);
+
+db.exec(`
+  PRAGMA journal_mode = WAL;
+  PRAGMA foreign_keys = ON;
+  PRAGMA synchronous = NORMAL;
+  PRAGMA busy_timeout = 5000;
+`);
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT,
+    updated_at INTEGER NOT NULL DEFAULT 0
+  );
+
+  CREATE TABLE IF NOT EXISTS titles (
+    id TEXT PRIMARY KEY,
+    tmdb_id INTEGER,
+    imdb_id TEXT,
+    type TEXT NOT NULL CHECK (type IN ('movie', 'series')),
+    slug TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    original_title TEXT,
+    overview TEXT NOT NULL DEFAULT '',
+    tagline TEXT NOT NULL DEFAULT '',
+    release_date TEXT,
+    year INTEGER,
+    runtime INTEGER,
+    rating REAL NOT NULL DEFAULT 0,
+    votes INTEGER NOT NULL DEFAULT 0,
+    genres TEXT NOT NULL DEFAULT '[]',
+    poster_path TEXT,
+    backdrop_path TEXT,
+    trailer_key TEXT,
+    status TEXT NOT NULL DEFAULT 'Released',
+    popularity REAL NOT NULL DEFAULT 0,
+    source TEXT NOT NULL DEFAULT 'demo',
+    seasons_count INTEGER NOT NULL DEFAULT 0,
+    detail_synced_at INTEGER NOT NULL DEFAULT 0,
+    added_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_titles_type_pop ON titles(type, popularity DESC);
+  CREATE INDEX IF NOT EXISTS idx_titles_type_rating ON titles(type, rating DESC);
+  CREATE INDEX IF NOT EXISTS idx_titles_added ON titles(added_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_titles_tmdb ON titles(tmdb_id);
+  CREATE INDEX IF NOT EXISTS idx_titles_source ON titles(source);
+
+  CREATE TABLE IF NOT EXISTS seasons (
+    title_id TEXT NOT NULL REFERENCES titles(id) ON DELETE CASCADE,
+    season INTEGER NOT NULL,
+    name TEXT,
+    overview TEXT,
+    air_date TEXT,
+    episode_count INTEGER NOT NULL DEFAULT 0,
+    poster_path TEXT,
+    synced_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (title_id, season)
+  );
+
+  CREATE TABLE IF NOT EXISTS episodes (
+    title_id TEXT NOT NULL REFERENCES titles(id) ON DELETE CASCADE,
+    season INTEGER NOT NULL,
+    episode INTEGER NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    overview TEXT NOT NULL DEFAULT '',
+    air_date TEXT,
+    runtime INTEGER,
+    still_path TEXT,
+    rating REAL,
+    PRIMARY KEY (title_id, season, episode)
+  );
+
+  CREATE TABLE IF NOT EXISTS providers (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('demo', 'direct', 'embed')),
+    enabled INTEGER NOT NULL DEFAULT 1,
+    priority INTEGER NOT NULL DEFAULT 100,
+    movie_url TEXT,
+    series_url TEXT,
+    headers TEXT NOT NULL DEFAULT '{}',
+    note TEXT NOT NULL DEFAULT '',
+    builtin INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS collections (
+    name TEXT NOT NULL,
+    title_id TEXT NOT NULL REFERENCES titles(id) ON DELETE CASCADE,
+    rank INTEGER NOT NULL,
+    PRIMARY KEY (name, title_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS watchlist (
+    client_id TEXT NOT NULL,
+    title_id TEXT NOT NULL REFERENCES titles(id) ON DELETE CASCADE,
+    added_at INTEGER NOT NULL,
+    PRIMARY KEY (client_id, title_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS progress (
+    client_id TEXT NOT NULL,
+    title_id TEXT NOT NULL REFERENCES titles(id) ON DELETE CASCADE,
+    season INTEGER NOT NULL DEFAULT 0,
+    episode INTEGER NOT NULL DEFAULT 0,
+    position REAL NOT NULL DEFAULT 0,
+    duration REAL NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (client_id, title_id, season, episode)
+  );
+  CREATE INDEX IF NOT EXISTS idx_progress_client ON progress(client_id, updated_at DESC);
+
+  CREATE TABLE IF NOT EXISTS reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    client_id TEXT,
+    title_id TEXT,
+    season INTEGER,
+    episode INTEGER,
+    provider_id TEXT,
+    note TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    resolved INTEGER NOT NULL DEFAULT 0
+  );
+
+  CREATE TABLE IF NOT EXISTS stream_checks (
+    url_hash TEXT PRIMARY KEY,
+    ok INTEGER NOT NULL,
+    kind TEXT,
+    detail TEXT,
+    checked_at INTEGER NOT NULL
+  );
+`);
+
+export function all(sql, ...params) {
+  return db.prepare(sql).all(...params);
+}
+
+export function get(sql, ...params) {
+  return db.prepare(sql).get(...params) ?? null;
+}
+
+export function run(sql, ...params) {
+  return db.prepare(sql).run(...params);
+}
+
+export function transaction(fn) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = fn();
+    db.exec('COMMIT');
+    return result;
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+export function getMeta(key) {
+  const row = get('SELECT value, updated_at FROM meta WHERE key = ?', key);
+  return row ? { value: row.value, updatedAt: row.updated_at } : null;
+}
+
+export function setMeta(key, value) {
+  run(
+    `INSERT INTO meta (key, value, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    key,
+    value == null ? null : String(value),
+    Date.now(),
+  );
+}
+
+export function closeDb() {
+  try {
+    db.close();
+  } catch {
+    /* already closed */
+  }
+}

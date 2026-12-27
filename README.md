@@ -1,0 +1,225 @@
+# Reelraid
+
+A self-hosted movie & series streaming site: browse, search, title pages with seasons and episodes, a player that handles MP4 and HLS, a per-browser watchlist, continue-watching progress, problem reports, and a token-protected admin panel.
+
+Every stream the site lists is meant to actually play in a browser. The bundled demo library works immediately with no API keys and no external configuration; add a TMDB key for live metadata, and add your own direct or embed providers from the admin panel.
+
+## Requirements
+
+- **Node.js 22.5+** (uses the built-in `node:sqlite` module; start scripts pass `--no-warnings`)
+- **ffprobe** (from ffmpeg) — optional but recommended. Direct providers are codec-checked with ffprobe before a stream is listed. Without it, direct streams fall back to a container/content-type check. The demo streams are hand-verified and do not need ffprobe.
+
+## Quick start
+
+```bash
+npm install
+npm start
+```
+
+Open `http://localhost:8080`. The first start creates `data/reelraid.db`, a signing key at `data/secret.key`, and an admin token at `data/admin-token.txt` (also printed in the console). The admin panel lives at `/admin`.
+
+With no TMDB key, the home page shows the bundled demo library. Put `TMDB_API_KEY=...` (or `TMDB_READ_TOKEN=...`) in `.env` to turn on live metadata, trending/popular/top-rated rows, search against TMDB, and admin import.
+
+Other scripts:
+
+```bash
+npm run seed    # seed providers + demo catalog into the DB without starting the server
+npm run dev     # start with node --watch
+npm test        # run the test suite (node:test, isolated temp DATA_DIR per suite)
+```
+
+## Features
+
+- **Catalog**: movies and series only. Home page with a billboard, rows (Continue Watching, TMDB collections when configured, the demo library always), browse with type/genre/sort/search filters, pagination, detail pages with seasons/episodes, similar titles, generated SVG poster/backdrop art for titles without images.
+- **Player**: one `<video>` element for progressive MP4/WebM and HLS. HLS is played natively on Safari/iOS and through the locally served `hls.js` everywhere else. Source picker, quality/source labels, resume prompt, "Start over", next-episode for series, explicit error overlay when nothing plays, automatic retry/failover to the next source.
+- **My List**: watchlist and progress are tied to an anonymous `HttpOnly` cookie (`rr_cid`), not accounts.
+- **Reports**: visitors can flag a title/episode/source from the player; admins see and resolve them.
+- **Admin**: Overview, Providers (add/edit/test/delete, enable/disable, priority, upstream headers), Reports, Catalog (browse local titles, search TMDB, import a title).
+- **Browser-playable gate**: direct providers are only listed when `checkStream()` says a browser can play them; failed streams are dropped and reported in `skipped` with a reason.
+- **Signed proxy**: every upstream stream URL is wrapped in an HMAC-signed, expiring `/api/proxy?t=...` token. The proxy guards against SSRF, follows redirects manually with re-checks, passes Range/HEAD through for MP4, and rewrites HLS manifests so every variant, key, init segment and segment is fetched through the proxy.
+
+## Configuration
+
+Copy `.env.example` to `.env` and edit. Real environment variables take precedence; an empty variable (`TMDB_API_KEY=`) explicitly disables that setting.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `PORT` | `8080` | HTTP port |
+| `HOST` | `0.0.0.0` | Bind address |
+| `SITE_NAME` | `Reelraid` | Site name in the UI, `/api/config`, admin |
+| `SITE_TAGLINE` | `Movies and series. Press play.` | Home page tagline |
+| `DATA_DIR` | `data` | Directory for DB, `secret.key`, `admin-token.txt` (relative to project root) |
+| `DB_FILE` | `$DATA_DIR/reelraid.db` | SQLite database path |
+| `ADMIN_TOKEN` | generated → `data/admin-token.txt` | Bearer token for `/api/admin/*` and the admin login |
+| `SECRET` | generated → `data/secret.key` | HMAC key for proxy URLs |
+| `TMDB_API_KEY` | — | TMDB v3 API key |
+| `TMDB_READ_TOKEN` | — | TMDB v4 read access token (alternative to the key) |
+| `TMDB_TIMEOUT_MS` | `15000` | TMDB request timeout |
+| `TMDB_IMAGE_BASE` | `https://image.tmdb.org/t/p` | TMDB image base URL |
+| `COLLECTIONS_TTL_HOURS` | `6` | Cache lifetime for TMDB home rows |
+| `DETAIL_TTL_HOURS` | `168` | Refresh interval for TMDB title details |
+| `SEASON_TTL_HOURS` | `168` | Refresh interval for TMDB season data |
+| `SEED_DEMO` | `true` | Seed the bundled demo catalog (`false` to skip) |
+| `PROXY_TOKEN_TTL_HOURS` | `24` | Lifetime of signed proxy URLs |
+| `PROXY_CONNECT_TIMEOUT_MS` | `20000` | Upstream connect timeout in the proxy |
+| `PROXY_ALLOW_HOSTS` | — | Comma-separated extra hostnames allowed for cross-site nested HLS resources |
+| `STREAM_CHECK_TTL_HOURS` | `6` | Cache lifetime for direct stream checks |
+| `FFPROBE_PATH` | `ffprobe` | Path to the `ffprobe` binary |
+
+If `SECRET` is left unset, changing `data/secret.key` invalidates outstanding proxy URLs (the player simply re-requests sources). Losing `data/` loses the watchlist/progress database and the generated admin token.
+
+## Catalog: demo library vs TMDB
+
+**Demo library** (`SEED_DEMO=true`): 10 open-licensed titles — 8 movies and 2 series (5 episodes) — with stream URLs pointing at archive.org and `demo.unified-streaming.com`. Every URL is a hand-verified H.264/AAC MP4 or multi-bitrate HLS. When TMDB is not configured, `/api/home` returns `demo_movies`, `demo_series`, `demo_shorts`, `demo_new`, `demo_top`.
+
+**TMDB** (when a key or read token is present): home returns six TMDB rows (trending/popular/top-rated movies and series) plus the demo row; collections are cached in SQLite. Titles are added lazily as you browse/search or explicitly through Admin → Catalog (search TMDB, import). Imported titles have metadata and artwork but no stream until a provider template matches them.
+
+## Providers
+
+The built-in provider is `demo` ("Open Library"); it cannot be deleted or change kind, only disabled or reprioritized. Admins add providers on `/admin` → Providers.
+
+| | `direct` | `embed` |
+|---|---|---|
+| What it is | A URL to an MP4/WebM/HLS file | A third-party player page URL |
+| Listed when | `checkStream()` passes (HTTP reachable, not HTML, browser-decodable codecs) | Template fills successfully |
+| In the player | Proxied through `/api/proxy?t=...` with signed, expiring tokens | Loaded in an `<iframe>` (`frame-src https:`) |
+| Verifiable server-side | Yes | No — embed pages only run in the visitor's browser |
+
+A provider has a `movieUrl` template and/or a `seriesUrl` template. Placeholders: `{tmdb}`, `{imdb}`, `{id}`, `{season}`, `{episode}`, `{type}`, `{title}`.
+
+- Every template must be `http://` or `https://` and must identify the title with `{tmdb}`, `{imdb}`, or `{id}`.
+- A series template must also contain `{season}` and `{episode}`.
+- `{title}` is the URL slug; values are URL-encoded when filled.
+- Providers only resolve for titles that have the values the template needs. Demo titles have no TMDB/IMDb id, so a template provider skips them with `needs a TMDB id`.
+- `headers` is an optional JSON object. Only `Referer`, `User-Agent`, `Origin`, and `Accept-Language` are kept; CR/LF are stripped. These headers are sent upstream by the proxy and saved inside the signed token.
+- `priority`: 0–1000, lower runs first. Disabled providers contribute nothing.
+
+Examples:
+
+```
+movieUrl:  https://cdn.example.com/movies/{tmdb}.mp4
+seriesUrl: https://cdn.example.com/series/{tmdb}/s{season}e{episode}.m3u8
+embed:     https://player.example.com/embed/movie/{tmdb}
+embed:     https://player.example.com/embed/series/{tmdb}/{season}/{episode}
+```
+
+### The browser-playable gate (`server/streamcheck.js`)
+
+Before a direct provider stream is returned by `/api/titles/:slug/sources`:
+
+1. The URL must be `http(s)`. `.m3u8` paths are treated as HLS manifests.
+2. A ranged GET (`bytes=0-65535`, 15 s timeout) checks reachability. Non-2xx/206 responses fail (`Upstream responded N`).
+3. HTML/JSON responses fail with `URL returned a web page, not a video stream`.
+4. Progressive files must be `video/*` (or `application/octet-stream`/missing type with an `.mp4`, `.m4v`, `.mov`, or `.webm` extension).
+5. HLS manifests must start with `#EXTM3U`.
+6. When `ffprobe` is installed, the stream is probed and rejected unless video is `h264`, `vp8`, `vp9`, or `av1` and any audio is `aac`, `mp3`, `opus`, `vorbis`, or `flac`.
+7. Results are cached in SQLite for `STREAM_CHECK_TTL_HOURS`. The admin "Test template" button bypasses the cache.
+
+Streams that fail are omitted from `sources` and listed in `skipped` with the reason. The player shows an error overlay if nothing playable comes back.
+
+## Signed proxy (`server/proxy.js`)
+
+`GET|HEAD /api/proxy?t=<token>` — tokens are `base64url(payload).base64url(HMAC-SHA256)` signed with `SECRET`. Payload: upstream URL `u`, sanitized provider headers `h`, expiry `exp`.
+
+- **Token checks** happen before any network access: missing/malformed/tampered/expired → `403 bad_token`.
+- **SSRF guard**: only `http(s)`, no credentials in the URL. Hostnames are resolved and every address is checked against loopback, private, link-local, CGNAT, multicast, reserved, documentation, and IPv4-mapped IPv6 ranges. Local-only names (`.local`, `.localhost`, `.internal`, single-label hosts) are rejected. Literal IPs skip DNS.
+- **Redirects** are followed manually, up to 5 hops, each target re-validated by the SSRF guard. Redirect to a private address → `403`; too many hops or a missing `Location` → `502`.
+- **Progressive video**: `Range` and `HEAD` pass through; `Content-Type`, `Content-Length`, `Content-Range`, `Accept-Ranges` are relayed. Generic `octet-stream` for known video paths is relabelled to `video/mp4` or `video/webm`. Upstream errors map to `502 upstream_error`.
+- **HLS**: manifests are fetched (rejected above 8 MiB `Content-Length` and past 4 MiB of text), checked for `#EXTM3U` and against mislabelled video content types, then rewritten: URI attributes (`#EXT-X-MEDIA`, `#EXT-X-KEY`, `#EXT-X-MAP`, `#EXT-X-I-FRAME-STREAM-INF`, …) and segment/variant lines become fresh signed `/api/proxy?t=...` URLs resolved against the manifest URL and carrying the same provider headers. Nested hosts must be same-site (same registrable domain, e.g. `cdn.example.com` for `example.com`) or in `PROXY_ALLOW_HOSTS`; otherwise the URI is left untouched (so the browser fetches it directly and the SSRF guard is never bypassed). `data:`/`skey:` URIs are left as-is.
+- Responses stream with backpressure; client aborts cancel the upstream fetch.
+
+## Admin panel
+
+Open `/admin` and enter the token. The API requires `Authorization: Bearer <ADMIN_TOKEN>`; the login form calls `POST /api/admin/auth` to check it and keeps it in `sessionStorage`.
+
+- **Overview**: catalog counts, provider counts, open reports, watchlist/progress row counts, ffprobe availability, TMDB status, last collection sync.
+- **Providers**: list, add, edit, enable/disable, delete, and **Test** each. The form has a **Test template** button that validates the draft and probes sample URLs (movie TMDB 550, series TMDB 1399 S1E1). Embed drafts just fill URLs; direct drafts actually run `checkStream()`.
+- **Reports**: open/resolved filters, resolve button, link to the title.
+- **Catalog**: local title list with search, plus TMDB search and one-click import when TMDB is configured; manual collection sync.
+
+## API summary
+
+Public (`/api`):
+
+| Method & path | Description |
+|---|---|
+| `GET /health`, `GET /config` | Status, site name, TMDB flag |
+| `GET /art/:kind/:file` | Generated poster/backdrop SVG (`poster`/`backdrop`) |
+| `GET|HEAD /proxy?t=` | Signed stream proxy |
+| `GET /home` | Billboards + rows |
+| `GET /genres?type=` | Genre list with counts |
+| `GET /titles?type=&genre=&sort=&q=&page=&perPage=` | Browse (`popular`, `rating`, `newest`, `release`, `title`) |
+| `GET /search?q=` | Local search + TMDB (when configured), deduped |
+| `GET /titles/:slug` | Detail (seasons/episodes for series, progress, watchlist flag, similar) |
+| `GET /titles/:slug/season/:season` | Lazy-load a season's episodes |
+| `GET /titles/:slug/sources?season=&episode=` | Playable sources + skipped providers |
+| `POST /watchlist/:id` | Toggle watchlist |
+| `GET /list` | Watchlist + continue watching for this cookie |
+| `POST /progress`, `DELETE /progress/:id` | Save/remove progress |
+| `POST /reports` | Report a title/episode/provider |
+
+Admin (`/api/admin`, bearer token): `POST /auth`, `GET /overview`, `GET|POST /providers`, `DELETE /providers/:id`, `POST /providers/test`, `POST /providers/:id/test`, `GET /reports?resolved=0|1`, `POST /reports/:id/resolve`, `POST /sync`, `GET /tmdb/search?q=`, `POST /import`.
+
+Errors are JSON: `{ "error": { "code": "...", "message": "..." } }`. Request bodies are JSON, limited to 128 KB (`413 too_large`); malformed JSON → `400 bad_json`.
+
+## Front-end routes
+
+`/` home · `/movies` · `/series` · `/search?q=` · `/title/:slug` · `/watch/:slug?season=&episode=` · `/list` · `/admin`
+
+The front end is a no-build vanilla JS SPA (`public/js/{app,api,ui,views,player,admin}.js`). `hls.js` is served from `/vendor/hls.min.js` out of `node_modules`. CSP is strict: scripts only from self, media from self/blob, frames from https, images from self/data/image.tmdb.org.
+
+## Tests
+
+```bash
+npm test
+```
+
+Node's built-in test runner (`node:test`) with three suites:
+
+- `tests/proxy.test.mjs` — SSRF address classification, URL rejection, token sign/verify/tamper/expiry, HLS manifest rewriting, MP4 Range/HEAD passthrough, redirect handling, HLS master→variant→key/init/segment chain, bad manifests. Uses a public IP literal and a stubbed `fetch`; no external network.
+- `tests/api.test.mjs` — spawns the real server with a temp `DATA_DIR` and TMDB disabled: headers/CSP/SPA fallback/assets, art, home, browse, search, detail/seasons, sources (decode and verify signed tokens), watchlist isolation, progress, reports, validation.
+- `tests/admin.test.mjs` — admin auth on every route, overview counters, provider validation, draft template testing (embed + direct against a local HTML server), provider CRUD, built-in provider rules, disabling the demo provider, reports, TMDB-not-configured errors.
+
+## Docker
+
+```bash
+docker compose up -d --build
+```
+
+The image is `node:22-bookworm-slim` with `ffmpeg`/`ffprobe`, runs as the non-root `node` user, stores everything under `/data` (named volume `reelraid-data`), and exposes port 8080. Compose reads `.env` if present (Compose v2.24+); otherwise defaults apply. Find the generated admin token with:
+
+```bash
+docker compose exec reelraid cat /data/admin-token.txt
+```
+
+Or set `ADMIN_TOKEN` in `.env`. `.env` and `data/` are excluded from the image by `.dockerignore`.
+
+## Project layout
+
+```
+server/
+  index.js        entry point, graceful shutdown, no request timeout for long video
+  app.js          Express app, CSP/security headers, static files, SPA fallback, error handler
+  config.js       .env loading + config
+  db.js           node:sqlite schema (titles, episodes, providers, stream_checks, watchlist, progress, reports, collections, meta)
+  demo.js         demo catalog + hand-verified stream URLs
+  catalog.js      seeding, TMDB collection sync, home, browse, search, detail, progress, watchlist, reports, import
+  tmdb.js         TMDB client + mappers
+  providers.js    provider validation/CRUD, template testing, resolveSources
+  streamcheck.js  browser-playable gate (HTTP + ffprobe codec allowlist, SQLite cache)
+  proxy.js        signed proxy, SSRF guard, Range passthrough, HLS rewriting
+  auth.js         admin bearer check, client cookie, header sanitizing, token sign/verify
+  art.js          generated SVG posters/backdrops
+  routes/api.js   public API
+  routes/admin.js admin API
+public/           index.html, favicon.svg, css/, js/, vendor/hls.min.js (generated from node_modules)
+scripts/seed.js   seed providers + demo catalog
+tests/            helpers.mjs + *.test.mjs
+```
+
+## Notes
+
+- Streams are verified at the moment they are listed, not at the moment the browser plays them; upstream URLs can still die or be geo-blocked later. If a source fails in the player, report it and an admin can disable or replace the provider.
+- Watchlist and progress are per-browser-cookie. Clearing cookies resets them; there are no user accounts.
+- Demo stream availability depends on archive.org and unified-streaming.com staying up.
+- Embed providers are an admin-supplied escape hatch: their pages execute third-party scripts inside an iframe and cannot be checked by the server.

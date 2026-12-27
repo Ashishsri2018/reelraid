@@ -1,0 +1,155 @@
+import { config, tmdbConfigured } from './config.js';
+
+const API = 'https://api.themoviedb.org/3';
+
+export class TmdbError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.name = 'TmdbError';
+    this.status = status;
+  }
+}
+
+async function request(pathname, params = {}) {
+  if (!tmdbConfigured()) throw new TmdbError(503, 'TMDB is not configured.');
+  const url = new URL(API + pathname);
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null && value !== '') url.searchParams.set(key, value);
+  }
+  const headers = { Accept: 'application/json' };
+  if (config.tmdbToken) headers.Authorization = `Bearer ${config.tmdbToken}`;
+  else url.searchParams.set('api_key', config.tmdbKey);
+
+  let res;
+  try {
+    res = await fetch(url, { headers, signal: AbortSignal.timeout(config.tmdbTimeoutMs) });
+  } catch (err) {
+    throw new TmdbError(504, `TMDB request failed: ${err?.name === 'TimeoutError' ? 'timed out' : err.message}`);
+  }
+  if (!res.ok) {
+    let detail = '';
+    try {
+      const body = await res.json();
+      detail = body?.status_message || '';
+    } catch {
+      /* non-JSON error body */
+    }
+    throw new TmdbError(res.status === 401 ? 502 : res.status, `TMDB ${res.status}${detail ? `: ${detail}` : ''}`);
+  }
+  return res.json();
+}
+
+function round1(n) {
+  const v = Number(n);
+  return Number.isFinite(v) ? Math.round(v * 10) / 10 : 0;
+}
+
+function yearOf(dateStr) {
+  const y = Number.parseInt(String(dateStr || '').slice(0, 4), 10);
+  return Number.isFinite(y) ? y : null;
+}
+
+function pickTrailer(videos) {
+  const list = Array.isArray(videos?.results) ? videos.results : [];
+  const youtube = list.filter((v) => v && v.site === 'YouTube' && v.key);
+  const rank = (v) => (v.type === 'Trailer' ? 0 : v.type === 'Teaser' ? 1 : 2);
+  youtube.sort((a, b) => rank(a) - rank(b) || (b.official ? 1 : 0) - (a.official ? 1 : 0));
+  return youtube[0]?.key || null;
+}
+
+function genreNames(raw) {
+  if (Array.isArray(raw.genres) && raw.genres.length) {
+    return raw.genres.map((g) => g?.name).filter(Boolean);
+  }
+  if (Array.isArray(raw.genre_ids) && raw.genre_ids.length) {
+    return raw.genre_ids.map((id) => GENRE_BY_ID.get(id)).filter(Boolean);
+  }
+  return [];
+}
+
+// TMDB genre ids are stable across movie/tv; this table avoids an extra /genre/list call per title.
+const GENRES = [
+  [28, 'Action'], [12, 'Adventure'], [16, 'Animation'], [35, 'Comedy'], [80, 'Crime'],
+  [99, 'Documentary'], [18, 'Drama'], [10751, 'Family'], [14, 'Fantasy'], [36, 'History'],
+  [27, 'Horror'], [10402, 'Music'], [9648, 'Mystery'], [10749, 'Romance'], [878, 'Science Fiction'],
+  [10770, 'TV Movie'], [53, 'Thriller'], [10752, 'War'], [37, 'Western'], [10759, 'Action & Adventure'],
+  [10762, 'Kids'], [10763, 'News'], [10764, 'Reality'], [10765, 'Sci-Fi & Fantasy'], [10766, 'Soap'],
+  [10767, 'Talk'], [10768, 'War & Politics'],
+];
+const GENRE_BY_ID = new Map(GENRES);
+
+/** Maps a TMDB movie or tv object (list or detail shape) to the internal title record. */
+export function mapTmdb(raw, type) {
+  if (!raw || typeof raw !== 'object') return null;
+  const tmdbId = Number(raw.id);
+  if (!Number.isInteger(tmdbId)) return null;
+  const isMovie = type === 'movie';
+  const date = isMovie ? raw.release_date : raw.first_air_date;
+  const title = (isMovie ? raw.title : raw.name) || raw.original_title || raw.original_name || 'Untitled';
+  const genreList = genreNames(raw);
+  const runtime = isMovie
+    ? Number(raw.runtime) || null
+    : Number(Array.isArray(raw.episode_run_time) ? raw.episode_run_time[0] : 0) || null;
+
+  return {
+    id: `tmdb:${type}:${tmdbId}`,
+    tmdb_id: tmdbId,
+    imdb_id: raw.imdb_id || raw.external_ids?.imdb_id || null,
+    type,
+    title,
+    original_title: (isMovie ? raw.original_title : raw.original_name) || title,
+    overview: raw.overview || '',
+    tagline: raw.tagline || '',
+    release_date: date || null,
+    year: yearOf(date),
+    runtime,
+    rating: round1(raw.vote_average),
+    votes: Number(raw.vote_count) || 0,
+    genres: genreList,
+    poster_path: raw.poster_path || null,
+    backdrop_path: raw.backdrop_path || null,
+    trailer_key: pickTrailer(raw.videos),
+    status: raw.status || 'Released',
+    popularity: Number(raw.popularity) || 0,
+    source: 'tmdb',
+    seasons_count: isMovie ? 0 : Number(raw.number_of_seasons) || (Array.isArray(raw.seasons) ? raw.seasons.length : 0),
+  };
+}
+
+export function mapTmdbSeason(raw, titleId, seasonNumber) {
+  const episodes = (Array.isArray(raw?.episodes) ? raw.episodes : []).map((ep) => ({
+    title_id: titleId,
+    season: Number(ep.season_number ?? seasonNumber),
+    episode: Number(ep.episode_number) || 0,
+    name: ep.name || `Episode ${ep.episode_number}`,
+    overview: ep.overview || '',
+    air_date: ep.air_date || null,
+    runtime: Number(ep.runtime) || null,
+    still_path: ep.still_path || null,
+    rating: Number.isFinite(Number(ep.vote_average)) && Number(ep.vote_average) > 0 ? round1(ep.vote_average) : null,
+  }));
+  return {
+    season: {
+      season: Number(raw?.season_number ?? seasonNumber),
+      name: raw?.name || `Season ${seasonNumber}`,
+      overview: raw?.overview || '',
+      air_date: raw?.air_date || null,
+      episode_count: episodes.length,
+      poster_path: raw?.poster_path || null,
+    },
+    episodes,
+  };
+}
+
+export const tmdb = {
+  searchMulti: (query, page = 1) =>
+    request('/search/multi', { query, page, include_adult: 'false' }).then((r) =>
+      (r.results || []).filter((x) => x.media_type === 'movie' || x.media_type === 'tv'),
+    ),
+  trending: (type, window = 'week') => request(`/trending/${type}/${window}`).then((r) => r.results || []),
+  popular: (type) => request(`/${type}/popular`).then((r) => r.results || []),
+  topRated: (type) => request(`/${type}/top_rated`).then((r) => r.results || []),
+  detail: (type, id) =>
+    request(`/${type}/${id}`, { append_to_response: 'videos,external_ids' }),
+  season: (id, seasonNumber) => request(`/tv/${id}/season/${seasonNumber}`),
+};

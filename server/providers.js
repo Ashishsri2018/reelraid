@@ -1,0 +1,366 @@
+import { all, get, run } from './db.js';
+import { ApiError, parseJson, slugify, toInt } from './util.js';
+import { sanitizeUpstreamHeaders, signProxyToken } from './auth.js';
+import { DEMO_PROVIDER_ID, demoStreams } from './demo.js';
+import { checkStream } from './streamcheck.js';
+
+const ALLOWED_PLACEHOLDERS = new Set(['tmdb', 'imdb', 'season', 'episode', 'type', 'id', 'title']);
+
+const BUILTIN_PROVIDERS = [
+  {
+    id: DEMO_PROVIDER_ID,
+    name: 'Open Library',
+    kind: 'demo',
+    enabled: 1,
+    priority: 1,
+    movie_url: null,
+    series_url: null,
+    headers: '{}',
+    note: 'Public open-film streams bundled with the demo catalog. Every URL is hand-verified H.264/AAC MP4 or adaptive HLS and goes through the signed proxy.',
+  },
+];
+
+export function seedProviders() {
+  const now = Date.now();
+  for (const p of BUILTIN_PROVIDERS) {
+    run(
+      `INSERT INTO providers (id, name, kind, enabled, priority, movie_url, series_url, headers, note, builtin, created_at, updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,1,?,?)
+       ON CONFLICT(id) DO UPDATE SET name = excluded.name, kind = 'demo', builtin = 1, note = excluded.note, enabled = 1, priority = 1`,
+      p.id,
+      p.name,
+      p.kind,
+      p.enabled,
+      p.priority,
+      p.movie_url,
+      p.series_url,
+      p.headers,
+      p.note,
+      now,
+      now,
+    );
+  }
+}
+
+function serializeProvider(row) {
+  return {
+    id: row.id,
+    name: row.name,
+    kind: row.kind,
+    enabled: Boolean(row.enabled),
+    priority: row.priority,
+    movieUrl: row.movie_url || '',
+    seriesUrl: row.series_url || '',
+    headers: parseJson(row.headers, {}),
+    note: row.note || '',
+    builtin: Boolean(row.builtin),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function listProviders() {
+  return all('SELECT * FROM providers ORDER BY priority ASC, name COLLATE NOCASE ASC').map(serializeProvider);
+}
+
+export function getProvider(id) {
+  const row = get('SELECT * FROM providers WHERE id = ?', id);
+  return row ? serializeProvider(row) : null;
+}
+
+function validateTemplate(template, { label, requiredVars = [] }) {
+  if (template === undefined || template === null || template === '') return null;
+  const value = String(template).trim();
+  if (value.length > 2000) throw new ApiError(400, 'bad_request', `${label}: URL template is too long.`);
+  const placeholders = [...value.matchAll(/\{([a-z]+)\}/g)].map((m) => m[1]);
+  for (const ph of placeholders) {
+    if (!ALLOWED_PLACEHOLDERS.has(ph)) {
+      throw new ApiError(400, 'bad_request', `${label}: unknown placeholder {${ph}}. Allowed: ${[...ALLOWED_PLACEHOLDERS].map((p) => `{${p}}`).join(', ')}.`);
+    }
+  }
+  for (const needed of requiredVars) {
+    if (!placeholders.includes(needed)) {
+      throw new ApiError(400, 'bad_request', `${label}: template must contain {${needed}} so it can address the title.`);
+    }
+  }
+  let parsed;
+  try {
+    parsed = new URL(value.replace(/\{[a-z]+\}/g, 'x'));
+  } catch {
+    throw new ApiError(400, 'bad_request', `${label}: not a valid URL template.`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new ApiError(400, 'bad_request', `${label}: only http:// and https:// templates are allowed.`);
+  }
+  return value;
+}
+
+function validateHeaders(input) {
+  if (input === undefined || input === null || input === '') return {};
+  let obj = input;
+  if (typeof input === 'string') {
+    try {
+      obj = JSON.parse(input);
+    } catch {
+      throw new ApiError(400, 'bad_request', 'Headers must be a JSON object, e.g. {"Referer":"https://example.com/"}.');
+    }
+  }
+  if (obj === null || typeof obj !== 'object' || Array.isArray(obj)) {
+    throw new ApiError(400, 'bad_request', 'Headers must be a JSON object.');
+  }
+  return sanitizeUpstreamHeaders(obj);
+}
+
+function validateProviderInput(input, { existing = null } = {}) {
+  const name = String(input.name || '').trim().slice(0, 60);
+  if (!name && !existing) throw new ApiError(400, 'bad_request', 'Provider name is required.');
+
+  const kind = existing?.builtin ? 'demo' : String(input.kind || existing?.kind || 'direct');
+  if (!['direct', 'embed'].includes(kind)) {
+    throw new ApiError(400, 'bad_request', 'Kind must be "direct" (playable MP4/HLS through the proxy) or "embed" (third-party iframe).');
+  }
+
+  const movieRaw = input.movieUrl !== undefined ? input.movieUrl : input.movie_url ?? existing?.movie_url ?? '';
+  const seriesRaw = input.seriesUrl !== undefined ? input.seriesUrl : input.series_url ?? existing?.series_url ?? '';
+  const movieUrl = validateTemplate(movieRaw, { label: 'Movie URL', requiredVars: [] });
+  const seriesUrl = validateTemplate(seriesRaw, { label: 'Series URL', requiredVars: [] });
+
+  if (!movieUrl && !seriesUrl) {
+    throw new ApiError(400, 'bad_request', 'At least one of Movie URL or Series URL is required.');
+  }
+  for (const [label, tpl, needsEp] of [['Movie URL', movieUrl, false], ['Series URL', seriesUrl, true]]) {
+    if (!tpl) continue;
+    if (!/\{(tmdb|imdb|id)\}/.test(tpl)) {
+      throw new ApiError(400, 'bad_request', `${label} must identify the title with {tmdb}, {imdb} or {id}.`);
+    }
+    if (needsEp && (!tpl.includes('{season}') || !tpl.includes('{episode}'))) {
+      throw new ApiError(400, 'bad_request', `${label} must contain {season} and {episode}.`);
+    }
+  }
+
+  const headers = input.headers !== undefined ? validateHeaders(input.headers) : sanitizeUpstreamHeaders(existing?.headers ? parseJson(existing.headers, {}) : {});
+  // An explicitly supplied priority must parse as an integer; silently falling back would hide a bad form value.
+  const hasPriority = input.priority !== undefined && input.priority !== null && input.priority !== '';
+  const priority = hasPriority ? toInt(input.priority, null) : (existing?.priority ?? 100);
+  if (priority === null || priority < 0 || priority > 1000) {
+    throw new ApiError(400, 'bad_request', 'Priority must be an integer between 0 and 1000 (lower runs first).');
+  }
+  const enabled = input.enabled === undefined ? (existing ? existing.enabled : 1) : input.enabled ? 1 : 0;
+  const note = String(input.note ?? existing?.note ?? '').trim().slice(0, 300);
+
+  let id = existing?.id;
+  if (!id) {
+    const wanted = input.id ? slugify(input.id) : slugify(name);
+    id = wanted.slice(0, 50) || `provider-${Date.now()}`;
+    if (id === DEMO_PROVIDER_ID) throw new ApiError(400, 'bad_request', 'The id "demo" is reserved.');
+  }
+
+  return { id, name: name || existing.name, kind, enabled, priority, movieUrl, seriesUrl, headers, note };
+}
+
+export function saveProvider(input) {
+  const wantedId = input.id ? slugify(input.id).slice(0, 50) : null;
+  const existing = wantedId ? get('SELECT * FROM providers WHERE id = ?', wantedId) : null;
+  if (existing?.builtin) {
+    if (input.kind && input.kind !== 'demo') throw new ApiError(400, 'bad_request', 'Built-in provider kind cannot be changed.');
+    const priority = toInt(input.priority, existing.priority);
+    if (priority === null || priority < 0 || priority > 1000) throw new ApiError(400, 'bad_request', 'Priority must be 0–1000.');
+    run(
+      'UPDATE providers SET enabled = ?, priority = ?, updated_at = ? WHERE id = ?',
+      input.enabled === undefined ? existing.enabled : input.enabled ? 1 : 0,
+      priority,
+      Date.now(),
+      existing.id,
+    );
+    return getProvider(existing.id);
+  }
+
+  const v = validateProviderInput(input, { existing });
+  const now = Date.now();
+  run(
+    `INSERT INTO providers (id, name, kind, enabled, priority, movie_url, series_url, headers, note, builtin, created_at, updated_at)
+     VALUES (?,?,?,?,?,?,?,?,?,0,?,?)
+     ON CONFLICT(id) DO UPDATE SET
+       name = excluded.name, kind = excluded.kind, enabled = excluded.enabled, priority = excluded.priority,
+       movie_url = excluded.movie_url, series_url = excluded.series_url, headers = excluded.headers,
+       note = excluded.note, updated_at = excluded.updated_at`,
+    v.id,
+    v.name,
+    v.kind,
+    v.enabled,
+    v.priority,
+    v.movieUrl,
+    v.seriesUrl,
+    JSON.stringify(v.headers),
+    v.note,
+    now,
+    now,
+  );
+  return getProvider(v.id);
+}
+
+export function deleteProvider(id) {
+  const existing = get('SELECT * FROM providers WHERE id = ?', id);
+  if (!existing) throw new ApiError(404, 'not_found', 'Provider not found.');
+  if (existing.builtin) throw new ApiError(400, 'bad_request', 'Built-in providers cannot be deleted — disable them instead.');
+  run('DELETE FROM providers WHERE id = ?', id);
+  return { id };
+}
+
+function fillTemplate(template, vars) {
+  if (!template) return null;
+  let missing = false;
+  const out = template.replace(/\{([a-z]+)\}/g, (_m, key) => {
+    const value = vars[key];
+    if (value === undefined || value === null || value === '') {
+      missing = true;
+      return '';
+    }
+    return encodeURIComponent(String(value));
+  });
+  return missing ? null : out;
+}
+
+function varsFor(row, season, episode) {
+  return {
+    tmdb: row.tmdb_id ?? '',
+    imdb: row.imdb_id ?? '',
+    type: row.type,
+    id: row.id,
+    title: row.slug,
+    season: row.type === 'series' ? season : '',
+    episode: row.type === 'series' ? episode : '',
+  };
+}
+
+/**
+ * Resolves every browser-playable source for a title/episode.
+ * - demo streams and streams from "direct" providers are verified, then wrapped in signed proxy URLs.
+ * - "embed" providers (if an admin adds one) are returned as iframe URLs, flagged mode: "embed".
+ */
+export async function resolveSources(row, { season = null, episode = null } = {}) {
+  const providers = listProviders().filter((p) => p.enabled);
+  const sources = [];
+  const skipped = [];
+
+  for (const p of providers) {
+    if (p.kind === 'demo') {
+      if (row.source !== 'demo') continue;
+      const list = demoStreams(row.id, season, episode);
+      list.forEach((s, index) => {
+        sources.push({
+          id: `${p.id}:${index}`,
+          providerId: p.id,
+          providerName: p.name,
+          mode: 'direct',
+          kind: s.kind,
+          label: s.label,
+          quality: s.quality,
+          url: `/api/proxy?t=${signProxyToken(s.url, {})}`,
+          verified: 'demo',
+        });
+      });
+      continue;
+    }
+
+    const template = row.type === 'movie' ? p.movieUrl : p.seriesUrl;
+    if (!template) continue;
+    if (!row.tmdb_id) {
+      skipped.push({ providerId: p.id, reason: 'needs a TMDB id' });
+      continue;
+    }
+    if (row.type === 'series' && (season === null || episode === null)) {
+      skipped.push({ providerId: p.id, reason: 'season and episode required' });
+      continue;
+    }
+
+    const url = fillTemplate(template, varsFor(row, season, episode));
+    if (!url) {
+      skipped.push({ providerId: p.id, reason: 'template value missing' });
+      continue;
+    }
+
+    if (p.kind === 'embed') {
+      sources.push({
+        id: `${p.id}:embed`,
+        providerId: p.id,
+        providerName: p.name,
+        mode: 'embed',
+        kind: 'embed',
+        label: 'Embed',
+        quality: 'Auto',
+        url,
+        verified: 'embed',
+      });
+      continue;
+    }
+
+    const check = await checkStream(url, p.headers);
+    if (!check.ok) {
+      skipped.push({ providerId: p.id, reason: check.detail || 'stream not playable' });
+      continue;
+    }
+    const kind = check.kind === 'hls' ? 'hls' : check.kind === 'webm' ? 'webm' : 'mp4';
+    sources.push({
+      id: `${p.id}:0`,
+      providerId: p.id,
+      providerName: p.name,
+      mode: 'direct',
+      kind,
+      label: check.kind === 'hls' ? 'HLS' : check.kind === 'webm' ? 'WebM' : 'MP4',
+      quality: 'Auto',
+      url: `/api/proxy?t=${signProxyToken(url, p.headers)}`,
+      verified: 'checked',
+    });
+  }
+
+  // Put direct/proxied streams ahead of embeds so the player opens the verified path first.
+  sources.sort((a, b) => (a.mode === b.mode ? 0 : a.mode === 'direct' ? -1 : 1));
+  return { sources, skipped };
+}
+
+const SAMPLE_MOVIE = { tmdb_id: 550, imdb_id: 'tt0137523', type: 'movie', id: 'tmdb:movie:550', slug: 'fight-club-1999-m550' };
+const SAMPLE_SERIES = { tmdb_id: 1399, imdb_id: 'tt0944947', type: 'series', id: 'tmdb:series:1399', slug: 'game-of-thrones-2011-s1399' };
+
+/** Validates a provider draft and probes its movie + series templates with real sample URLs. */
+export async function testProviderDraft(input) {
+  const v = validateProviderInput(input);
+  const results = [];
+  const targets = [
+    ['Movie template', v.movieUrl, SAMPLE_MOVIE, null, null],
+    ['Series template', v.seriesUrl, SAMPLE_SERIES, 1, 1],
+  ];
+  for (const [label, template, row, season, episode] of targets) {
+    if (!template) continue;
+    const url = fillTemplate(template, varsFor(row, season, episode));
+    if (v.kind === 'embed') {
+      results.push({ target: label, url, ok: true, detail: 'Embed URL built. Embed pages load in the visitor browser and cannot be verified from the server.' });
+      continue;
+    }
+    const check = await checkStream(url, v.headers, { useCache: false });
+    results.push({ target: label, url, ok: check.ok, detail: check.detail });
+  }
+  return { ok: results.every((r) => r.ok), kind: v.kind, results };
+}
+
+export async function testProviderById(id) {
+  const p = getProvider(id);
+  if (!p) throw new ApiError(404, 'not_found', 'Provider not found.');
+  if (p.kind === 'demo') {
+    return { ok: true, kind: 'demo', results: [{ target: 'Bundled streams', url: '', ok: true, detail: 'Demo streams are hand-verified H.264/AAC MP4 and adaptive HLS bundled with the catalog.' }] };
+  }
+  if (!p.enabled) {
+    // still testable while disabled: validateProviderInput would reject nothing here
+  }
+  return testProviderDraft({
+    id: p.id,
+    name: p.name,
+    kind: p.kind,
+    movieUrl: p.movieUrl,
+    seriesUrl: p.seriesUrl,
+    headers: p.headers,
+    priority: p.priority,
+    enabled: p.enabled,
+    note: p.note,
+  });
+}
