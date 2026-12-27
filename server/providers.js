@@ -2,6 +2,7 @@ import { all, get, run } from './db.js';
 import { ApiError, parseJson, slugify, toInt } from './util.js';
 import { sanitizeUpstreamHeaders, signProxyToken } from './auth.js';
 import { DEMO_PROVIDER_ID, demoStreams } from './demo.js';
+import { config } from './config.js';
 import { checkStream } from './streamcheck.js';
 
 const ALLOWED_PLACEHOLDERS = new Set(['tmdb', 'imdb', 'season', 'episode', 'type', 'id', 'title']);
@@ -19,6 +20,140 @@ const BUILTIN_PROVIDERS = [
     note: 'Public open-film streams bundled with the demo catalog. Every URL is hand-verified H.264/AAC MP4 or adaptive HLS and goes through the signed proxy.',
   },
 ];
+
+/**
+ * Free third-party embed players seeded once per database (regular editable rows, not builtin).
+ * Every URL pattern was opened in headless Chrome from a localhost iframe on 2026-12-27 against
+ * TMDB 550 / 1399 S1E1 (and re-checked on 693134 for the top five); priorities follow that test order.
+ */
+export const DEFAULT_EMBED_PROVIDERS = [
+  {
+    id: 'vidfast',
+    name: 'VidFast',
+    priority: 10,
+    movie_url: 'https://vidfast.vc/movie/{tmdb}',
+    series_url: 'https://vidfast.vc/tv/{tmdb}/{season}/{episode}',
+    note: 'Free embed player, no key. Verified playing movie and series HLS in Chrome.',
+  },
+  {
+    id: 'vidnest',
+    name: 'VidNest',
+    priority: 20,
+    movie_url: 'https://vidnest.fun/movie/{tmdb}',
+    series_url: 'https://vidnest.fun/tv/{tmdb}/{season}/{episode}',
+    note: 'Free embed player, no key. Verified playing movie and series HLS in Chrome.',
+  },
+  {
+    id: 'vidrift',
+    name: 'VidRift',
+    priority: 30,
+    movie_url: 'https://embed.vidrift.net/embed/movie/{tmdb}',
+    series_url: 'https://embed.vidrift.net/embed/tv/{tmdb}/{season}/{episode}',
+    note: 'Free embed player, no key. Verified playing movie and episode via MP4/HLS in Chrome.',
+  },
+  {
+    id: 'vidcine',
+    name: 'VidCine',
+    priority: 40,
+    movie_url: 'https://player.vidcine.net/embed/movie/{tmdb}',
+    series_url: 'https://player.vidcine.net/embed/tv/{tmdb}/{season}/{episode}',
+    note: 'Free embed player, no key. Verified playing movie and series HLS in Chrome.',
+  },
+  {
+    id: 'cinezo',
+    name: 'Cinezo',
+    priority: 50,
+    movie_url: 'https://player.cinezo.live/embed/movie/{tmdb}',
+    series_url: 'https://player.cinezo.live/embed/tv/{tmdb}/{season}/{episode}',
+    note: 'Free embed player, no key. Verified playing movie and series HLS in Chrome.',
+  },
+  {
+    id: 'vidcore',
+    name: 'VidCore',
+    priority: 60,
+    movie_url: 'https://vidcore.org/embed/movie/{tmdb}',
+    series_url: 'https://vidcore.org/embed/tv/{tmdb}/{season}/{episode}',
+    note: 'Free embed player, no key. Verified loading movie and series streams in Chrome.',
+  },
+  {
+    id: 'vidy',
+    name: 'Vidy',
+    priority: 70,
+    movie_url: 'https://vidy.st/movie/{tmdb}',
+    series_url: 'https://vidy.st/tv/{tmdb}/{season}/{episode}',
+    note: 'Free embed player, no key. Verified loading 1080p movie and series HLS in Chrome.',
+  },
+  {
+    id: 'videm',
+    name: 'Videm',
+    priority: 80,
+    movie_url: 'https://videm.cc/embed/movie/{tmdb}',
+    series_url: 'https://videm.cc/embed/tv/{tmdb}/{season}/{episode}',
+    note: 'Free embed player, no key. Autoplayed movie and series HLS in Chrome.',
+  },
+  {
+    id: 'vidbolt',
+    name: 'VidBolt',
+    priority: 90,
+    movie_url: 'https://vidbolt.xyz/movie/{tmdb}',
+    series_url: 'https://vidbolt.xyz/tv/{tmdb}/{season}/{episode}',
+    note: 'Free embed player, no key. Play button loads movie and series HLS in Chrome.',
+  },
+  {
+    id: 'vidsrc',
+    name: 'VidSrc',
+    priority: 100,
+    movie_url: 'https://vidsrc.sh/embed/movie/{tmdb}',
+    series_url: 'https://vidsrc.sh/embed/tv/{tmdb}/{season}/{episode}',
+    note: 'Free embed API; current primary domain is vidsrc.sh (mirrors: vsembed.ru, vsembed.su, vidsrc2.ru, vidsrc.ir, vidsrc.to). Player shows ads.',
+  },
+  {
+    id: 'vidlink',
+    name: 'VidLink',
+    priority: 110,
+    movie_url: 'https://vidlink.pro/movie/{tmdb}',
+    series_url: 'https://vidlink.pro/tv/{tmdb}/{season}/{episode}',
+    note: 'Free embed player, TMDB ids only. Player loads; some sources are H.265/HEVC and may not play in every browser.',
+  },
+  {
+    id: '2embed',
+    name: '2Embed',
+    priority: 120,
+    movie_url: 'https://www.2embed.cc/embed/{tmdb}',
+    series_url: 'https://www.2embed.cc/embedtv/{tmdb}&s={season}&e={episode}',
+    note: 'Free embed player, TMDB ids. Player loads; expect a play/ad click before video starts.',
+  },
+];
+
+const EMBED_SEED_MARKER = 'default_embed_providers_v1';
+
+function seedDefaultEmbedProviders() {
+  const marker = get('SELECT value FROM meta WHERE key = ?', EMBED_SEED_MARKER);
+  if (marker) return;
+  const now = Date.now();
+  for (const p of DEFAULT_EMBED_PROVIDERS) {
+    // OR IGNORE: an admin who already created a provider with this id keeps their version.
+    run(
+      `INSERT OR IGNORE INTO providers (id, name, kind, enabled, priority, movie_url, series_url, headers, note, builtin, created_at, updated_at)
+       VALUES (?, ?, 'embed', 1, ?, ?, ?, '{}', ?, 0, ?, ?)`,
+      p.id,
+      p.name,
+      p.priority,
+      p.movie_url,
+      p.series_url,
+      p.note,
+      now,
+      now,
+    );
+  }
+  run(
+    `INSERT INTO meta (key, value, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    EMBED_SEED_MARKER,
+    String(DEFAULT_EMBED_PROVIDERS.length),
+    now,
+  );
+}
 
 export function seedProviders() {
   const now = Date.now();
@@ -40,6 +175,7 @@ export function seedProviders() {
       now,
     );
   }
+  if (config.seedEmbeds) seedDefaultEmbedProviders();
 }
 
 function serializeProvider(row) {
@@ -287,7 +423,7 @@ export async function resolveSources(row, { season = null, episode = null } = {}
         providerName: p.name,
         mode: 'embed',
         kind: 'embed',
-        label: 'Embed',
+        label: 'External player',
         quality: 'Auto',
         url,
         verified: 'embed',

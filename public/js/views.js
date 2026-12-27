@@ -1397,7 +1397,15 @@ export function watchView(el, ctx, params = {}) {
           { class: 'watch-sources-head' },
           h('h3', null, 'Sources'),
           sources.length
-            ? h('span', { class: 'form-hint' }, 'Every direct source passed the browser-playability check.')
+            ? h(
+                'span',
+                { class: 'form-hint' },
+                sources.some((s) => s.mode === 'embed')
+                  ? sources.some((s) => s.mode === 'direct')
+                    ? 'Direct sources passed the playability check; embeds load in your browser.'
+                    : 'Embeds load in your browser from third-party providers.'
+                  : 'Every direct source passed the browser-playability check.',
+              )
             : null,
         ),
         sources.length ? sourceList : null,
