@@ -9,8 +9,38 @@ import {
   listView,
   notFoundView,
 } from './views.js';
-import { adminView } from './admin.js';
-import { openSettingsModal } from './settings.js';
+// Admin (39 KB) and Settings (18 KB) load only when opened — not on every
+// page. Both are pure views/dialogs, so a dynamic import keeps them off the
+// initial bundle without changing behavior.
+let adminModulePromise = null;
+function loadAdminModule() {
+  if (!adminModulePromise) {
+    adminModulePromise = import('./admin.js').catch((err) => {
+      adminModulePromise = null;
+      throw err;
+    });
+  }
+  return adminModulePromise;
+}
+let settingsModulePromise = null;
+function loadSettingsModule() {
+  if (!settingsModulePromise) {
+    settingsModulePromise = import('./settings.js').catch((err) => {
+      settingsModulePromise = null;
+      throw err;
+    });
+  }
+  return settingsModulePromise;
+}
+async function openSettingsLazy() {
+  try {
+    const mod = await loadSettingsModule();
+    mod.openSettingsModal();
+  } catch (err) {
+    console.error('[settings] failed to load', err);
+  }
+}
+let adminViewImpl = null;
 
 const appRoot = document.getElementById('app');
 
@@ -56,7 +86,7 @@ function matchRoute(path) {
   if (path === '/anime') return { view: browseView, params: { type: 'anime' }, title: 'Anime' };
   if (path === '/search') return { view: searchView, params: {}, title: 'Search' };
   if (path === '/list') return { view: listView, params: {}, title: 'My List' };
-  if (path === '/admin') return { view: adminView, params: {}, title: 'Admin' };
+  if (path === '/admin') return { view: adminViewLazy, params: {}, title: 'Admin' };
   let m = path.match(/^\/title\/([^/]+)$/);
   if (m) return { view: detailView, params: { slug: m[1] }, title: '' };
   m = path.match(/^\/watch\/([^/]+)$/);
@@ -214,7 +244,7 @@ function buildShell() {
     icon('sliders', 18),
     h('span', { class: 'nav-settings-label' }, 'Settings'),
   );
-  settingsBtn.addEventListener('click', () => openSettingsModal());
+  settingsBtn.addEventListener('click', () => openSettingsLazy());
 
   const menuBtn = h(
     'button',
@@ -295,6 +325,34 @@ function buildShell() {
 
   appRoot.replaceChildren(header, main, footer, toasts);
   shell = { header, main, searchInput, menuBtn };
+}
+
+/** Lazy /admin route: loads admin.js on first visit, then delegates. */
+function adminViewLazy(el, ctx, params) {
+  const run = async () => {
+    if (!adminViewImpl) {
+      const mod = await loadAdminModule();
+      adminViewImpl = mod.adminView;
+    }
+    return adminViewImpl(el, ctx, params);
+  };
+  run().catch((err) => {
+    console.error('[admin] failed to load', err);
+    el.replaceChildren(
+      h(
+        'div',
+        { class: 'page' },
+        h(
+          'div',
+          { class: 'empty-state' },
+          h('h2', null, 'Could not load the admin panel'),
+          h('p', null, err?.message || 'Unknown error.'),
+          h('a', { class: 'btn btn-primary', href: '/', 'data-link': '' }, 'Go home'),
+        ),
+      ),
+    );
+  });
+  return null;
 }
 
 async function boot() {

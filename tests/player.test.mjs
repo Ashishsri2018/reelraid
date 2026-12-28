@@ -2,13 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DIRECT_CONSENT_KEY,
+  PROGRESS_SAVE_MS,
   directPlaybackUrl,
   downloadFileName,
   downloadFileTarget,
   isSafeMediaUrl,
+  loadHlsLibrary,
   needsDirectConsent,
   resolvePendingConsent,
   safeDirectUrl,
+  saverProfile,
   shouldFallbackToProxy,
   sourcePlaybackUrl,
 } from '../public/js/player.js';
@@ -159,4 +162,96 @@ test('transport vs non-transport failure wording stays retryable (fallback prove
   assert.equal(shouldFallbackToProxy(directSource, { consent: 'allow', proxyFallback: true }), false);
   // A source already on its proxy attempt (proxyFallback set) never re-fires.
   assert.equal(sourcePlaybackUrl(directSource, { consent: 'allow', proxyFallback: true }), directSource.url);
+});
+
+/* ------------------------------------------------------------------ */
+/* Battery / data saver + lazy hls.js                                  */
+/* ------------------------------------------------------------------ */
+
+test('progress saves are throttled to 30s (radio can idle between saves)', () => {
+  assert.equal(PROGRESS_SAVE_MS, 30000);
+});
+
+test('saverProfile caps quality and skips autoplay on saver signals only', () => {
+  assert.deepEqual(saverProfile(undefined), { capHeight: 0, skipAutoplay: false, reason: '' });
+  assert.deepEqual(saverProfile({}), { capHeight: 0, skipAutoplay: false, reason: '' });
+  assert.deepEqual(saverProfile({ connection: {} }), { capHeight: 0, skipAutoplay: false, reason: '' });
+  assert.deepEqual(saverProfile({ connection: { effectiveType: '4g' } }), {
+    capHeight: 0,
+    skipAutoplay: false,
+    reason: '',
+  });
+  assert.deepEqual(saverProfile({ connection: { saveData: true, effectiveType: '4g' } }), {
+    capHeight: 480,
+    skipAutoplay: true,
+    reason: 'save-data',
+  });
+  assert.deepEqual(saverProfile({ connection: { effectiveType: '2g' } }), {
+    capHeight: 360,
+    skipAutoplay: true,
+    reason: '2g',
+  });
+  assert.deepEqual(saverProfile({ connection: { effectiveType: '3G' } }), {
+    capHeight: 720,
+    skipAutoplay: false,
+    reason: '3g',
+  });
+});
+
+function fakeWindowWithScript(behavior) {
+  const scripts = [];
+  const win = {
+    Hls: undefined,
+    document: {
+      createElement: (tag) => {
+        const listeners = {};
+        const script = {
+          tag,
+          src: '',
+          defer: false,
+          addEventListener: (type, fn) => {
+            listeners[type] = fn;
+          },
+          fire: (type) => listeners[type]?.(),
+        };
+        scripts.push(script);
+        return script;
+      },
+      head: {
+        appendChild: (script) => behavior(script),
+      },
+      documentElement: { appendChild: () => {} },
+    },
+  };
+  return { win, scripts };
+}
+
+test('loadHlsLibrary: cached ctor, shared in-flight load, null on error', async () => {
+  // Already loaded: resolves immediately without injecting a script tag.
+  const readyCtor = function ReadyHls() {};
+  const ready = fakeWindowWithScript(() => {});
+  ready.win.Hls = readyCtor;
+  assert.equal(await loadHlsLibrary(ready.win), readyCtor);
+  assert.equal(ready.scripts.length, 0);
+
+  // Fresh window: one script tag, shared promise, resolves ctor on load.
+  const fresh = fakeWindowWithScript(() => {});
+  const p1 = loadHlsLibrary(fresh.win);
+  const p2 = loadHlsLibrary(fresh.win);
+  assert.equal(p1, p2, 'concurrent callers share the in-flight promise');
+  assert.equal(fresh.scripts.length, 1);
+  assert.equal(fresh.scripts[0].src, '/vendor/hls.min.js');
+  const ctor = function FakeHls() {};
+  fresh.win.Hls = ctor;
+  fresh.scripts[0].fire('load');
+  assert.equal(await p1, ctor);
+
+  // No DOM: resolves null instead of throwing.
+  assert.equal(await loadHlsLibrary({}), null);
+  assert.equal(await loadHlsLibrary(undefined), null);
+});
+
+test('loadHlsLibrary resolves null without a DOM', async () => {
+  assert.equal(await loadHlsLibrary({}), null);
+  assert.equal(await loadHlsLibrary(undefined), null);
 });

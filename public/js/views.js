@@ -1,5 +1,16 @@
 import { api, sendProgressBeacon } from './api.js';
-import { createPlayer, downloadFileName, downloadFileTarget } from './player.js';
+// player.js (92 KB) is loaded lazily by the watch view only — see ensurePlayer.
+// Download helpers live in ui.js so syncUnderbar does not need the player module.
+let playerModulePromise = null;
+function loadPlayerModule() {
+  if (!playerModulePromise) {
+    playerModulePromise = import('./player.js').catch((err) => {
+      playerModulePromise = null;
+      throw err;
+    });
+  }
+  return playerModulePromise;
+}
 import {
   loadPrefs,
   sortSources,
@@ -13,6 +24,8 @@ import {
   icon,
   toast,
   openModal,
+  downloadFileName,
+  downloadFileTarget,
   cardEl,
   rowSection,
   loadingEl,
@@ -237,6 +250,8 @@ function buildBillboard(slides) {
   let index = 0;
   let timer = null;
   let paused = false;
+  let onScreen = true;
+  let pageVisible = true;
   const reduced = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
 
   slides.forEach((item, i) => {
@@ -259,9 +274,13 @@ function buildBillboard(slides) {
       },
       h('img', {
         class: 'bb-img',
-        src: item.backdrop || item.poster,
+        // Slides 2+ are hidden until rotated to: deferring their download
+        // saves several w1280 fetches on every home load (mobile data/battery).
+        'data-src': item.backdrop || item.poster,
         alt: '',
         decoding: 'async',
+        loading: i === 0 ? 'eager' : 'lazy',
+        ...(i === 0 ? { src: item.backdrop || item.poster, fetchpriority: 'high' } : {}),
       }),
       h('div', { class: 'bb-shade' }),
       h(
@@ -332,6 +351,15 @@ function buildBillboard(slides) {
       if (active) s.removeAttribute('inert');
       else s.setAttribute('inert', '');
       s.setAttribute('aria-hidden', active ? 'false' : 'true');
+      // Only download a deferred slide when it becomes active.
+      if (active) {
+        const img = s.querySelector('img[data-src]');
+        if (img) {
+          img.src = img.getAttribute('data-src');
+          img.removeAttribute('data-src');
+          img.loading = 'eager';
+        }
+      }
     });
     dotBtns.forEach((d, i) => {
       d.classList.toggle('is-active', i === index);
@@ -343,7 +371,8 @@ function buildBillboard(slides) {
   function restart() {
     clearInterval(timer);
     timer = null;
-    if (reduced || paused || slides.length < 2) return;
+    // No rotation work while hovered/focused, scrolled offscreen, or hidden.
+    if (reduced || paused || !onScreen || !pageVisible || slides.length < 2) return;
     timer = setInterval(() => show(index + 1), 9000);
   }
 
@@ -367,6 +396,26 @@ function buildBillboard(slides) {
     restart();
   });
 
+  // Battery: stop the 9s rotation (and its crossfades) while the billboard is
+  // scrolled out of view or the tab is hidden; resume when visible again.
+  let observer = null;
+  if (typeof IntersectionObserver === 'function') {
+    observer = new IntersectionObserver(
+      (entries) => {
+        onScreen = entries.some((entry) => entry.isIntersecting);
+        root.classList.toggle('is-offscreen', !onScreen);
+        restart();
+      },
+      { threshold: 0.1 },
+    );
+    observer.observe(root);
+  }
+  const onVisibility = () => {
+    pageVisible = document.visibilityState !== 'hidden';
+    restart();
+  };
+  document.addEventListener('visibilitychange', onVisibility);
+
   show(0);
   restart();
 
@@ -375,6 +424,8 @@ function buildBillboard(slides) {
     cleanup() {
       clearInterval(timer);
       timer = null;
+      if (observer) observer.disconnect();
+      document.removeEventListener('visibilitychange', onVisibility);
     },
   };
 }
@@ -1051,6 +1102,7 @@ function renderDetail(el, ctx, detail, isDisposed) {
       src: detail.backdrop || detail.poster,
       alt: '',
       decoding: 'async',
+      fetchpriority: 'high',
     }),
     h('div', { class: 'detail-shade' }),
     h(
@@ -1059,7 +1111,7 @@ function renderDetail(el, ctx, detail, isDisposed) {
       h(
         'div',
         { class: 'detail-poster' },
-        h('img', { src: detail.poster, alt: `${detail.title} poster`, width: 300, height: 450 }),
+        h('img', { src: detail.poster, alt: `${detail.title} poster`, width: 300, height: 450, loading: 'lazy', decoding: 'async' }),
       ),
       h(
         'div',
@@ -1249,6 +1301,7 @@ export function watchView(el, ctx, params = {}) {
   const ac = new AbortController();
   let disposed = false;
   let player = null;
+  let playerLoading = false;
   let reportHandler = null;
   let prefsHandler = null;
   let stremioCleanup = null;
@@ -2117,6 +2170,32 @@ export function watchView(el, ctx, params = {}) {
     }
 
     function ensurePlayer() {
+      if (player || disposed || !sources.length || playerLoading) return player;
+      playerLoading = true;
+      loadPlayerModule()
+        .then((mod) => {
+          playerLoading = false;
+          if (disposed || player || !sources.length) return;
+          buildPlayer(mod.createPlayer);
+        })
+        .catch((err) => {
+          playerLoading = false;
+          if (disposed) return;
+          console.error('[watch] player failed to load', err);
+          mountKids(
+            playerMount,
+            h(
+              'div',
+              { class: 'no-sources' },
+              h('h3', null, 'Player failed to load'),
+              h('p', null, err?.message || 'Unknown player error.'),
+            ),
+          );
+        });
+      return player;
+    }
+
+    function buildPlayer(createPlayer) {
       if (player || disposed || !sources.length) return player;
       if (stage.firstElementChild !== playerShell) stage.replaceChildren(playerShell);
       try {

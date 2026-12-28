@@ -164,3 +164,20 @@ Running log of changes shipped each session.
 
 - Phase 2 (optional): browser-condition eligibility probe in `server/streamcheck.js` cached in `stream_checks`.
 - Commit, push `main`, deploy Render (`srv-dcohfddckfvc738nqc6g`), verify live behavior.
+
+## 2026-12-28 — Battery/data savings pass (branch `battery-savings`)
+
+### What changed
+
+- **Lazy JS**: `player.js` (92 KB), `admin.js` (39 KB), `settings.js` (18 KB) and `hls.js` (625 KB, via `loadHlsLibrary()`) download only when first needed (watch page / `/admin` / Settings dialog / first HLS source). `index.html` no longer eager-loads hls.js. Download helpers moved to `ui.js` (re-exported from `player.js`) so the watch view's underbar does not need the player module.
+- **Server assets**: `/js`, `/css`, `/vendor` served with in-memory gzip + `Cache-Control: public, max-age=604800`; `index.html` shell stays `no-cache`. Card backdrops dropped w1280 → w780 (billboard/detail heroes keep w1280).
+- **Player battery**: progress saves 5 s → 30 s (`PROGRESS_SAVE_MS`; pause/hide/tab-close still flush), `timeupdate` UI throttled to 1 Hz, hidden-tab pause + `hls.stopLoad()`/`startLoad()` (new `pauseWhenHidden` pref, default on, PiP-exempt), saver caps from `saveData`/2G/3G + low-battery probe (`saverProfile`, `applySaverCap`, shorter buffers, no-autoplay on save-data/2G).
+- **Home**: billboard rotation/Ken Burns pause offscreen/hidden (`IntersectionObserver` + `visibilitychange`), deferred slide images (`data-src`, eager only on activation), removed all `backdrop-filter` blur, `content-visibility: auto` on row tracks.
+- **Tests**: `tests/player.test.mjs` (saver profiles, lazy-loader, throttle const), `tests/prefs.test.mjs` (`pauseWhenHidden`), `tests/api.test.mjs` (no eager hls.js, gzip + cache headers). Full suite 125/125.
+- **Docs**: `README.md`, `architecture.md`, `known-issues.md` updated.
+
+### Decisions / open follow-ups
+
+- No versioned asset URLs (`?v=`) yet — the 7-day cache is bounded by redeploy; add `?v=<build>` if stale-cache reports appear.
+- Safari has no `navigator.connection`/`getBattery`, so saver caps no-op there (native HLS unaffected).
+- Embed iframes still run in hidden tabs (cross-origin, cannot be paused from the parent); `pauseWhenHidden` covers direct sources only.

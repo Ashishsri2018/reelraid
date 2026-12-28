@@ -69,7 +69,8 @@ test('health, config, security headers and SPA shell', async () => {
   assert.equal(home.status, 200);
   assert.match(home.headers.get('content-type'), /^text\/html/);
   assert.match(home.text, /<div id="app">/);
-  assert.match(home.text, /\/vendor\/hls\.min\.js/);
+  // hls.js is no longer eager-loaded in the shell; player.js injects it lazily.
+  assert.doesNotMatch(home.text, /<script[^>]*hls\.min\.js/);
   assert.match(home.text, /\/js\/app\.js/);
   const csp = home.headers.get('content-security-policy');
   assert.ok(csp.includes("script-src 'self'"));
@@ -106,6 +107,17 @@ test('health, config, security headers and SPA shell', async () => {
     assert.match(res.headers.get('content-type'), type, `${asset} content-type`);
     assert.ok(res.text.length > 100, `${asset} should be non-empty`);
   }
+
+  // Versioned text assets: long cache + gzip when the client accepts it.
+  const css = await fetch(`${srv.base}/css/app.css`, { headers: { 'accept-encoding': 'gzip' }, decompress: false });
+  assert.equal(css.status, 200);
+  assert.equal(css.headers.get('content-encoding'), 'gzip');
+  assert.match(css.headers.get('cache-control') || '', /max-age=604800/);
+  const cssPlain = await fetch(`${srv.base}/css/app.css`);
+  assert.equal(cssPlain.status, 200);
+  assert.notEqual(cssPlain.headers.get('content-encoding'), 'gzip');
+  const vendor = await s.get('/vendor/hls.min.js');
+  assert.match(vendor.headers.get('cache-control') || '', /max-age=604800/);
 
   const api404 = await s.get('/api/nope');
   assert.equal(api404.status, 404);

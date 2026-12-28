@@ -157,7 +157,9 @@ export function serializeCard(row) {
     genres: parseJson(row.genres, []),
     overview: row.overview,
     poster: posterUrl(row),
-    backdrop: backdropUrl(row),
+    // Cards render at ≤184 CSS px wide; w780 backdrops were only needed by the
+    // billboard/detail hero, where createPlayer/poster slots override with w1280.
+    backdrop: backdropUrl(row, 'w780'),
     seasonsCount: row.seasons_count,
     source: row.source,
   };
@@ -410,7 +412,15 @@ export async function getHome() {
     rows.push({ key: 'demo_library', title: 'Open Library — Play Now', items: demoItems });
   }
   const pool = rows.find((r) => r.key === 'trending_movies')?.items || rows[0]?.items || [];
-  const billboard = pool.filter((i) => i.backdrop && i.overview).slice(0, 5);
+  // The billboard renders full-width heroes: upgrade its backdrops to w1280
+  // (card rows keep the smaller w780 from serializeCard).
+  const billboard = pool
+    .filter((i) => i.backdrop && i.overview)
+    .slice(0, 5)
+    .map((item) => {
+      const row = get('SELECT * FROM titles WHERE id = ?', item.id);
+      return row ? { ...item, backdrop: backdropUrl(row, 'w1280') } : item;
+    });
   return { billboard, rows, tmdb: tmdbConfigured() };
 }
 
@@ -803,6 +813,9 @@ export async function getTitleDetail(key, { clientId: cid } = {}) {
   if (!row) throw new ApiError(404, 'not_found', 'Title not found.');
   row = await ensureDetail(row);
   const payload = serializeTitle(row);
+  // Detail/billboard heroes render full-width: restore the w1280 backdrop there
+  // (cards keep the smaller w780 from serializeCard).
+  payload.backdrop = backdropUrl(row, 'w1280');
 
   let seasons = [];
   let episodes = [];

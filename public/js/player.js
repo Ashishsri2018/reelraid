@@ -1,23 +1,114 @@
-import { h, icon, fmtTime, toast } from './ui.js';
+import { h, icon, fmtTime, toast, isSafeMediaUrl, downloadFileTarget, downloadFileName } from './ui.js';
 import { loadPrefs, languageLabel } from './prefs.js';
+
+// Re-exported so existing imports/tests keep working; definitions live in ui.js
+// so the watch view can use them without loading this module.
+export { isSafeMediaUrl, downloadFileTarget, downloadFileName };
 
 const STALL_FAIL_MS = 20000;
 const STALL_TICK_MS = 2000;
 const HLS_NETWORK_ERROR_LIMIT = 4;
+// Periodic progress saves: every 5 s kept the cellular radio out of idle for
+// a whole film. 30 s lets the radio sleep between saves; pause, pagehide and
+// tab-hide still flush immediately, so resume precision is kept.
+export const PROGRESS_SAVE_MS = 30000;
+
+/* ------------------------- battery / data saver ------------------------- */
+
+/**
+ * Pure saver detection from a navigator-like object (unit-testable).
+ * Returns the max HLS auto-level height to cap at (0 = no cap) and whether
+ * autoplay should be skipped in favour of the big-play button.
+ * `saveData` (browser Data Saver) is the strongest signal; slow-2g/2g next.
+ */
+export function saverProfile(navLike) {
+  const conn = navLike && typeof navLike === 'object' ? navLike.connection : null;
+  if (conn && conn.saveData) return { capHeight: 480, skipAutoplay: true, reason: 'save-data' };
+  const type = conn && typeof conn.effectiveType === 'string' ? conn.effectiveType.toLowerCase() : '';
+  if (type === 'slow-2g' || type === '2g') return { capHeight: 360, skipAutoplay: true, reason: type };
+  if (type === '3g') return { capHeight: 720, skipAutoplay: false, reason: type };
+  return { capHeight: 0, skipAutoplay: false, reason: '' };
+}
+
+let cachedSaver = null;
+function baseSaver() {
+  if (!cachedSaver) {
+    cachedSaver = saverProfile(typeof navigator !== 'undefined' ? navigator : undefined);
+  }
+  return cachedSaver;
+}
+
+let batteryChecked = false;
+/**
+ * One-shot Battery API probe (Chromium/Firefox; absent elsewhere): discharging
+ * at ≤20% upgrades the saver to a 720p cap. `onUpdate` lets a live player
+ * re-apply the cap to its current HLS instance.
+ */
+function refreshBatterySaver(onUpdate) {
+  if (batteryChecked || typeof navigator === 'undefined' || typeof navigator.getBattery !== 'function') return;
+  batteryChecked = true;
+  navigator
+    .getBattery()
+    .then((b) => {
+      if (b && !b.charging && Number(b.level) <= 0.2 && !baseSaver().capHeight) {
+        cachedSaver = { capHeight: 720, skipAutoplay: false, reason: 'low-battery' };
+        if (typeof onUpdate === 'function') onUpdate();
+      }
+    })
+    .catch(() => {});
+}
+
+/** Cap hls.js auto-level selection at the saver's height (no-op without a cap or levels). */
+function applySaverCap(instance) {
+  const cap = baseSaver().capHeight;
+  if (!instance || !cap || !Array.isArray(instance.levels) || !instance.levels.length) return;
+  let best = -1;
+  instance.levels.forEach((level, i) => {
+    const height = Number(level?.height) || 0;
+    if (height > 0 && height <= cap) best = i;
+  });
+  if (best >= 0) instance.autoLevelCapping = best;
+}
+
+/* --------------------- lazy hls.js (on-demand download) --------------------- */
+
+let hlsScriptPromise = null;
+/**
+ * Loads /vendor/hls.min.js only when an HLS source actually needs it (never on
+ * browse pages, never for MP4 or native-HLS playback). Returns the Hls ctor or
+ * null when unavailable. The promise is cached; a failed load clears it so a
+ * later source switch can retry.
+ */
+export function loadHlsLibrary(win = typeof window !== 'undefined' ? window : undefined) {
+  if (win && win.Hls) return Promise.resolve(win.Hls);
+  if (!win || !win.document || typeof win.document.createElement !== 'function') {
+    return Promise.resolve(null);
+  }
+  if (!hlsScriptPromise) {
+    hlsScriptPromise = new Promise((resolve) => {
+      const script = win.document.createElement('script');
+      script.src = '/vendor/hls.min.js';
+      script.defer = true;
+      script.addEventListener('load', () => resolve(win.Hls || null), { once: true });
+      script.addEventListener(
+        'error',
+        () => {
+          hlsScriptPromise = null;
+          resolve(null);
+        },
+        { once: true },
+      );
+      (win.document.head || win.document.documentElement).appendChild(script);
+    });
+  }
+  return hlsScriptPromise;
+}
 
 /**
  * Custom video player: MP4/WebM/MKV through <video>, HLS through hls.js (or native HLS),
  * optional embed iframes, automatic failover across sources, resume, progress reports,
  * keyboard shortcuts, Picture-in-Picture, fullscreen and OS media controls (MediaSession).
  */
-/** Defence-in-depth (L28): only http(s)/relative/blob URLs may reach media sinks. */
-export function isSafeMediaUrl(raw) {
-  if (typeof raw !== 'string' || !raw) return false;
-  if (/^javascript:/i.test(raw) || /^data:/i.test(raw) || /^vbscript:/i.test(raw)) return false;
-  if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) return /^(https?|blob):/i.test(raw);
-  return true; // relative or protocol-relative
-}
-
 export const DIRECT_CONSENT_KEY = 'rr_direct_consent_v1';
 
 function isPrivateOrLocalHost(hostname) {
@@ -69,42 +160,6 @@ export function safeDirectUrl(raw) {
     return '';
   }
   return '';
-}
-
-const DOWNLOADABLE_KINDS = new Set(['mp4', 'webm', 'mkv']);
-
-/**
- * Returns `{ href, ext }` when the source is a single-file direct stream that can be
- * downloaded; null for embeds, HLS manifests and unknown kinds. Proxy URLs get `dl=1`
- * so the server answers with an attachment disposition.
- */
-export function downloadFileTarget(source) {
-  if (!source || typeof source !== 'object' || source.mode === 'embed') return null;
-  if (typeof source.url !== 'string' || !source.url || !isSafeMediaUrl(source.url)) return null;
-  const kind = String(source.kind || '').toLowerCase();
-  if (!DOWNLOADABLE_KINDS.has(kind)) return null;
-  let href = source.url;
-  if (/^\/api\/proxy(?:\?|$)/i.test(href)) href += `${href.includes('?') ? '&' : '?'}dl=1`;
-  return { href, ext: kind };
-}
-
-/** Builds a safe suggested filename for a downloaded movie or episode. */
-export function downloadFileName({ title, year, season, episode, ext } = {}) {
-  const clean =
-    String(title || 'download')
-      .normalize('NFKC')
-      .replace(/[\\/:*?"<>|\u0000-\u001f\u007f]+/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .slice(0, 120)
-      .replace(/[. ]+$/g, '') || 'download';
-  const hasEpisode = Number.isInteger(season) && Number.isInteger(episode);
-  const suffix = hasEpisode
-    ? ` S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}`
-    : year
-      ? ` (${year})`
-      : '';
-  return `${clean}${suffix}.${ext}`;
 }
 
 /** Returns the source's direct URL when it is separate from the proxy URL and safe to load. */
@@ -217,6 +272,9 @@ export function createPlayer({
   let loadSeekDone = false;
   let scrubbing = false;
   let lastSentAt = 0;
+  let lastUiSecond = -1;
+  let lastUiDuration = -1;
+  let pausedForHidden = false;
   let sentFinal = false;
   let idleTimer = null;
   let resumeTimer = null;
@@ -683,6 +741,11 @@ export function createPlayer({
   function updateProgressUi() {
     const d = Number.isFinite(video.duration) ? video.duration : 0;
     const t = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+    // timeupdate fires ~4x/s; the label/bar only change per second, so skip
+    // same-second DOM/style writes (scrubbing and duration changes still pass).
+    if (!scrubbing && d === lastUiDuration && Math.floor(t) === lastUiSecond) return;
+    lastUiSecond = Math.floor(t);
+    lastUiDuration = d;
     if (!scrubbing) seek.value = d > 0 ? String(Math.round((t / d) * 1000)) : '0';
     curTime.textContent = fmtTime(t);
     durTime.textContent = d > 0 ? fmtTime(d) : '0:00';
@@ -705,7 +768,7 @@ export function createPlayer({
     const p = Number(video.currentTime);
     if (!Number.isFinite(d) || d <= 0 || !Number.isFinite(p) || p < 0) return;
     const now = Date.now();
-    if (!force && now - lastSentAt < 5000) return;
+    if (!force && now - lastSentAt < PROGRESS_SAVE_MS) return;
     lastSentAt = now;
     if (typeof onProgress === 'function') onProgress(p, d, { final: force });
   }
@@ -961,6 +1024,9 @@ export function createPlayer({
     idleTimer = null;
     failNextIndex = -1;
     wasPlayingWhenHidden = false;
+    pausedForHidden = false;
+    lastUiSecond = -1;
+    lastUiDuration = -1;
     userPaused = false;
     externalReturn = null;
     msLastPositionAt = 0;
@@ -1212,6 +1278,13 @@ export function createPlayer({
   function tryAutoplay() {
     if (autoplayTried || destroyed) return;
     autoplayTried = true;
+    // Data-saver / slow-connection viewers get the big-play button instead of
+    // an immediate stream download they may not have asked for yet.
+    if (baseSaver().skipAutoplay) {
+      showBigPlay(true);
+      updatePlayButton();
+      return;
+    }
     const attemptAt = mediaAttempt;
     const attemptSource = currentSource;
     const attempt = video.play();
@@ -1756,14 +1829,17 @@ export function createPlayer({
     iframe.classList.add('hidden');
 
     if (currentSource.kind === 'hls') {
-      const Hls = window.Hls;
       const nativeHls = video.canPlayType('application/vnd.apple.mpegurl') !== '';
-      if (Hls && Hls.isSupported()) {
+      const startHls = (Hls) => {
+        if (!Hls || !Hls.isSupported()) return false;
+        if (!isSafeMediaUrl(playbackUrl)) { failCurrent('unsafe source URL'); return true; }
+        const saver = baseSaver();
         const instance = new Hls({
           enableWorker: true,
           lowLatencyMode: false,
-          backBufferLength: 30,
-          maxBufferLength: 40,
+          // Saver mode buffers less far ahead, so pause/quit/seek wastes less data.
+          backBufferLength: saver.capHeight ? 10 : 30,
+          maxBufferLength: saver.capHeight ? 15 : 40,
           capLevelToPlayerSize: true,
           startLevel: -1,
         });
@@ -1771,6 +1847,7 @@ export function createPlayer({
         instance.on(Hls.Events.MANIFEST_PARSED, () => {
           if (hls !== instance || destroyed) return;
           noteStallProgress();
+          applySaverCap(instance);
           applyHlsSubtitleState(instance);
           updateQualityUi();
           setLoading(false);
@@ -1826,15 +1903,24 @@ export function createPlayer({
           }
           failCurrent(data.details || 'HLS error');
         });
-        if (!isSafeMediaUrl(playbackUrl)) { failCurrent('unsafe source URL'); return; }
         instance.attachMedia(video);
         instance.loadSource(playbackUrl);
+        return true;
+      };
+      if (window.Hls && startHls(window.Hls)) {
+        // hls.js already loaded this tab: nothing more to do.
       } else if (nativeHls) {
         if (!isSafeMediaUrl(playbackUrl)) { failCurrent('unsafe source URL'); return; }
         video.src = playbackUrl;
       } else {
-        // Let the async failover path run after this call stack.
-        setTimeout(() => failCurrent('HLS is not supported in this browser'), 0);
+        // Lazy path: hls.js (625 KB) downloads only when an HLS source needs it,
+        // never on browse pages and never for MP4/native-HLS playback.
+        const attemptAt = mediaAttempt;
+        const attemptSource = currentSource;
+        loadHlsLibrary().then((Hls) => {
+          if (destroyed || mediaAttempt !== attemptAt || currentSource !== attemptSource) return;
+          if (!startHls(Hls)) failCurrent('HLS is not supported in this browser');
+        });
       }
     } else {
       if (!isSafeMediaUrl(playbackUrl)) { failCurrent('unsafe source URL'); return; }
@@ -2350,6 +2436,10 @@ export function createPlayer({
 
   // Tab switching: ignore hidden-tab wall-clock time for the stall watchdog and resume direct
   // playback if the browser paused it on hide (unless the viewer paused it themselves).
+  // Battery: with the pauseWhenHidden pref on (default), a hidden tab also pauses
+  // playback itself and stops HLS fetching — an unseen video should not keep
+  // decoding and downloading. The existing resume-on-return path restarts it.
+  // Picture-in-picture is exempt (the viewer is watching the floating video).
   function handleVisibilityChange() {
     if (isPageHidden()) {
       wasPlayingWhenHidden =
@@ -2359,7 +2449,43 @@ export function createPlayer({
         !video.ended &&
         !root.classList.contains('is-failed') &&
         currentSource?.mode !== 'embed';
+      const inPip = typeof document !== 'undefined' && Boolean(document.pictureInPictureElement);
+      if (
+        wasPlayingWhenHidden &&
+        !inPip &&
+        loadPrefs().pauseWhenHidden !== false
+      ) {
+        emitProgress(true);
+        try {
+          video.pause();
+        } catch {
+          /* ignore */
+        }
+        if (hls) {
+          // Only HLS needs an explicit restart on return; native <video>
+          // resumes through the shouldResume path below. Marking non-HLS
+          // sources would leave this flag stuck on for them.
+          pausedForHidden = true;
+          try {
+            hls.stopLoad();
+          } catch {
+            /* already stopped */
+          }
+        }
+      }
       return;
+    }
+    if (pausedForHidden || wasPlayingWhenHidden) {
+      // HLS was stopped on hide: restart loading so resuming does not wait
+      // on a stalled loader. Native sources just replay via shouldResume.
+      pausedForHidden = false;
+      if (hls && !destroyed && typeof document !== 'undefined' && !document.pictureInPictureElement) {
+        try {
+          hls.startLoad();
+        } catch {
+          /* instance gone */
+        }
+      }
     }
     const shouldResume =
       wasPlayingWhenHidden &&
@@ -2435,6 +2561,10 @@ export function createPlayer({
     /* storage blocked */
   }
   setupMediaSession();
+  // One-shot ≤20% battery check: re-caps the live HLS instance if it fires.
+  refreshBatterySaver(() => {
+    if (hls && !destroyed) applySaverCap(hls);
+  });
   updateVolumeUi();
   updatePlayButton();
   updateProgressUi();

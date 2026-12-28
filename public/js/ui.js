@@ -39,6 +39,54 @@ export function clear(el) {
   return el;
 }
 
+/* ------------------------- media URL / download helpers ------------------------- */
+// Kept here (not player.js) so the watch view can offer downloads without
+// loading the full player module; player.js re-exports these for its tests.
+
+/** Defence-in-depth (L28): only http(s)/relative/blob URLs may reach media sinks. */
+export function isSafeMediaUrl(raw) {
+  if (typeof raw !== 'string' || !raw) return false;
+  if (/^javascript:/i.test(raw) || /^data:/i.test(raw) || /^vbscript:/i.test(raw)) return false;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) return /^(https?|blob):/i.test(raw);
+  return true; // relative or protocol-relative
+}
+
+const DOWNLOADABLE_KINDS = new Set(['mp4', 'webm', 'mkv']);
+
+/**
+ * Returns `{ href, ext }` when the source is a single-file direct stream that can be
+ * downloaded; null for embeds, HLS manifests and unknown kinds. Proxy URLs get `dl=1`
+ * so the server answers with an attachment disposition.
+ */
+export function downloadFileTarget(source) {
+  if (!source || typeof source !== 'object' || source.mode === 'embed') return null;
+  if (typeof source.url !== 'string' || !source.url || !isSafeMediaUrl(source.url)) return null;
+  const kind = String(source.kind || '').toLowerCase();
+  if (!DOWNLOADABLE_KINDS.has(kind)) return null;
+  let href = source.url;
+  if (/^\/api\/proxy(?:\?|$)/i.test(href)) href += `${href.includes('?') ? '&' : '?'}dl=1`;
+  return { href, ext: kind };
+}
+
+/** Builds a safe suggested filename for a downloaded movie or episode. */
+export function downloadFileName({ title, year, season, episode, ext } = {}) {
+  const clean =
+    String(title || 'download')
+      .normalize('NFKC')
+      .replace(/[\\/:*?"<>|\u0000-\u001f\u007f]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 120)
+      .replace(/[. ]+$/g, '') || 'download';
+  const hasEpisode = Number.isInteger(season) && Number.isInteger(episode);
+  const suffix = hasEpisode
+    ? ` S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}`
+    : year
+      ? ` (${year})`
+      : '';
+  return `${clean}${suffix}.${ext}`;
+}
+
 /* ------------------------------- icons (trusted static SVG) ------------------------------- */
 
 const ICONS = {

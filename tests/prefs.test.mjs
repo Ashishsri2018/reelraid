@@ -45,6 +45,7 @@ test('defaults and normalization keep valid fields and repair invalid ones per f
     preferredResolution: 'auto',
     favoriteProviders: [],
     autoSwitchOnFail: true,
+    pauseWhenHidden: true,
     stremioEnabled: false,
     stremioAddons: [],
     stremioTimeoutSec: 60,
@@ -64,6 +65,7 @@ test('defaults and normalization keep valid fields and repair invalid ones per f
     preferredResolution: '720p',
     favoriteProviders: ['demo', 'vidfast'],
     autoSwitchOnFail: false,
+    pauseWhenHidden: true,
     stremioEnabled: false,
     stremioAddons: [],
     stremioTimeoutSec: 60,
@@ -137,10 +139,15 @@ test('storage round-trips normalized prefs and survives missing, corrupt or part
     preferredResolution: 'auto',
     favoriteProviders: [],
     autoSwitchOnFail: false,
+    pauseWhenHidden: true,
     stremioEnabled: false,
     stremioAddons: [],
     stremioTimeoutSec: 60,
   });
+  // pauseWhenHidden is opt-out: only an explicit boolean false disables it.
+  assert.equal(normalizePrefs({ pauseWhenHidden: false }).pauseWhenHidden, false);
+  assert.equal(normalizePrefs({ pauseWhenHidden: 'yes' }).pauseWhenHidden, true);
+  assert.equal(normalizePrefs({}).pauseWhenHidden, true);
 
   const written = writePrefs({ streamLanguage: 'ES', favoriteProviders: ['vidfast', 'vidfast', 'nope id'] }, storage);
   assert.equal(written.streamLanguage, 'es');

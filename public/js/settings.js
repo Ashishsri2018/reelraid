@@ -100,6 +100,11 @@ export function openSettingsModal() {
     name: 'autoSwitchOnFail',
     checked: saved.autoSwitchOnFail,
   });
+  const pauseHiddenInput = h('input', {
+    type: 'checkbox',
+    name: 'pauseWhenHidden',
+    checked: saved.pauseWhenHidden,
+  });
 
   const providerHost = h(
     'div',
@@ -382,6 +387,21 @@ export function openSettingsModal() {
       ),
     ),
     h(
+      'label',
+      { class: 'checkbox-row settings-auto-switch' },
+      pauseHiddenInput,
+      h(
+        'span',
+        null,
+        'Pause playback when this tab is hidden',
+        h(
+          'span',
+          { class: 'form-hint settings-inline-hint' },
+          'Saves battery and data: an unseen video stops downloading and decoding, and resumes when you come back. Turn off to keep audio playing in a background tab. Picture-in-picture is unaffected.',
+        ),
+      ),
+    ),
+    h(
       'div',
       { class: 'settings-section' },
       h('h3', { class: 'settings-section-title' }, 'Favorite providers'),
@@ -451,6 +471,7 @@ export function openSettingsModal() {
               preferredResolution: resolutionSelect.value,
               favoriteProviders: [...favorites],
               autoSwitchOnFail: autoSwitchInput.checked,
+              pauseWhenHidden: pauseHiddenInput.checked,
               stremioEnabled: stremioMasterInput.checked,
               stremioAddons: addons,
               stremioTimeoutSec: normalizeStremioTimeout(timeoutInput.value),
@@ -480,6 +501,7 @@ export function openSettingsModal() {
     subtitleSelect.value = DEFAULT_PREFS.subtitleLanguage;
     resolutionSelect.value = DEFAULT_PREFS.preferredResolution;
     autoSwitchInput.checked = DEFAULT_PREFS.autoSwitchOnFail;
+    pauseHiddenInput.checked = DEFAULT_PREFS.pauseWhenHidden;
     favorites = new Set(DEFAULT_PREFS.favoriteProviders);
     stremioMasterInput.checked = DEFAULT_PREFS.stremioEnabled;
     addons = [];
