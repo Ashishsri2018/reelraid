@@ -31,6 +31,8 @@ const BUILTIN_PROVIDERS = [
  * test order. The captcha-gated batch (v2) was checked the same way on 2026-12-28: AutoEmbed and
  * VixSrc render their captcha in-frame (no frame-blocking headers), MultiEmbed sends
  * X-Frame-Options: SAMEORIGIN so its Cloudflare check can only be solved in a new tab.
+ * The v3 batch was checked in headless Chrome on 2026-12-28 against TMDB 550 / 693134 / 94605 /
+ * 66732 and series 1399 S2E5: both play HLS with no captcha and allow framing.
  */
 const CORE_EMBED_PROVIDERS = [
   {
@@ -162,12 +164,39 @@ const CAPTCHA_EMBED_PROVIDERS = [
   },
 ];
 
-export const DEFAULT_EMBED_PROVIDERS = [...CORE_EMBED_PROVIDERS, ...CAPTCHA_EMBED_PROVIDERS];
+/**
+ * Free embed players added in the v3 seed batch (found by sweeping the tmdb-embed-providers list).
+ * Both were opened in headless Chrome on 2026-12-28 and played movie + episode HLS without a captcha.
+ * VidPrime is where vidsrc.pm redirects; AnyEmbed is where player.smashystream.com redirects, with
+ * a "Tap to continue" ad overlay instead of a captcha. Kept in their own batch so existing databases
+ * that already ran v1/v2 pick them up without touching earlier rows.
+ */
+const V3_EMBED_PROVIDERS = [
+  {
+    id: 'vidprime',
+    name: 'VidPrime',
+    priority: 160,
+    movie_url: 'https://vidprime.top/movie/{tmdb}',
+    series_url: 'https://vidprime.top/tv/{tmdb}/{season}/{episode}',
+    note: 'Free embed player, no key, TMDB ids. vidsrc.pm redirects here. Plays HLS in Chrome (movie + series), no captcha, framing allowed; one provider source can return 502 for a title while others load.',
+  },
+  {
+    id: 'anyembed',
+    name: 'AnyEmbed',
+    priority: 170,
+    movie_url: 'https://anyembed.xyz/embed/tmdb-movie-{tmdb}',
+    series_url: 'https://anyembed.xyz/embed/tmdb-tv-{tmdb}-{season}-{episode}',
+    note: 'Free embed player, no key, TMDB ids. player.smashystream.com redirects here. Plays HLS in Chrome (movie + series), no captcha, framing allowed; shows an in-frame "Tap to continue" ad overlay / source list.',
+  },
+];
+
+export const DEFAULT_EMBED_PROVIDERS = [...CORE_EMBED_PROVIDERS, ...CAPTCHA_EMBED_PROVIDERS, ...V3_EMBED_PROVIDERS];
 
 // Separate markers let new batches seed into existing databases without reviving deleted rows.
 const EMBED_SEED_BATCHES = [
   { marker: 'default_embed_providers_v1', providers: CORE_EMBED_PROVIDERS },
   { marker: 'default_embed_providers_v2', providers: CAPTCHA_EMBED_PROVIDERS },
+  { marker: 'default_embed_providers_v3', providers: V3_EMBED_PROVIDERS },
 ];
 
 function seedDefaultEmbedProviders() {

@@ -5,21 +5,37 @@ Caveats around the seeded free embed providers and the hosting setup. Each was o
 ## Embed providers — general behavior
 
 - **Embed providers cannot be fully checked server-side.** The server can now fetch the embed page HTML and detect WAF/captcha pages and framing headers (`X-Frame-Options`, CSP `frame-ancestors`) — see WAF and captcha support below — but that probe is advisory. Their pages run third-party scripts inside an iframe; `/api/titles/:slug/sources` can only verify that the URL template filled and report what the probe saw. It cannot prove the player will stream, and a real browser can succeed where the server probe was blocked or timed out. A provider can be listed and still fail in the browser.
-- **Embeds need a TMDB id.** Demo titles have no TMDB/IMDb id, so all seeded embed providers are skipped for them with `needs a TMDB id`. Demo titles only show their direct Open Library streams. Titles imported/browsed through TMDB get the 15 embed sources.
-- **Free embed domains move and die often.** If a provider stops playing, update its template in Admin → Providers or disable the row. Seeding runs once per database per batch (meta markers `default_embed_providers_v1` for the original 12 and `default_embed_providers_v2` for the three captcha-gated providers), so disabled, edited, or deleted rows stay that way across restarts.
+- **Embeds need a TMDB id.** Demo titles have no TMDB/IMDb id, so all seeded embed providers are skipped for them with `needs a TMDB id`. Demo titles only show their direct Open Library streams. Titles imported/browsed through TMDB get the 17 embed sources.
+- **Free embed domains move and die often.** If a provider stops playing, update its template in Admin → Providers or disable the row. Seeding runs once per database per batch (meta markers `default_embed_providers_v1` for the original 12, `default_embed_providers_v2` for the three captcha-gated providers and `default_embed_providers_v3` for VidPrime and AnyEmbed), so disabled, edited, or deleted rows stay that way across restarts.
 - **Some players require a click before video starts.** The iframe can load cleanly and still show only a play button or a server-selection screen; autoplay is not guaranteed.
 - **Headless testing understates real playback.** A normal desktop browser user-agent was required for some players (e.g. VidFast returned a 403 `X-Frame-Options: SAMEORIGIN` page to Chrome's `HeadlessChrome` user-agent but loaded normally with a standard browser UA). Real browsers may also get different ads or geo-blocks.
 
 ## Viewer preferences, failover and controls
 
 - **Auto-switch cannot see inside cross-origin embeds.** The player's error overlay, automatic failover, "Try next source" and "Try again" apply to direct MP4/HLS sources played in the `<video>` element. An embed iframe that loads but shows an ad wall, a broken player or a "not found" page never fires a `<video>` error, so the viewer has to pick another provider from the watch-page dropdown. Favorite providers still sort to the top and load first.
-- **Seeded embed providers carry no language or subtitle tags.** `language` and `subtitleLanguages` are admin-declared metadata, not probed from streams. All 15 seeded embeds default to `''` / `[]`; until an admin tags them in Admin → Providers, a language or subtitle preference has nothing to match on embeds, so the server order is kept and the watch page shows fallback notes ("No English stream is offered — playing what the server has.", etc.). The built-in Open Library provider is fixed at `language: 'en'` and no subtitle tags.
+- **Seeded embed providers carry no language or subtitle tags.** `language` and `subtitleLanguages` are admin-declared metadata, not probed from streams. All 17 seeded embeds default to `''` / `[]`; until an admin tags them in Admin → Providers, a language or subtitle preference has nothing to match on embeds, so the server order is kept and the watch page shows fallback notes ("No English stream is offered — playing what the server has.", etc.). The built-in Open Library provider is fixed at `language: 'en'` and no subtitle tags.
 - **Resolution list vs source quality values.** The settings dialog offers Auto, 1080p, 720p, 480p and 360p. Demo Open Library sources are labeled 872p and 240p, so choosing 720p/480p/360p on a demo title shows "No … source is offered — playing the best available." A saved custom value such as `240p` (valid in storage, shown in the settings dialog as "240p (custom)") matches the 240p demo stream. Matching is an exact string compare against the source's quality label.
 - **HLS subtitle selection only covers hls.js tracks.** `subtitleLanguage: 'off'` disables selectable tracks and a code selects the first matching `lang` in the manifest after `MANIFEST_PARSED`. Native HLS playback (Safari/iOS) and embedded players use their own subtitle controls. The demo direct MP4s expose no subtitle tracks.
 - **Preferences are per browser.** `rr_prefs_v1` lives in `localStorage`; it is not tied to the `rr_cid` cookie, does not sync across devices, and is lost when site data is cleared. Watch-page star toggles and favorite ordering depend only on the provider id, not on the title.
 - **Embed favorites mark all sources from that provider.** Favoriting Open Library stars both demo rows (872p and 240p), with resolution/language preferences breaking the tie. The same applies to any provider with multiple sources.
 - **Admin memory reflects the host or cgroup, whichever is tighter.** On Render the container may see host RAM when no finite cgroup limit is exposed ("No cgroup cap — host RAM applies"); the cards show the effective scope in their hint. Memory is sampled live on each overview request, not graphed over time.
 - **Paused controls stay up by design.** The player only enters the idle (hidden-controls) state after 4 s of active playback; paused and failed players keep controls visible so "Play" is always one click away.
+
+## OS media controls (MediaSession)
+
+- Only direct `<video>` sources use the Media Session API. Embed iframes are cross-origin and manage their own controls; switching to an embed sets `playbackState` to `none`.
+- Metadata: movies use the title and year; series use `S2 E5: Episode Name` as title, the show title as artist, and `Reelraid` as album. Artwork uses TMDB backdrop/poster URLs and is skipped for generated SVG art (e.g. demo titles).
+- Action handlers: `play`, `pause`, `stop`, `seekbackward`/`seekforward` (10 s default), `seekto`, and `previoustrack`/`nexttrack` only when an adjacent episode exists. `nexttrack` on the last episode and previous/next on movies are unregistered.
+- `setPositionState` updates at most once per second and on play/pause/seek/rate change. Support for each action and lock-screen behavior varies by browser and OS; automated checks only verify metadata and playback state hooks, not real hardware media keys.
+- Episode changes navigate to the watch route and rebuild the player; playback position resets or resumes per the saved progress rules.
+
+## Proxy byte cache
+
+- The cache is in-memory per server process: restarting or sleeping the server clears it, and it is not shared between instances.
+- `PROXY_CACHE_MB` (default 32) caps the byte total of cached complete responses only. MP4 tail windows are capped separately at 16 entries × 512 KiB (8 MiB max), so worst-case footprint is roughly the configured budget plus 8 MiB. Set `PROXY_CACHE_MB=0` to disable both.
+- Only complete `200` responses with a `Content-Length` of 1 byte–2 MiB and no `Range` header are cached (HLS segments, init parts, keys, small files). Entries expire after 10 minutes and are evicted least-recently-used; at most 2048 entries. Range requests, `206` responses, chunked bodies and manifests are never stored.
+- Tail prefetch runs only for video responses larger than 512 KiB whose total size is known (first non-range GET or `Range: bytes=0-`), one background `Range: bytes=<total-512KiB>-` request per URL/header cache key. If upstream ignores `Range` (200 instead of 206), sends a mismatched `Content-Range`/length, or errors, the prefetch stops and retries are suppressed for 5 minutes. The tail cache keeps 16 windows for 10 minutes.
+- Tail range hits require an open-ended request (`Range: bytes=N-`) whose start falls inside the cached window; bounded ranges (`bytes=0-1023`) and ranges starting before the window go upstream unchanged. A tail cache hit returns `206` with the correct `Content-Range`; the prefetch itself counts toward outbound egress.
 
 ## WAF and captcha support
 
@@ -52,6 +68,8 @@ Caveats around the seeded free embed providers and the hosting setup. Each was o
 | `autoembed` | Free API, no key. URL forms are `movie/tmdb/{tmdb}` and `tv/tmdb/{tmdb}-{season}-{episode}` (`autoembed.co` redirects to `autoembed.me`). The server probe returns `ok` (200, `frame-ancestors *`) because the captcha is loaded by the outer page's nested player iframe (`player.autoembed.me` → `stellarconductornexus.com/embed_player_va/...`), not the URL itself. In a browser the frame shows an interactive "Rotate the circle to match the background" slider captcha (`cst-captcha.js`) that must be solved before video plays; the page also loads ad/tracker frames (`t.dtscout.com`, `crwdcntrl.net`, Histats). In-frame solving is supported; the probe cannot see the captcha, so the watch page shows no WAF banner for it. |
 | `vixsrc` | Cloudflare Turnstile "Verify you are human" checkbox. The server probe returns `challenge` (403, `cf-mitigated: challenge`) with no framing headers, so the challenge page renders in-frame and the watch page shows the dismissible banner (not the frame-blocked overlay). Solve in-frame or via **Open in new tab**; automated Playwright clicks did not pass Turnstile in testing, so real-browser playback after verification was not confirmed here. |
 | `multiembed` | Server probe returns `frame_blocked` (403, Cloudflare challenge, `X-Frame-Options: SAMEORIGIN`). The browser cannot render the Cloudflare check inside Reelraid's iframe, so the watch page shows the frame-blocked overlay with **Open in new tab**. The URL uses `?video_id={tmdb}&tmdb=1` (series adds `&s={season}&e={episode}`); normal loads redirect to `streamingnow.mov`. |
+| `vidprime` | Free embed, no key; where `vidsrc.pm` redirects. Played movie HLS (550 → 2:19:08, 693134 → 2:45:55) and series HLS (94605 S1E1 42:53, 94605 S2E3 40:06, 66732 S1E1 48:48) in headless Chrome on 2026-12-28 with no captcha and framing allowed. Game of Thrones 1399 S2E5 and S1E1 returned 502 from `https://vidprime.top/api/vidora/v1/tv/1399/...?source=vjej` in testing; another source for the title may still load. |
+| `anyembed` | Free embed, no key; where `player.smashystream.com` redirects. Autoplayed movie HLS (550 → 2:15:06) and series HLS (1399 S2E5 → 54:09) through `api.anyembed.xyz/api/proxy?url=...` in headless Chrome on 2026-12-28; no captcha, framing allowed; shows an in-frame "Tap to continue" ad overlay and a source list. |
 
 ## "Ads-only" and other rejected providers
 
@@ -80,6 +98,16 @@ These were dropped from the seeded set because they failed to produce a playable
 - `viduki.net`, `videm.buzz` homepage — 404/403.
 - `vidly.pro` — player loaded, stream fetch never succeeded.
 
+## Direct-stream extraction (not shipped)
+
+Direct-stream scraping was evaluated on 2026-12-28 to see whether third-party providers could be upgraded from iframe embeds to proxied HLS/MP4 sources. Nothing usable came back, so no scraping path is shipped:
+
+- **VixSrc embed API** — requests returned `403` behind Cloudflare from this environment.
+- **TMDB-Embed-API provider harness** — ran but only emitted placeholder/bogus `vidlink` URLs, not playable streams.
+- **`@movie-web/providers@2.4.13`** (`targets.NATIVE`, movie 550) — zero usable streams: `8stream` "No providers available"; `ee3`, `soapertv`, `2embed`, `primewire`, `hindiscraper` fetch failed; `streambox` decrypt failed; `whvxMirrors` 0 streams / 2 embeds; `m4ufree`, `catflix`, `mp4hydra`, `nites` "No watchable item found".
+
+Third-party providers therefore remain iframe embeds; a direct-source path would need a reliably working extractor before it is worth wiring into `resolveSources`.
+
 ## X-Frame-Options (XFO) and framing blocks
 
 `X-Frame-Options` is the HTTP response header a site sends to stop its pages being embedded in an `<iframe>` on another origin. `X-Frame-Options: SAMEORIGIN` (or CSP `frame-ancestors`) makes the browser refuse the frame and show `Refused to display ... in a frame` instead of the page. This is set by the third-party site, not by Reelraid; Reelraid's CSP allows `frame-src https:` and cannot override a provider's XFO.
@@ -99,7 +127,7 @@ Reelraid's own responses send `X-Frame-Options: SAMEORIGIN` and CSP `frame-ances
 
 ## Hosting
 
-- **Render free tier is ephemeral.** The disk is wiped on every restart/sleep, so the database re-seeds from scratch (15 embed providers + 10 demo titles) on each cold boot. Any admin-added providers, imported titles, watchlist/progress, and reports are lost on restart.
+- **Render free tier is ephemeral.** The disk is wiped on every restart/sleep, so the database re-seeds from scratch (17 embed providers + 10 demo titles) on each cold boot. Any admin-added providers, imported titles, watchlist/progress, and reports are lost on restart.
 - **Render free tier sleeps after ~15 minutes idle**, with roughly a minute wake time on the next request.
 - **5 GB/month egress** on the free tier; proxied direct-video streaming and HLS segments count against it.
 - **Cold-boot catalog is demo-only until TMDB is triggered.** After a restart `/api/home` starts with 10 demo titles; TMDB rows populate lazily once home/search is hit or the sync runs.

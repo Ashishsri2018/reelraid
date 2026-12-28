@@ -55,9 +55,9 @@ test('default embed providers are seeded once as editable embed rows in priority
   assert.equal(list[0].language, 'en');
   assert.deepEqual(list[0].subtitleLanguages, []);
   const embeds = list.filter((p) => p.kind === 'embed');
-  assert.equal(embeds.length, 15);
+  assert.equal(embeds.length, 17);
   assert.deepEqual(embeds.map((p) => p.id), DEFAULT_EMBED_PROVIDERS.map((p) => p.id));
-  assert.deepEqual(embeds.map((p) => p.priority), [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150]);
+  assert.deepEqual(embeds.map((p) => p.priority), [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170]);
   for (const p of embeds) {
     assert.equal(p.enabled, true);
     assert.equal(p.builtin, false);
@@ -152,10 +152,10 @@ test('provider language metadata validates, persists, stays private where needed
   deleteProvider('lang-hidden');
 });
 
-test('movie sources resolve to fifteen embed iframe URLs in priority order', async () => {
+test('movie sources resolve to seventeen embed iframe URLs in priority order', async () => {
   const { sources, skipped } = await resolveSources(movieRow);
   assert.deepEqual(skipped, []);
-  assert.equal(sources.length, 15);
+  assert.equal(sources.length, 17);
   assert.ok(sources.every((s) => s.mode === 'embed' && s.kind === 'embed' && s.label === 'External player' && s.quality === 'Auto' && s.verified === 'embed'));
   assert.deepEqual(
     sources.map((s) => [s.providerId, s.url]),
@@ -175,17 +175,19 @@ test('movie sources resolve to fifteen embed iframe URLs in priority order', asy
       ['autoembed', 'https://autoembed.me/movie/tmdb/550'],
       ['vixsrc', 'https://vixsrc.to/movie/550'],
       ['multiembed', 'https://multiembed.mov/?video_id=550&tmdb=1'],
+      ['vidprime', 'https://vidprime.top/movie/550'],
+      ['anyembed', 'https://anyembed.xyz/embed/tmdb-movie-550'],
     ],
   );
   assert.deepEqual(sources.map((s) => s.id), DEFAULT_EMBED_PROVIDERS.map((p) => `${p.id}:embed`));
   // Names come from the database rows, not hard-coded in resolveSources.
-  assert.deepEqual(sources.map((s) => s.providerName), ['VidFast', 'VidNest', 'VidRift', 'VidCine', 'Cinezo', 'VidCore', 'Vidy', 'Videm', 'VidBolt', 'VidSrc', 'VidLink', '2Embed', 'AutoEmbed', 'VixSrc', 'MultiEmbed']);
+  assert.deepEqual(sources.map((s) => s.providerName), ['VidFast', 'VidNest', 'VidRift', 'VidCine', 'Cinezo', 'VidCore', 'Vidy', 'Videm', 'VidBolt', 'VidSrc', 'VidLink', '2Embed', 'AutoEmbed', 'VixSrc', 'MultiEmbed', 'VidPrime', 'AnyEmbed']);
 });
 
 test('series sources substitute season and episode into every embed template', async () => {
   const { sources, skipped } = await resolveSources(seriesRow, { season: 2, episode: 5 });
   assert.deepEqual(skipped, []);
-  assert.equal(sources.length, 15);
+  assert.equal(sources.length, 17);
   const byId = Object.fromEntries(sources.map((s) => [s.providerId, s.url]));
   assert.equal(byId.vidfast, 'https://vidfast.vc/tv/1399/2/5');
   assert.equal(byId.vidnest, 'https://vidnest.fun/tv/1399/2/5');
@@ -202,6 +204,8 @@ test('series sources substitute season and episode into every embed template', a
   assert.equal(byId.autoembed, 'https://autoembed.me/tv/tmdb/1399-2-5');
   assert.equal(byId.vixsrc, 'https://vixsrc.to/tv/1399/2/5');
   assert.equal(byId.multiembed, 'https://multiembed.mov/?video_id=1399&tmdb=1&s=2&e=5');
+  assert.equal(byId.vidprime, 'https://vidprime.top/tv/1399/2/5');
+  assert.equal(byId.anyembed, 'https://anyembed.xyz/embed/tmdb-tv-1399-2-5');
 });
 
 test('seeded providers stay editable and are not recreated after an admin deletes them', async () => {
@@ -218,7 +222,7 @@ test('seeded providers stay editable and are not recreated after an admin delete
   seedProviders();
   assert.equal(getProvider('vidy'), null);
   const { sources } = await resolveSources(movieRow);
-  assert.equal(sources.length, 14);
+  assert.equal(sources.length, 16);
   assert.ok(!sources.some((s) => s.providerId === 'vidy'));
 });
 
@@ -235,13 +239,13 @@ test('custom embed providers join resolution by priority and demo rows stay dire
   const { sources } = await resolveSources(movieRow);
   assert.equal(sources[0].providerId, 'priority-zero');
   assert.equal(sources[0].url, 'https://zero.example.com/550');
-  assert.equal(sources.length, 15); // 14 remaining seeded + custom
+  assert.equal(sources.length, 17); // 16 remaining seeded + custom
   deleteProvider('priority-zero');
 
   const demo = await resolveSources({ id: 'demo:sintel', tmdb_id: null, type: 'movie', slug: 'sintel-2010', source: 'demo' });
   assert.equal(demo.sources.length, 2);
   assert.ok(demo.sources.every((s) => s.mode === 'direct' && s.providerId === 'demo' && s.url.startsWith('/api/proxy?t=')));
-  assert.ok(demo.skipped.length === 14 && demo.skipped.every((s) => s.reason === 'needs a TMDB id'));
+  assert.ok(demo.skipped.length === 16 && demo.skipped.every((s) => s.reason === 'needs a TMDB id'));
 });
 
 test('captcha provider batch seeds once into existing databases without reviving deleted rows', async () => {
@@ -268,7 +272,7 @@ test('captcha provider batch seeds once into existing databases without reviving
   assert.equal(v2.value, '3');
   assert.deepEqual(
     listProviders().filter((p) => p.id !== 'demo').map((p) => p.id),
-    ['autoembed', 'vidfast', 'vidnest', 'vidrift', 'vidcine', 'cinezo', 'vidcore', 'videm', 'vidbolt', 'vidsrc', 'vidlink', 'vixsrc', 'multiembed'],
+    ['autoembed', 'vidfast', 'vidnest', 'vidrift', 'vidcine', 'cinezo', 'vidcore', 'videm', 'vidbolt', 'vidsrc', 'vidlink', 'vixsrc', 'multiembed', 'vidprime', 'anyembed'],
   );
   assert.equal(getProvider('autoembed').name, 'My AutoEmbed');
   assert.equal(getProvider('autoembed').priority, 7);
@@ -299,5 +303,79 @@ test('captcha provider batch seeds once into existing databases without reviving
     movieUrl: 'https://vixsrc.to/movie/{tmdb}',
     seriesUrl: 'https://vixsrc.to/tv/{tmdb}/{season}/{episode}',
     priority: 140,
+  });
+});
+
+test('v3 provider batch seeds once into existing databases without reviving deleted rows', async () => {
+  // Simulate a database that ran the v1/v2 seeds before the v3 batch existed.
+  const { run, get } = await import('../server/db.js');
+  run("DELETE FROM meta WHERE key = 'default_embed_providers_v3'");
+  run("DELETE FROM providers WHERE id IN ('vidprime', 'anyembed')");
+  assert.equal(get("SELECT value FROM meta WHERE key = 'default_embed_providers_v1'").value, '12');
+  assert.equal(get("SELECT value FROM meta WHERE key = 'default_embed_providers_v2'").value, '3');
+  assert.equal(get("SELECT value FROM meta WHERE key = 'default_embed_providers_v3'"), null);
+
+  // An admin-created provider with a colliding id keeps its version via OR IGNORE.
+  saveProvider({
+    id: 'anyembed',
+    name: 'My AnyEmbed',
+    kind: 'embed',
+    movieUrl: 'https://custom-any.example.com/{tmdb}',
+    priority: 8,
+  });
+  // A v1 row an admin deleted must stay deleted when the v3 batch runs.
+  deleteProvider('vidsrc');
+
+  seedProviders();
+  const v3 = get("SELECT value FROM meta WHERE key = 'default_embed_providers_v3'");
+  assert.equal(v3.value, '2');
+  const ids = listProviders().map((p) => p.id);
+  assert.ok(ids.includes('vidprime'));
+  assert.ok(ids.includes('anyembed'));
+  assert.ok(!ids.includes('vidsrc'));
+
+  assert.equal(getProvider('anyembed').name, 'My AnyEmbed');
+  assert.equal(getProvider('anyembed').priority, 8);
+  assert.equal(getProvider('anyembed').movieUrl, 'https://custom-any.example.com/{tmdb}');
+  assert.equal(getProvider('vidprime').name, 'VidPrime');
+  assert.equal(getProvider('vidprime').priority, 160);
+  assert.equal(getProvider('vidprime').movieUrl, 'https://vidprime.top/movie/{tmdb}');
+  assert.equal(getProvider('vidprime').seriesUrl, 'https://vidprime.top/tv/{tmdb}/{season}/{episode}');
+  assert.equal(getProvider('vidsrc'), null);
+  // Earlier batch results are untouched by the v3 seed.
+  assert.equal(getProvider('vidy'), null);
+  assert.equal(getProvider('vixsrc').priority, 140);
+
+  // A second seed with the v3 marker in place changes nothing, even if a v3 row was deleted.
+  deleteProvider('vidprime');
+  seedProviders();
+  assert.equal(getProvider('vidprime'), null);
+  assert.equal(getProvider('anyembed').name, 'My AnyEmbed');
+
+  // Restore the shared fixtures for any later tests.
+  deleteProvider('anyembed');
+  saveProvider({
+    id: 'anyembed',
+    name: 'AnyEmbed',
+    kind: 'embed',
+    movieUrl: 'https://anyembed.xyz/embed/tmdb-movie-{tmdb}',
+    seriesUrl: 'https://anyembed.xyz/embed/tmdb-tv-{tmdb}-{season}-{episode}',
+    priority: 170,
+  });
+  saveProvider({
+    id: 'vidprime',
+    name: 'VidPrime',
+    kind: 'embed',
+    movieUrl: 'https://vidprime.top/movie/{tmdb}',
+    seriesUrl: 'https://vidprime.top/tv/{tmdb}/{season}/{episode}',
+    priority: 160,
+  });
+  saveProvider({
+    id: 'vidsrc',
+    name: 'VidSrc',
+    kind: 'embed',
+    movieUrl: 'https://vidsrc.sh/embed/movie/{tmdb}',
+    seriesUrl: 'https://vidsrc.sh/embed/tv/{tmdb}/{season}/{episode}',
+    priority: 100,
   });
 });

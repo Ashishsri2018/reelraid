@@ -1563,6 +1563,13 @@ export function watchView(el, ctx, params = {}) {
     if (sources.length) {
       try {
         const initialRawIndex = rawIndexOf(orderedSources[0]?.id);
+        const mediaArtwork = [];
+        if (detail.backdrop && !/\.svg(\?|$)/i.test(detail.backdrop)) {
+          mediaArtwork.push({ src: detail.backdrop, sizes: '1280x720', type: 'image/jpeg' });
+        }
+        if (detail.poster && !/\.svg(\?|$)/i.test(detail.poster)) {
+          mediaArtwork.push({ src: detail.poster, sizes: '342x513', type: 'image/jpeg' });
+        }
         player = createPlayer({
           mount: playerMount,
           sources,
@@ -1575,6 +1582,18 @@ export function watchView(el, ctx, params = {}) {
                 onPlay: () => ctx.navigate(watchHref(detail, nextEp.season, nextEp.episode)),
               }
             : null,
+          prev: prevEp
+            ? {
+                label: `${epCode(prevEp.season, prevEp.episode)}${prevEp.name ? ` · ${prevEp.name}` : ''}`,
+                onPlay: () => ctx.navigate(watchHref(detail, prevEp.season, prevEp.episode)),
+              }
+            : null,
+          media: {
+            title: isSeries ? `${epCode(season, episode)}: ${epName}` : detail.title,
+            artist: isSeries ? detail.title : detail.year ? `${detail.year}` : '',
+            album: 'Reelraid',
+            artwork: mediaArtwork,
+          },
           onProgress: (position, duration, meta) => {
             if (!Number.isFinite(duration) || duration <= 0) return;
             if (!Number.isFinite(position) || position < 0) return;

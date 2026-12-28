@@ -14,7 +14,7 @@ process.env.TMDB_API_KEY = '';
 process.env.TMDB_READ_TOKEN = '';
 process.env.PROXY_ALLOW_HOSTS = '';
 
-const { isBlockedAddress, assertPublicUrl, rewriteManifest, proxyHandler } = await import('../server/proxy.js');
+const { isBlockedAddress, assertPublicUrl, rewriteManifest, proxyHandler, proxyCacheStats, clearProxyCache } = await import('../server/proxy.js');
 const { signProxyToken, verifyProxyToken } = await import('../server/auth.js');
 const { config } = await import('../server/config.js');
 const { closeDb } = await import('../server/db.js');
@@ -622,5 +622,232 @@ test('proxy rejects invalid, oversized, non-HLS and mislabelled manifests', asyn
     assert.equal(verifyProxyToken(tokenUrl(lines[2])).u, `http://${PUBLIC_IP}/seg.ts`);
   } finally {
     globalThis.fetch = realFetch;
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* Proxy handler: bounded byte cache + MP4 tail prefetch               */
+/* ------------------------------------------------------------------ */
+
+test('proxy caches complete 200 segment bodies and serves repeat GET/HEAD from memory', async () => {
+  clearProxyCache();
+  const calls = stubUpstream(({ url, headers }) => {
+    if (headers.Range && url.endsWith('/seg-000.ts')) {
+      return new Response(bytes(1, 2, 3), {
+        status: 206,
+        headers: { 'Content-Type': 'video/mp2t', 'Content-Length': '3', 'Content-Range': 'bytes 0-2/9' },
+      });
+    }
+    return new Response('SEGMENT-1', {
+      status: 200,
+      headers: { 'Content-Type': 'video/mp2t', 'Content-Length': '9' },
+    });
+  });
+  try {
+    const token = signProxyToken(`http://${PUBLIC_IP}/seg-000.ts`);
+    const first = await requestProxy(token);
+    assert.equal(first.status, 200);
+    assert.equal(first.text, 'SEGMENT-1');
+    assert.equal(first.headers.get('content-type'), 'video/mp2t');
+    assert.equal(calls.length, 1);
+    assert.deepEqual(proxyCacheStats(), { bytes: 9, segments: 1, tails: 0 });
+
+    const second = await requestProxy(token);
+    assert.equal(second.status, 200);
+    assert.equal(second.text, 'SEGMENT-1');
+    assert.equal(second.headers.get('content-type'), 'video/mp2t');
+    assert.equal(second.headers.get('content-length'), '9');
+    assert.equal(calls.length, 1, 'cache hit must not touch upstream');
+
+    const head = await requestProxy(token, { method: 'HEAD' });
+    assert.equal(head.status, 200);
+    assert.equal(head.headers.get('content-length'), '9');
+    assert.equal(head.buf.length, 0);
+    assert.equal(calls.length, 1, 'HEAD cache hit must not touch upstream');
+
+    // Range requests bypass the segment cache and go upstream with the Range intact.
+    const ranged = await requestProxy(token, { headers: { Range: 'bytes=0-2' } });
+    assert.equal(ranged.status, 206);
+    assert.deepEqual([...ranged.buf], [1, 2, 3]);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].headers.Range, 'bytes=0-2');
+    assert.deepEqual(proxyCacheStats(), { bytes: 9, segments: 1, tails: 0 });
+  } finally {
+    globalThis.fetch = realFetch;
+    clearProxyCache();
+  }
+});
+
+test('proxy byte cache enforces its configured budget, skips oversized entries and disables at zero', async () => {
+  clearProxyCache();
+  const bodies = new Map([
+    ['/a.ts', 'AAAAAA'],
+    ['/b.ts', 'BBBBBB'],
+    ['/large.ts', 'L'.repeat(2 * 1024 * 1024 + 1)],
+  ]);
+  const calls = stubUpstream(({ url }) => {
+    const u = new URL(url);
+    const body = bodies.get(u.pathname);
+    if (!body) return new Response('missing', { status: 404 });
+    return new Response(body, {
+      status: 200,
+      headers: { 'Content-Type': 'video/mp2t', 'Content-Length': String(body.length) },
+    });
+  });
+  const tokens = Object.fromEntries([...bodies.keys()].map((p) => [p, signProxyToken(`http://${PUBLIC_IP}${p}`)]));
+  const callsTo = (p) => calls.filter((c) => new URL(c.url).pathname === p).length;
+  const originalBudget = config.proxyCacheBytes;
+  try {
+    config.proxyCacheBytes = 10;
+    assert.equal((await requestProxy(tokens['/a.ts'])).text, 'AAAAAA');
+    assert.deepEqual(proxyCacheStats(), { bytes: 6, segments: 1, tails: 0 });
+
+    // A second 6-byte entry exceeds the 10-byte budget and evicts the first.
+    assert.equal((await requestProxy(tokens['/b.ts'])).text, 'BBBBBB');
+    assert.deepEqual(proxyCacheStats(), { bytes: 6, segments: 1, tails: 0 });
+
+    // /a.ts was evicted, so it is fetched again and evicts /b.ts in turn.
+    assert.equal((await requestProxy(tokens['/a.ts'])).text, 'AAAAAA');
+    assert.deepEqual(proxyCacheStats(), { bytes: 6, segments: 1, tails: 0 });
+    assert.equal((await requestProxy(tokens['/b.ts'])).text, 'BBBBBB');
+    assert.equal(callsTo('/a.ts'), 2);
+    assert.equal(callsTo('/b.ts'), 2);
+
+    // An entry larger than the whole budget is relayed but never cached.
+    bodies.set('/big.ts', '0123456789X');
+    const bigToken = signProxyToken(`http://${PUBLIC_IP}/big.ts`);
+    assert.equal((await requestProxy(bigToken)).text, '0123456789X');
+    assert.equal((await requestProxy(bigToken)).text, '0123456789X');
+    assert.deepEqual(proxyCacheStats(), { bytes: 6, segments: 1, tails: 0 });
+    assert.equal(callsTo('/big.ts'), 2);
+
+    // Complete 200 bodies above the 2 MiB per-entry cap are not cached even with a bigger budget.
+    config.proxyCacheBytes = 8 * 1024 * 1024;
+    const large = bodies.get('/large.ts');
+    assert.equal((await requestProxy(tokens['/large.ts'])).text, large);
+    assert.equal((await requestProxy(tokens['/large.ts'])).text, large);
+    assert.deepEqual(proxyCacheStats(), { bytes: 6, segments: 1, tails: 0 });
+    assert.equal(callsTo('/large.ts'), 2);
+
+    // PROXY_CACHE_MB=0 (proxyCacheBytes=0) turns both caches off entirely.
+    config.proxyCacheBytes = 0;
+    clearProxyCache();
+    assert.equal((await requestProxy(tokens['/a.ts'])).text, 'AAAAAA');
+    assert.equal((await requestProxy(tokens['/a.ts'])).text, 'AAAAAA');
+    assert.deepEqual(proxyCacheStats(), { bytes: 0, segments: 0, tails: 0 });
+    assert.equal(callsTo('/a.ts'), 4);
+  } finally {
+    config.proxyCacheBytes = originalBudget;
+    globalThis.fetch = realFetch;
+    clearProxyCache();
+  }
+});
+
+test('proxy prefetches the MP4 tail window and serves tail ranges from memory', async () => {
+  clearProxyCache();
+  const TOTAL = 1024 * 1024;
+  const TAIL = 512 * 1024;
+  const full = Buffer.alloc(TOTAL);
+  for (let i = 0; i < TOTAL; i++) full[i] = (i * 31 + 7) & 0xff;
+  const tailStart = TOTAL - TAIL;
+  const tailBytes = full.subarray(tailStart);
+  const calls = stubUpstream(({ headers }) => {
+    if (headers.Range === `bytes=${tailStart}-`) {
+      return new Response(tailBytes, {
+        status: 206,
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Content-Length': String(TAIL),
+          'Content-Range': `bytes ${tailStart}-${TOTAL - 1}/${TOTAL}`,
+        },
+      });
+    }
+    if (headers.Range) return new Response('unexpected range', { status: 416 });
+    return new Response(full, {
+      status: 200,
+      headers: { 'Content-Type': 'video/mp4', 'Content-Length': String(TOTAL) },
+    });
+  });
+  try {
+    const token = signProxyToken(`http://${PUBLIC_IP}/movie.mp4`);
+    const start = await requestProxy(token);
+    assert.equal(start.status, 200);
+    assert.equal(start.buf.length, TOTAL);
+    assert.equal(calls[0].headers.Range, undefined);
+
+    // Tail prefetch is fire-and-forget: wait for the background fetch to land in the cache.
+    const deadline = Date.now() + 3000;
+    while (proxyCacheStats().tails < 1 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].method, 'GET');
+    assert.equal(calls[1].headers.Range, `bytes=${tailStart}-`);
+    assert.equal(proxyCacheStats().tails, 1);
+
+    // A browser probe for the last few bytes (e.g. an MP4 atom at EOF) is a cache hit.
+    const probe = await requestProxy(token, { headers: { Range: `bytes=${TOTAL - 6}-` } });
+    assert.equal(probe.status, 206);
+    assert.equal(probe.headers.get('content-range'), `bytes ${TOTAL - 6}-${TOTAL - 1}/${TOTAL}`);
+    assert.equal(probe.headers.get('content-length'), '6');
+    assert.deepEqual([...probe.buf], [...full.subarray(TOTAL - 6)]);
+    assert.equal(calls.length, 2);
+
+    // Any range starting inside the cached window is served from the same buffer.
+    const mid = await requestProxy(token, { headers: { Range: `bytes=${tailStart}-` } });
+    assert.equal(mid.status, 206);
+    assert.equal(mid.buf.length, TAIL);
+    assert.equal(mid.headers.get('content-range'), `bytes ${tailStart}-${TOTAL - 1}/${TOTAL}`);
+    assert.deepEqual(mid.buf, tailBytes);
+    assert.equal(calls.length, 2);
+
+    // A range before the window is outside the cache and goes upstream.
+    const before = await requestProxy(token, { headers: { Range: 'bytes=100-199' } });
+    assert.equal(before.status, 502, 'stub returns 416 for the uncached range');
+    assert.equal(calls.length, 3);
+    assert.equal(calls[2].headers.Range, 'bytes=100-199');
+  } finally {
+    globalThis.fetch = realFetch;
+    clearProxyCache();
+  }
+});
+
+test('proxy backs off tail prefetch when upstream ignores Range', async () => {
+  clearProxyCache();
+  // Over the 2 MiB segment-cache entry cap so repeat full GETs are not answered from cache.
+  const TOTAL = 2 * 1024 * 1024 + 1;
+  const full = Buffer.alloc(TOTAL, 0x5a);
+  const calls = stubUpstream(() =>
+    new Response(full, {
+      status: 200,
+      headers: { 'Content-Type': 'video/mp4', 'Content-Length': String(TOTAL) },
+    }),
+  );
+  try {
+    const token = signProxyToken(`http://${PUBLIC_IP}/range-ignored.mp4`);
+    assert.equal((await requestProxy(token)).status, 200);
+    const deadline = Date.now() + 3000;
+    while (calls.length < 2 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(calls.length, 2, 'tail prefetch attempted once');
+    assert.match(calls[1].headers.Range, /^bytes=\d+-$/);
+
+    // Let the rejected prefetch settle (it gets a 200 instead of 206), then fetch the file
+    // again: the failure backoff must suppress a second prefetch attempt.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal((await requestProxy(token)).status, 200);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(calls.length, 3, 'backoff suppresses a second prefetch attempt');
+    assert.equal(proxyCacheStats().tails, 0);
+
+    // A client tail range is not in the tail cache, so it goes upstream normally.
+    const ranged = await requestProxy(token, { headers: { Range: `bytes=${TOTAL - 4}-` } });
+    assert.equal(ranged.status, 200, 'upstream ignored Range, so the proxy relays its 200');
+    assert.equal(calls.length, 4);
+    assert.equal(calls[3].headers.Range, `bytes=${TOTAL - 4}-`);
+  } finally {
+    globalThis.fetch = realFetch;
+    clearProxyCache();
   }
 });

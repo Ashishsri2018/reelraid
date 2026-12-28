@@ -353,7 +353,7 @@ test('movie sources are signed proxy URLs for verified demo streams', async () =
   assert.equal(res.json.season, null);
   assert.equal(res.json.episode, null);
   // Demo titles carry no TMDB id, so every seeded embed provider reports why it was skipped.
-  assert.equal(res.json.skipped.length, 15);
+  assert.equal(res.json.skipped.length, 17);
   assert.ok(res.json.skipped.every((s) => s.reason === 'needs a TMDB id' && s.providerId !== 'demo'));
   assert.equal(res.json.sources.length, 2);
 
@@ -392,11 +392,11 @@ test('public providers endpoint lists enabled providers with language metadata a
   const s = new Session(srv.base);
   const res = await s.get('/api/providers');
   assert.equal(res.status, 200);
-  assert.equal(res.json.providers.length, 16);
+  assert.equal(res.json.providers.length, 18);
   const demo = res.json.providers[0];
   assert.deepEqual(demo, { id: 'demo', name: 'Open Library', kind: 'demo', priority: 1, language: 'en', subtitleLanguages: [] });
   const seeds = res.json.providers.slice(1);
-  assert.deepEqual(seeds.map((p) => p.id), ['vidfast', 'vidnest', 'vidrift', 'vidcine', 'cinezo', 'vidcore', 'vidy', 'videm', 'vidbolt', 'vidsrc', 'vidlink', '2embed', 'autoembed', 'vixsrc', 'multiembed']);
+  assert.deepEqual(seeds.map((p) => p.id), ['vidfast', 'vidnest', 'vidrift', 'vidcine', 'cinezo', 'vidcore', 'vidy', 'videm', 'vidbolt', 'vidsrc', 'vidlink', '2embed', 'autoembed', 'vixsrc', 'multiembed', 'vidprime', 'anyembed']);
   for (const p of res.json.providers) {
     assert.deepEqual(Object.keys(p).sort(), ['id', 'kind', 'language', 'name', 'priority', 'subtitleLanguages']);
     assert.ok(!('movieUrl' in p) && !('seriesUrl' in p) && !('headers' in p) && !('note' in p));

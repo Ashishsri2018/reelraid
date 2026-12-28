@@ -108,7 +108,7 @@ test('overview reports catalog, provider, report and client counters', async () 
   assert.equal(typeof res.json.ffprobe, 'boolean');
   assert.equal(res.json.adminTokenFromEnv, true);
   assert.deepEqual(res.json.catalog, { total: 10, movies: 8, series: 2, demo: 10, tmdb: 0, episodes: 5 });
-  assert.deepEqual(res.json.providers, { total: 16, enabled: 16, direct: 0, embed: 15 });
+  assert.deepEqual(res.json.providers, { total: 18, enabled: 18, direct: 0, embed: 17 });
   assert.equal(res.json.reportsOpen, 0);
   assert.equal(res.json.watchlistEntries, 0);
   assert.equal(res.json.progressEntries, 0);
@@ -135,7 +135,7 @@ test('overview reports catalog, provider, report and client counters', async () 
 
   const list = await admin.get('/api/admin/providers');
   assert.equal(list.status, 200);
-  assert.equal(list.json.providers.length, 16);
+  assert.equal(list.json.providers.length, 18);
   const demo = list.json.providers[0];
   assert.equal(demo.id, 'demo');
   assert.equal(demo.name, 'Open Library');
@@ -169,6 +169,8 @@ test('overview reports catalog, provider, report and client counters', async () 
       ['autoembed', 'embed', true, false, 130],
       ['vixsrc', 'embed', true, false, 140],
       ['multiembed', 'embed', true, false, 150],
+      ['vidprime', 'embed', true, false, 160],
+      ['anyembed', 'embed', true, false, 170],
     ],
   );
   for (const p of seeded) {
@@ -298,11 +300,11 @@ test('embed providers can be added, updated in place and deleted with sanitized 
   assert.equal(p.builtin, false);
 
   let list = await admin.get('/api/admin/providers');
-  assert.equal(list.json.providers.length, 17);
+  assert.equal(list.json.providers.length, 19);
   assert.equal(list.json.providers[0].id, 'demo');
   assert.equal(list.json.providers.filter((x) => x.id === 'my-embeds').length, 1);
   let overview = await admin.get('/api/admin/overview');
-  assert.deepEqual(overview.json.providers, { total: 17, enabled: 17, direct: 0, embed: 16 });
+  assert.deepEqual(overview.json.providers, { total: 19, enabled: 19, direct: 0, embed: 18 });
 
   // Unknown provider in a test call is a 404.
   const unknownTest = await admin.post('/api/admin/providers/nope/test');
@@ -350,12 +352,12 @@ test('embed providers can be added, updated in place and deleted with sanitized 
   list = await admin.get('/api/admin/providers');
   assert.equal(list.json.providers.filter((x) => x.id === 'my-embeds').length, 1);
   overview = await admin.get('/api/admin/overview');
-  assert.deepEqual(overview.json.providers, { total: 17, enabled: 16, direct: 0, embed: 16 });
+  assert.deepEqual(overview.json.providers, { total: 19, enabled: 18, direct: 0, embed: 18 });
 
   // Disabled providers disappear from the public settings list, then return with updated metadata.
   const pubSession = new Session(srv.base);
   let publicProviders = await pubSession.get('/api/providers');
-  assert.equal(publicProviders.json.providers.length, 16);
+  assert.equal(publicProviders.json.providers.length, 18);
   assert.ok(!publicProviders.json.providers.some((x) => x.id === 'my-embeds'));
   assert.ok(!('headers' in publicProviders.json.providers[0]) && !('movieUrl' in publicProviders.json.providers[0]));
 
@@ -374,7 +376,7 @@ test('embed providers can be added, updated in place and deleted with sanitized 
   assert.deepEqual(partial.json.provider.subtitleLanguages, ['fr', 'en']);
 
   publicProviders = await pubSession.get('/api/providers');
-  assert.equal(publicProviders.json.providers.length, 17);
+  assert.equal(publicProviders.json.providers.length, 19);
   const publicMine = publicProviders.json.providers.find((x) => x.id === 'my-embeds');
   assert.deepEqual(publicMine, { id: 'my-embeds', name: 'My Embeds v2', kind: 'embed', priority: 5, language: 'fr', subtitleLanguages: ['fr', 'en'] });
   assert.deepEqual(Object.keys(publicMine).sort(), ['id', 'kind', 'language', 'name', 'priority', 'subtitleLanguages']);
@@ -389,7 +391,7 @@ test('embed providers can be added, updated in place and deleted with sanitized 
   assert.equal(badSubtitles.status, 400);
   assert.match(badSubtitles.json.error.message, /^Subtitle languages must be/);
   const still = await admin.get('/api/admin/providers');
-  assert.equal(still.json.providers.length, 17);
+  assert.equal(still.json.providers.length, 19);
   const stillMine = still.json.providers.find((x) => x.id === 'my-embeds');
   assert.equal(stillMine.language, 'fr');
   assert.deepEqual(stillMine.subtitleLanguages, ['fr', 'en']);
@@ -404,7 +406,7 @@ test('embed providers can be added, updated in place and deleted with sanitized 
   assert.equal(gone.json.error.message, 'Provider not found.');
 
   overview = await admin.get('/api/admin/overview');
-  assert.deepEqual(overview.json.providers, { total: 16, enabled: 16, direct: 0, embed: 15 });
+  assert.deepEqual(overview.json.providers, { total: 18, enabled: 18, direct: 0, embed: 17 });
 });
 
 /* ------------------------------------------------------------------ */
@@ -452,7 +454,7 @@ test('built-in demo provider cannot be deleted or change kind, can be disabled a
   const off = await pub.get('/api/titles/sintel-2010/sources');
   assert.equal(off.status, 200);
   assert.deepEqual(off.json.sources, []);
-  assert.equal(off.json.skipped.length, 16);
+  assert.equal(off.json.skipped.length, 18);
   assert.deepEqual(off.json.skipped.find((s) => s.providerId === 'template-only'), {
     providerId: 'template-only',
     reason: 'needs a TMDB id',
@@ -460,7 +462,7 @@ test('built-in demo provider cannot be deleted or change kind, can be disabled a
   assert.ok(off.json.skipped.filter((s) => s.providerId !== 'template-only').every((s) => s.reason === 'needs a TMDB id'));
 
   const overview = await admin.get('/api/admin/overview');
-  assert.deepEqual(overview.json.providers, { total: 17, enabled: 16, direct: 0, embed: 16 });
+  assert.deepEqual(overview.json.providers, { total: 19, enabled: 18, direct: 0, embed: 18 });
 
   // Re-enable and clean up the extra provider.
   const enabled = await admin.post('/api/admin/providers', { id: 'demo', enabled: true, priority: 1 });

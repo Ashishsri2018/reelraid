@@ -1,9 +1,207 @@
+import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import net from 'node:net';
 import { Readable } from 'node:stream';
 import { config } from './config.js';
 import { signProxyToken, verifyProxyToken } from './auth.js';
 import { DEFAULT_UA } from './streamcheck.js';
+
+/* ------------------------------------------------------------------ */
+/* Bounded byte cache: HLS segments/small files and MP4 tail windows   */
+/* ------------------------------------------------------------------ */
+
+// Keeps repeat seeks and segment replays off slow CDNs without letting cached segments grow past
+// config.proxyCacheBytes (PROXY_CACHE_MB, default 32 MiB; 0 disables both caches). Tail windows
+// are bounded separately at TAIL_CACHE_MAX_ENTRIES × TAIL_WINDOW_BYTES (8 MiB max).
+const SEGMENT_CACHE_MAX_ENTRY_BYTES = 2 * 1024 * 1024;
+const SEGMENT_CACHE_MAX_ENTRIES = 2048;
+const BYTE_CACHE_TTL_MS = 10 * 60 * 1000;
+// Non-faststart MP4s keep their moov atom at the end; the browser probes the last bytes before
+// it can start playback. Prefetching that window turns the probe into a memory hit.
+const TAIL_WINDOW_BYTES = 512 * 1024;
+const TAIL_CACHE_MAX_ENTRIES = 16;
+const TAIL_RETRY_AFTER_MS = 5 * 60 * 1000;
+
+const segmentCache = new Map(); // cache key -> { buf, contentType, expiresAt }
+let segmentCacheBytes = 0;
+const tailCache = new Map(); // cache key -> { buf, start, end, total, contentType, expiresAt }
+const tailInFlight = new Set();
+const tailFailedAt = new Map();
+
+function cacheBudgetBytes() {
+  return Math.max(0, Number(config.proxyCacheBytes) || 0);
+}
+
+/** Test/debug hook: current cache occupancy. */
+export function proxyCacheStats() {
+  return { bytes: segmentCacheBytes, segments: segmentCache.size, tails: tailCache.size };
+}
+
+/** Drops every cached segment and tail window (used by teardown/tests). */
+export function clearProxyCache() {
+  segmentCache.clear();
+  segmentCacheBytes = 0;
+  tailCache.clear();
+  tailInFlight.clear();
+  tailFailedAt.clear();
+}
+
+function cacheKeyFor(payload) {
+  const headers = Object.entries(payload.h || {}).sort(([a], [b]) => a.localeCompare(b));
+  return crypto.createHash('sha256').update(`${payload.u}\n${JSON.stringify(headers)}`).digest('hex');
+}
+
+function lookupSegment(key) {
+  const entry = segmentCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now() || entry.buf.length > cacheBudgetBytes()) {
+    segmentCache.delete(key);
+    segmentCacheBytes -= entry.buf.length;
+    return null;
+  }
+  // Re-insert to mark most-recently-used.
+  segmentCache.delete(key);
+  segmentCache.set(key, entry);
+  return entry;
+}
+
+function storeSegment(key, entry) {
+  const budget = cacheBudgetBytes();
+  if (budget <= 0 || entry.buf.length > budget || entry.buf.length > SEGMENT_CACHE_MAX_ENTRY_BYTES) return;
+  const prior = segmentCache.get(key);
+  if (prior) {
+    segmentCache.delete(key);
+    segmentCacheBytes -= prior.buf.length;
+  }
+  while (
+    segmentCache.size > 0 &&
+    (segmentCacheBytes + entry.buf.length > budget || segmentCache.size >= SEGMENT_CACHE_MAX_ENTRIES)
+  ) {
+    const [oldKey, oldEntry] = segmentCache.entries().next().value;
+    segmentCache.delete(oldKey);
+    segmentCacheBytes -= oldEntry.buf.length;
+  }
+  segmentCache.set(key, entry);
+  segmentCacheBytes += entry.buf.length;
+}
+
+function lookupTail(key, rangeStart) {
+  if (cacheBudgetBytes() <= 0) return null;
+  const entry = tailCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    tailCache.delete(key);
+    return null;
+  }
+  if (rangeStart < entry.start || rangeStart > entry.end) return null;
+  return entry;
+}
+
+function storeTail(key, entry) {
+  if (cacheBudgetBytes() <= 0) return;
+  tailCache.delete(key);
+  while (tailCache.size >= TAIL_CACHE_MAX_ENTRIES) {
+    tailCache.delete(tailCache.keys().next().value);
+  }
+  tailCache.set(key, entry);
+}
+
+function openRangeStart(rangeHeader) {
+  const m = /^bytes=(\d+)-$/i.exec(String(rangeHeader || '').trim());
+  return m ? Number(m[1]) : null;
+}
+
+function parseContentRange(header) {
+  const m = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i.exec(String(header || '').trim());
+  return m ? { start: Number(m[1]), end: Number(m[2]), total: Number(m[3]) } : null;
+}
+
+function sendCachedSegment(req, res, entry) {
+  res.status(200);
+  res.set({
+    'Content-Type': entry.contentType,
+    'Content-Length': String(entry.buf.length),
+    'Cache-Control': 'public, max-age=3600',
+    'Accept-Ranges': 'bytes',
+    'Access-Control-Allow-Origin': '*',
+  });
+  if (req.method === 'HEAD') return res.end();
+  return res.end(entry.buf);
+}
+
+function scheduleTailPrefetch(key, finalUrl, providerHeaders, total, contentType) {
+  if (cacheBudgetBytes() <= 0 || !Number.isFinite(total) || total <= TAIL_WINDOW_BYTES) return;
+  if (tailCache.has(key) || tailInFlight.has(key)) return;
+  const failedAt = tailFailedAt.get(key);
+  if (failedAt && Date.now() - failedAt < TAIL_RETRY_AFTER_MS) return;
+  if (tailFailedAt.size > 512) tailFailedAt.clear();
+  tailInFlight.add(key);
+  const start = total - TAIL_WINDOW_BYTES;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.max(config.proxyConnectTimeoutMs, 15000));
+  (async () => {
+    let fetched = null;
+    try {
+      fetched = await fetchUpstream(finalUrl, {
+        method: 'GET',
+        range: `bytes=${start}-`,
+        providerHeaders,
+        clientSignal: controller.signal,
+      });
+      const { upstream } = fetched;
+      const span = parseContentRange(upstream.headers.get('content-range'));
+      // Only accept an exact partial of the expected tail; a 200 (Range ignored) or a shifted
+      // range would mean buffering the whole file — cancel it and back off.
+      if (upstream.status !== 206 || !span || span.start !== start || span.end !== total - 1 || span.total !== total) {
+        upstream.body?.cancel().catch(() => {});
+        tailFailedAt.set(key, Date.now());
+        return;
+      }
+      if (!upstream.body) {
+        tailFailedAt.set(key, Date.now());
+        return;
+      }
+      const reader = upstream.body.getReader();
+      const chunks = [];
+      let received = 0;
+      let overflow = false;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        received += value.byteLength;
+        if (received > TAIL_WINDOW_BYTES) {
+          overflow = true;
+          await reader.cancel().catch(() => {});
+          break;
+        }
+        chunks.push(Buffer.from(value));
+      }
+      if (overflow || received !== TAIL_WINDOW_BYTES) {
+        tailFailedAt.set(key, Date.now());
+        return;
+      }
+      storeTail(key, {
+        buf: Buffer.concat(chunks, received),
+        start,
+        end: total - 1,
+        total,
+        contentType,
+        expiresAt: Date.now() + BYTE_CACHE_TTL_MS,
+      });
+    } catch {
+      tailFailedAt.set(key, Date.now());
+    } finally {
+      clearTimeout(timer);
+      try {
+        fetched?.release?.();
+      } catch {
+        /* ignore */
+      }
+      tailInFlight.delete(key);
+    }
+  })();
+}
 
 /* ------------------------------------------------------------------ */
 /* SSRF guard: never let the proxy touch loopback / private networks   */
@@ -306,11 +504,40 @@ export async function proxyHandler(req, res) {
     if (!finished && !res.writableEnded) clientAbort.abort();
   });
 
+  const requestRange = typeof req.headers.range === 'string' ? req.headers.range : undefined;
+  const cacheKey = cacheKeyFor(payload);
+
+  // Repeat HLS segment / small file request: answer from the bounded byte cache.
+  if (!requestRange && (req.method === 'GET' || req.method === 'HEAD')) {
+    const cached = lookupSegment(cacheKey);
+    if (cached) return sendCachedSegment(req, res, cached);
+  }
+
+  // MP4 tail probe (e.g. moov atom at end of a non-faststart file): serve from the prefetched tail.
+  const rangeStart = openRangeStart(requestRange);
+  if (rangeStart !== null) {
+    const tail = lookupTail(cacheKey, rangeStart);
+    if (tail) {
+      const slice = tail.buf.subarray(rangeStart - tail.start);
+      res.status(206);
+      res.set({
+        'Content-Type': tail.contentType,
+        'Content-Length': String(slice.length),
+        'Content-Range': `bytes ${rangeStart}-${tail.end}/${tail.total}`,
+        'Cache-Control': 'public, max-age=3600',
+        'Accept-Ranges': 'bytes',
+        'Access-Control-Allow-Origin': '*',
+      });
+      if (req.method === 'HEAD') return res.end();
+      return res.end(slice);
+    }
+  }
+
   let fetched = null;
   try {
     fetched = await fetchUpstream(payload.u, {
       method: req.method,
-      range: typeof req.headers.range === 'string' ? req.headers.range : undefined,
+      range: requestRange,
       providerHeaders: payload.h,
       clientSignal: clientAbort.signal,
     });
@@ -374,8 +601,52 @@ export async function proxyHandler(req, res) {
       return res.end();
     }
 
+    // Warm the last-window cache for progressive video so the browser's tail seek is instant.
+    const isSegmentType = contentType === 'video/mp2t' || contentType === 'video/iso.segment';
+    const contentSpan = parseContentRange(contentRange);
+    if (req.method === 'GET' && contentType.startsWith('video/') && !isSegmentType) {
+      const total = contentSpan ? contentSpan.total : Number(contentLength);
+      if (Number.isFinite(total) && (rangeStart === null || rangeStart === 0)) {
+        scheduleTailPrefetch(cacheKey, finalUrl, payload.h, total, contentType);
+      }
+    }
+
+    // Cache complete small 200 bodies (HLS segments, keys, init parts, small files) while relaying.
+    const declaredLength = Number(contentLength);
+    const cacheable =
+      cacheBudgetBytes() > 0 &&
+      req.method === 'GET' &&
+      !requestRange &&
+      upstream.status === 200 &&
+      Number.isFinite(declaredLength) &&
+      declaredLength > 0 &&
+      declaredLength <= SEGMENT_CACHE_MAX_ENTRY_BYTES &&
+      declaredLength <= cacheBudgetBytes();
+
     res.writeHead(upstream.status, headers);
     const nodeStream = Readable.fromWeb(upstream.body);
+    let cacheChunks = cacheable ? [] : null;
+    let cacheBytes = 0;
+    if (cacheChunks) {
+      nodeStream.on('data', (chunk) => {
+        if (!cacheChunks) return;
+        cacheBytes += chunk.length;
+        if (cacheBytes > declaredLength) {
+          cacheChunks = null;
+          return;
+        }
+        cacheChunks.push(chunk);
+      });
+      nodeStream.on('end', () => {
+        if (!cacheChunks || cacheBytes !== declaredLength) return;
+        storeSegment(cacheKey, {
+          buf: Buffer.concat(cacheChunks, cacheBytes),
+          contentType,
+          expiresAt: Date.now() + BYTE_CACHE_TTL_MS,
+        });
+        cacheChunks = null;
+      });
+    }
     nodeStream.on('error', () => {
       finished = true;
       if (!res.writableEnded) res.destroy();

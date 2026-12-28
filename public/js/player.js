@@ -4,7 +4,7 @@ import { loadPrefs } from './prefs.js';
 /**
  * Custom video player: MP4/WebM through <video>, HLS through hls.js (or native HLS),
  * optional embed iframes, automatic failover across sources, resume, progress reports,
- * keyboard shortcuts, Picture-in-Picture and fullscreen.
+ * keyboard shortcuts, Picture-in-Picture, fullscreen and OS media controls (MediaSession).
  */
 export function createPlayer({
   mount,
@@ -13,6 +13,8 @@ export function createPlayer({
   poster = '',
   startAt = 0,
   next = null, // { label: 'S1 E2 · Name', onPlay: fn }
+  prev = null, // { label: 'S1 E0 · Name', onPlay: fn }
+  media = null, // { title, artist, album, artwork: [{ src, sizes, type }] } → OS lock-screen / media keys
   onProgress = null, // (position, duration, {final}) => void
   onSourceChange = null, // (index, source) => void
   onAllFailed = null, // (failures) => void
@@ -20,6 +22,9 @@ export function createPlayer({
 }) {
   const ac = new AbortController();
   const sig = { signal: ac.signal };
+
+  const ms = typeof navigator !== 'undefined' && 'mediaSession' in navigator ? navigator.mediaSession : null;
+  let msLastPositionAt = 0;
 
   let currentIndex = -1;
   let currentSource = null;
@@ -244,6 +249,114 @@ export function createPlayer({
   mount.replaceChildren(root);
 
   if (!document.pictureInPictureEnabled) btnPip.classList.add('hidden');
+
+  /* ------------------------------ media session ------------------------------ */
+
+  // OS-level media controls (lock screen, notification shade, headphone keys). Only meaningful for
+  // native <video> playback; embed iframes are cross-origin and keep their own controls.
+  function setMediaSessionState(state) {
+    if (!ms) return;
+    try {
+      ms.playbackState = state;
+    } catch {
+      /* unsupported state on this browser */
+    }
+  }
+
+  function syncMediaPosition(force = false) {
+    if (!ms || typeof ms.setPositionState !== 'function' || mode !== 'video' || destroyed) return;
+    const duration = Number(video.duration);
+    const position = Number(video.currentTime);
+    if (!Number.isFinite(duration) || duration <= 0 || !Number.isFinite(position)) return;
+    const now = Date.now();
+    if (!force && now - msLastPositionAt < 1000) return;
+    msLastPositionAt = now;
+    try {
+      ms.setPositionState({
+        duration,
+        playbackRate: Number.isFinite(video.playbackRate) && video.playbackRate > 0 ? video.playbackRate : 1,
+        position: Math.min(Math.max(0, position), duration),
+      });
+    } catch {
+      /* state can be rejected mid-seek; next update retries */
+    }
+  }
+
+  function setupMediaSession() {
+    if (!ms) return;
+    if (media && typeof MediaMetadata === 'function') {
+      const artwork = (Array.isArray(media.artwork) ? media.artwork : [])
+        .filter((a) => a && typeof a.src === 'string' && a.src)
+        .map((a) => {
+          let src = a.src;
+          try {
+            src = new URL(a.src, location.href).href;
+          } catch {
+            /* keep as-is */
+          }
+          return { src, sizes: a.sizes || '', type: a.type || '' };
+        });
+      try {
+        ms.metadata = new MediaMetadata({
+          title: media.title || '',
+          artist: media.artist || '',
+          album: media.album || '',
+          artwork,
+        });
+      } catch {
+        /* metadata unsupported */
+      }
+    }
+
+    const setHandler = (action, handler) => {
+      try {
+        ms.setActionHandler(action, handler);
+      } catch {
+        /* action not supported by this browser */
+      }
+    };
+    setHandler('play', () => {
+      if (mode !== 'video' || root.classList.contains('is-failed') || root.classList.contains('is-ended')) return;
+      if (video.paused) togglePlay();
+    });
+    setHandler('pause', () => {
+      if (mode === 'video' && !video.paused) togglePlay();
+    });
+    setHandler('stop', () => {
+      if (mode === 'video' && !video.paused) video.pause();
+    });
+    setHandler('seekbackward', (details) => seekBy(-(Number(details?.seekOffset) || 10)));
+    setHandler('seekforward', (details) => seekBy(Number(details?.seekOffset) || 10));
+    setHandler('seekto', (details) => {
+      if (Number.isFinite(details?.seekTime)) seekTo(details.seekTime);
+    });
+    setHandler('nexttrack', next ? () => goNext() : null);
+    setHandler('previoustrack', prev ? () => goPrev() : null);
+  }
+
+  function teardownMediaSession() {
+    if (!ms) return;
+    setMediaSessionState('none');
+    for (const action of ['play', 'pause', 'stop', 'seekbackward', 'seekforward', 'seekto', 'nexttrack', 'previoustrack']) {
+      try {
+        ms.setActionHandler(action, null);
+      } catch {
+        /* ignore */
+      }
+    }
+    if (typeof ms.setPositionState === 'function') {
+      try {
+        ms.setPositionState();
+      } catch {
+        /* ignore */
+      }
+    }
+    try {
+      ms.metadata = null;
+    } catch {
+      /* ignore */
+    }
+  }
 
   /* ------------------------------ helpers ------------------------------ */
 
@@ -528,6 +641,8 @@ export function createPlayer({
     clickTimer = null;
     failNextIndex = -1;
     externalReturn = null;
+    msLastPositionAt = 0;
+    setMediaSessionState('none');
     hideWafOverlay();
     hideWafBanner();
     embedTools.classList.add('hidden');
@@ -694,6 +809,7 @@ export function createPlayer({
 
     if (currentSource.mode === 'embed') {
       mode = 'embed';
+      setMediaSessionState('none');
       video.classList.add('hidden');
       iframe.classList.remove('hidden');
       embedTools.classList.remove('hidden');
@@ -813,6 +929,13 @@ export function createPlayer({
     if (typeof next.onPlay === 'function') next.onPlay();
   }
 
+  function goPrev() {
+    if (navigated || destroyed || !prev) return;
+    navigated = true;
+    clearInterval(countdownTimer);
+    if (typeof prev.onPlay === 'function') prev.onPlay();
+  }
+
   /* ------------------------------ playback events ------------------------------ */
 
   video.addEventListener(
@@ -820,6 +943,7 @@ export function createPlayer({
     () => {
       applyResumeIfNeeded();
       updateProgressUi();
+      syncMediaPosition(true);
     },
     sig,
   );
@@ -829,6 +953,7 @@ export function createPlayer({
     () => {
       applyResumeIfNeeded();
       updateProgressUi();
+      syncMediaPosition(true);
     },
     sig,
   );
@@ -852,6 +977,8 @@ export function createPlayer({
       root.dataset.state = 'playing';
       updatePlayButton();
       showControls();
+      setMediaSessionState('playing');
+      syncMediaPosition(true);
     },
     sig,
   );
@@ -881,6 +1008,10 @@ export function createPlayer({
       root.classList.remove('is-playing');
       updatePlayButton();
       if (root.classList.contains('is-failed')) return;
+      if (mode === 'video') {
+        setMediaSessionState('paused');
+        syncMediaPosition(true);
+      }
       // Paused viewers always keep the controls; only active playback goes idle.
       showControls();
       const state = root.dataset.state;
@@ -904,12 +1035,21 @@ export function createPlayer({
     () => {
       updateProgressUi();
       emitProgress(false);
+      syncMediaPosition(false);
     },
     sig,
   );
 
   video.addEventListener('progress', updateProgressUi, sig);
-  video.addEventListener('seeked', updateProgressUi, sig);
+  video.addEventListener(
+    'seeked',
+    () => {
+      updateProgressUi();
+      syncMediaPosition(true);
+    },
+    sig,
+  );
+  video.addEventListener('ratechange', () => syncMediaPosition(true), sig);
 
   video.addEventListener(
     'ended',
@@ -923,6 +1063,8 @@ export function createPlayer({
       emitProgress(true);
       root.dataset.state = 'ended';
       root.classList.add('is-ended');
+      setMediaSessionState('paused');
+      syncMediaPosition(true);
       if (typeof onEnded === 'function') onEnded();
       if (next) {
         countdownLeft = 6;
@@ -990,14 +1132,20 @@ export function createPlayer({
     }
   }
 
-  function seekBy(delta) {
+  function seekTo(time) {
     if (mode !== 'video' || !Number.isFinite(video.duration)) return;
+    const target = Math.min(Math.max(0, Number(time) || 0), Math.max(0, video.duration - 0.25));
     try {
-      video.currentTime = Math.min(Math.max(0, video.currentTime + delta), Math.max(0, video.duration - 0.25));
+      video.currentTime = target;
     } catch {
       /* ignore */
     }
     showControls();
+  }
+
+  function seekBy(delta) {
+    if (mode !== 'video' || !Number.isFinite(video.duration)) return;
+    seekTo(video.currentTime + delta);
   }
 
   function toggleMute() {
@@ -1177,6 +1325,7 @@ export function createPlayer({
   } catch {
     /* storage blocked */
   }
+  setupMediaSession();
   updateVolumeUi();
   updatePlayButton();
   updateProgressUi();
@@ -1204,6 +1353,7 @@ export function createPlayer({
     destroy() {
       if (destroyed) return;
       emitProgress(true);
+      teardownMediaSession();
       destroyed = true;
       externalReturn = null;
       clearTimeout(idleTimer);

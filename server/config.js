@@ -82,6 +82,7 @@ export const config = {
   seedEmbeds: env.SEED_EMBED_PROVIDERS !== 'false',
   proxyTokenTtlMs: hours(env.PROXY_TOKEN_TTL_HOURS, 24),
   proxyConnectTimeoutMs: int(env.PROXY_CONNECT_TIMEOUT_MS, 20000),
+  proxyCacheBytes: Math.max(0, int(env.PROXY_CACHE_MB, 32)) * 1024 * 1024,
   proxyAllowHosts: (env.PROXY_ALLOW_HOSTS || '')
     .split(',')
     .map((s) => s.trim().toLowerCase())
