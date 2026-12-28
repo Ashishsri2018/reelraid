@@ -2,6 +2,10 @@
 
 A self-hosted movie & series streaming site: browse, search, title pages with seasons and episodes, a player that handles MP4 and HLS, a per-browser watchlist, continue-watching progress, problem reports, and a token-protected admin panel.
 
+> **Disclaimer:** Reelraid is a browser interface only. It does not own, host, store, or distribute any video, audio, images, or other media content — every stream it plays is loaded directly from third-party providers (and from addons you connect yourself) at playback time, and metadata/artwork comes from TMDB or the providers you configure. All trademarks, artwork, and media belong to their respective owners. Reelraid is not affiliated with TMDB, Stremio, or any provider it can point to. Operators are responsible for only configuring providers and addons they are permitted to use, and for complying with applicable laws in their jurisdiction.
+
+> **License:** Reelraid's own code is released under the [MIT License](LICENSE) unless a separate license file states otherwise. Third-party dependencies keep their own licenses (see `package.json` / `node_modules`); TMDB metadata and artwork remain TMDB's and are subject to TMDB's terms, and demo streams remain under their respective open licenses from their original hosts.
+
 Every stream the site lists is meant to actually play in a browser. The bundled demo library works immediately with no API keys and no external configuration; add a TMDB key for live metadata, and add your own direct or embed providers from the admin panel. Viewers can also connect their own Stremio addons from the Settings dialog; those catalogs and source links are fetched by the browser and are off by default.
 
 ## Requirements

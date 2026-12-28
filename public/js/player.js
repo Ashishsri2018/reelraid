@@ -1870,8 +1870,19 @@ export function createPlayer({
 
   root.addEventListener('pointermove', showControls, sig);
   root.addEventListener('pointerdown', showControls, sig);
-  root.addEventListener('pointerleave', () => {
-    if (mode === 'video' && !video.paused && !video.ended && !scrubbing) root.classList.add('is-idle');
+  root.addEventListener('pointerleave', (e) => {
+    // Touch/pen pointers have no hover persistence: a tap fires pointerleave right
+    // after pointerup, which used to hide controls the instant they were shown.
+    // Go through the same 4s idle timer instead of hiding immediately; mouse
+    // leaves still hide promptly via that timer. Also covers mouse drag-release
+    // outside the player (pointer captured to a child, then leave on release).
+    if (e.pointerType === 'touch' || e.pointerType === 'pen') {
+      showControls();
+      return;
+    }
+    if (mode === 'video' && !video.paused && !video.ended && !scrubbing && !openMenuName) {
+      root.classList.add('is-idle');
+    }
   }, sig);
   root.addEventListener('focusin', () => {
     clearTimeout(idleTimer);

@@ -2,6 +2,7 @@
   "name": "reelraid",
   "version": "1.0.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "description": "Reelraid — self-hosted movie & series streaming site with a browser-playable source gate and signed HLS/MP4 proxy.",
   "engines": {
