@@ -48,6 +48,12 @@ Caveats around the seeded free embed providers and the hosting setup. Each was o
 - `setPositionState` updates at most once per second and on play/pause/seek/rate change. Support for each action and lock-screen behavior varies by browser and OS; automated checks only verify metadata and playback state hooks, not real hardware media keys.
 - Episode changes navigate to the watch route and rebuild the player; playback position resets or resumes per the saved progress rules.
 
+## Shell and asset caching
+
+- **Unhashed JS/CSS require revalidation, not long caching.** `/js`, `/css` and `/vendor/hls.min.js` URLs have no content hash, and ES module imports cannot be cache-busted per file, so a long `max-age` could mix old and new modules after a deploy. They are served with `Cache-Control: no-cache` + strong per-encoding ETag: browsers keep the bytes and send `If-None-Match`, getting a cheap `304` when unchanged. This costs one conditional request per asset on visits (no-cache still allows a freshness hit only after revalidation), traded for correct updates after deploys. Static images (favicon) keep `public, max-age=604800`. ETags are cached in memory per process (invalidated by file size+mtime) and differ between gzip and identity encodings, so changing `Accept-Encoding` changes the validator.
+- **The full stylesheet is inlined into the HTML shell.** `index.html` carries the complete minified `app.css` in one `<style>` block on every SPA route; the shell is ~55 KB raw (~12 KB gzip) and is `no-cache`, so each HTML navigation revalidates it. This is deliberate: it removes a second render-blocking CSS request and the duplicate critical+deferred parse that caused visual drift and FOUC. `dist/public/css/app.css` is still emitted for compatibility and `resolvePublicDir()` checks.
+- **Build-time minification stays in the Docker stage.** `npm run build` runs `scripts/build-assets.mjs` (esbuild file-for-file, full CSS stamped into `index.html`); dev serves readable sources with the full CSS generated at request time. Shell/asset changes require a rebuild for `dist/public/` deployments.
+
 ## Proxy byte cache
 
 - The cache is in-memory per server process: restarting or sleeping the server clears it, and it is not shared between instances.

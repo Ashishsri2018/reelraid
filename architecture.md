@@ -9,13 +9,14 @@ Reelraid is a single Node process serving a static SPA and a JSON API. Developme
 | File | Responsibility |
 |---|---|
 | `server/index.js` | Boot, listen, keep long streaming responses alive. |
-| `server/app.js` | Express wiring, security headers/CSP, cookie id, static `public/` + `/vendor/hls.min.js`, routes, SPA fallback, error handler. |
+| `server/app.js` | Express wiring, security headers/CSP, cookie id, static `public/` + `/vendor/hls.min.js`, SPA shell stamping (full inline CSS in dev), gzip + strong ETag/304 caching, routes, explicit `/index.html`, SPA fallback, error handler. |
 | `server/config.js` | `.env` loading, paths, generated secrets/token, feature flags. |
 | `server/db.js` | SQLite open, schema, inline migrations. |
 | `server/routes/api.js` | Public API. |
 | `server/routes/admin.js` | Admin API (bearer token). |
 | `server/catalog.js` | Home rows, browse/search (movie/series/anime), title detail, source resolution, lazy per-section TMDB collection sync, TMDB import, Stremio title resolution. |
-| `server/providers.js` | Provider CRUD, seeded embeds (v1/v2/v3 batches), template rendering. |
+| `server/providers.js` | Provider CRUD, seeded embeds (v1/v2/v3 batches), template rendering, `resolveSources` with bounded concurrent direct probes (`STREAM_CHECK_CONCURRENCY = 6`). |
+| `server/util.js` | Shared helpers (`ApiError`, `slugify`, `toInt`, `mapWithConcurrency`, …). |
 | `server/tmdb.js` | TMDB client (`find`, search, trending/popular/top-rated, discover, details, seasons); base URL from `config.tmdbApiBase` (`TMDB_API_BASE`). |
 | `server/streamcheck.js` | Browser-playable gate for direct streams + WAF skip reasons. |
 | `server/waf.js` | Advisory embed WAF/framing probe and classification. |
@@ -27,19 +28,28 @@ Reelraid is a single Node process serving a static SPA and a JSON API. Developme
 
 | File | Responsibility |
 |---|---|
-| `public/js/app.js` | Router (`/`, `/movies`, `/series`, `/anime`, `/search`, `/title/:slug`, `/watch/:slug`, `/list`, `/admin`), topbar/nav/footer, settings entry, page lifecycle. |
+| `public/js/app.js` | Router (`/`, `/movies`, `/series`, `/anime`, `/search`, `/title/:slug`, `/watch/:slug`, `/list`, `/admin`), topbar/nav/footer, settings entry, page lifecycle, parallel home boot prefetch (`/api/home` + `/api/list` with `/api/config`, aborted on config failure/unmount). |
 | `public/js/api.js` | Fetch wrapper for `/api/*`. |
 | `public/js/ui.js` | DOM helper `h()`, icons, toasts, modals. |
-| `public/js/views.js` | Home, browse (`BROWSE_SECTIONS`: movie/series/anime), search, title, list, watch views; watch-source reload persistence and pending Stremio restore. |
-| `public/js/player.js` | `<video>` + hls.js + embed iframe player, direct-playback consent gate and same-source proxy fallback, download target/filename helpers (defined in `ui.js`, re-exported), optional outside embed-tools host, failover, stall watchdog, resume, Media Session, WAF overlays, subtitle/quality menus, visibility handling, battery/data-saver HLS caps, lazy hls.js loading (`loadHlsLibrary`). Loaded lazily by `views.js` via dynamic `import()` (`loadPlayerModule`); `app.js` likewise lazy-loads `admin.js`/`settings.js`. |
+| `public/js/views.js` | Home (consumes boot prefetch), browse (`BROWSE_SECTIONS`: movie/series/anime), search, title, list, watch views; watch-source reload persistence, pending Stremio restore, deferred adjacent-season neighbor lookups (start after player/DOM mount, refresh Prev/Next + player when resolved). |
+| `public/js/player.js` | `<video>` + hls.js + embed iframe player, direct-playback consent gate and same-source proxy fallback, download target/filename helpers (defined in `ui.js`, re-exported), optional outside embed-tools host, failover, stall watchdog, resume, Media Session, `setAdjacentEpisodes` for late neighbor updates, WAF overlays, subtitle/quality menus, visibility handling, battery/data-saver HLS caps, lazy hls.js loading (`loadHlsLibrary`). Loaded lazily by `views.js` via dynamic `import()` (`loadPlayerModule`); `app.js` likewise lazy-loads `admin.js`/`settings.js`. |
 | `public/js/prefs.js` | `rr_prefs_v1` defaults/normalization/persistence and source ranking. |
 | `public/js/settings.js` | Settings modal: prefs, favorite providers, Stremio addons. |
 | `public/js/stremio.js` | Pure Stremio helpers: URL/manifest handling, catalog/stream fetches with bounded network retry, playable/resolvable filters, header sanitizing, source conversion, planning, link enrichment. |
 | `public/js/admin.js` | Admin panel. |
 
+## Shell, assets and client performance
+
+- **Inline full stylesheet:** `public/css/app.css` is the single CSS source. `public/index.html` carries one `<style>` block with the `<!-- INLINE_APP_CSS -->` placeholder; `scripts/shell-css.mjs` (`readInlineCss`, `inlineCssFrom`, `stampInlineCss`, `INLINE_CSS_PLACEHOLDER`) is the shared contract. In dev `server/app.js` stamps the full readable stylesheet at request time (shell cache invalidated by template/CSS mtime+size); `npm run build` (`scripts/build-assets.mjs`) minifies `app.css` with esbuild and stamps it into `dist/public/index.html`. No external stylesheet `<link>`, no critical+deferred duplicate CSS, and no `defer-css.js`.
+- **Shell and asset caching:** The HTML shell (any SPA route, explicit `/index.html`) and `/js`, `/css`, `/vendor/hls.min.js` are cached in memory per path/change (size+mtime) with gzip and strong per-encoding ETags. `If-None-Match` (optional `W/` prefix stripped) returns `304`; `Vary: Accept-Encoding` is set on compressible responses. Because module/asset URLs are unhashed and ES module imports cannot be version-busted per file, these use `Cache-Control: no-cache` (revalidate, never long max-age); static images keep `public, max-age=604800`.
+- **Boot prefetch:** On `/` (or `/index.html`), `app.js` starts `api.home(signal)` and `api.list(signal)` in parallel with `api.config()`, passing the promises through `pendingHomePrefetch` → `ctx.homePrefetch` to `homeView`. Config failure aborts the prefetch; `homeView` disposal aborts it. `homeView` still awaits the prefetched promises and shows the normal error state if home failed; list failure degrades to `{ continue: [] }`.
+- **Deferred watch lookups:** `watchView` builds Prev/Next nav and the player from the current season immediately; adjacent-season episode lookups run afterward without blocking player mount. When they resolve, `refreshNeighborNav()` swaps the nav nodes and `player.setAdjacentEpisodes({ prev, next })` updates Media Session handlers and the ended-screen Up-next countdown if the player is already on the ended overlay. Aborted/disposed lookups log only non-abort errors.
+- **Bounded direct probing:** `resolveSources` collects per-provider outcomes by priority index, runs direct-provider `checkStream()` calls through `mapWithConcurrency(directJobs, STREAM_CHECK_CONCURRENCY = 6, …)`, then reassembles `sources`/`skipped` in original provider order before the stable direct-before-embed sort. One slow upstream no longer stalls every other provider.
+- **CSS perf/mobile rules:** no global `scroll-behavior: smooth`; row tracks omit `scroll-snap-type` and cards omit `content-visibility`/`contain-intrinsic-size` (scroll jank); on narrow screens the search control collapses to its icon until `:focus-within`, when it expands with its submit button active.
+
 ## Catalog sections and lazy TMDB sync
 
-- **Sections:** `Movies` (`/movies`), `Series` (`/series`) and `Anime` (`/anime`) all render `browseView` with `type` = `movie|series|anime`. The SPA fetches only `/api/config` at boot; a section's `/api/titles?type=…` and `/api/genres?type=…` requests happen when the view mounts.
+- **Sections:** `Movies` (`/movies`), `Series` (`/series`) and `Anime` (`/anime`) all render `browseView` with `type` = `movie|series|anime`. On home boot the SPA fetches `/api/config` in parallel with `/api/home` and `/api/list`; on other routes it fetches `/api/config` and a section's `/api/titles?type=…` and `/api/genres?type=…` requests happen when the view mounts.
 - **Per-section sync:** `refreshCollections({ force, type })` in `server/catalog.js` syncs one section at a time. `GET /api/titles` and `GET /api/genres` call `ensureTypeCatalog(type)` first; `type` omitted syncs nothing. Freshness is tracked in `meta` under `collections_synced_at:<type>` with `COLLECTIONS_TTL_HOURS`; the legacy `collections_synced_at` marker covers only movie and series. In-flight syncs are deduped per type (`collectionSync` map), and sync failures are logged but browse still serves cached/demo rows. Admin `POST /api/admin/sync` calls `refreshCollections({ force: true })` across all three scopes; the admin overview reports the latest timestamp via `collectionsSyncedAt()`.
 - **Home cache-only:** `getHome()` never calls TMDB. It emits rows for whichever movie/series/anime collections already have rows, then the demo rows; a cold database shows demo rows only.
 - **Anime as a view:** `ANIME_COLLECTIONS` fills `trending_anime` (discover tv, Animation + Japanese language, popularity), `popular_anime_movies` (discover movie, same filters) and `top_anime` (discover tv, rating). Titles are upserted as ordinary `movie`/`series` rows so detail, seasons, providers and playback are unchanged. `browse({ type: 'anime' })` and `listGenres('anime')` filter titles by membership in those three collection names. Home rows whose key contains `anime` link their see-all button to `/anime`.
@@ -121,6 +131,7 @@ No server code fetches addon manifests, catalogs or streams.
 
 - `addSources(extra, { preferredId } = {})` appends new sources (by id and URL), and if a preferred added source matches `preferredId` and the player is idle or failed, loads that source (clearing the failure overlay); otherwise if no source is loaded yet or the player is failed, loads the first added source; otherwise leaves the active source/iframe alone. Embed loading sets `root.dataset.state = 'embed'` so an active embed is never mistaken for idle.
 - `onSourceChange(index, source, { auto, manual })` notifies the watch view; `selectSource()` passes `{ manual: true }` and programmatic loads pass `auto`. Reload/restore logic uses these flags to drop a pending reload target on manual selection.
+- `setAdjacentEpisodes({ prev?, next? })` updates neighbor targets after player creation (used when adjacent-season lookups resolve late); refreshes Media Session handlers and shows the Up-next countdown if the player is already ended on an applicable overlay.
 - `removeSources(predicate)` keeps player state consistent after adding/removing Stremio sources.
 - **Stall watchdog:** while `mode === 'video'` and the direct source is loading metadata (`loading` state with play attempted), playing, or buffering, a 2 s interval checks `playbackTime()`. Without >0.05 s progress for 20 s it calls `failCurrent('stream stalled')` so auto-switch can move on. Paused, ended, failed, embed, and autoplay-blocked states stop the clock. Reset on play, seek, source load, and destroy; cleared in `destroy()`.
 - **HLS non-fatal network errors:** a counter increments on non-fatal `Hls.ErrorTypes.NETWORK_ERROR` and resets on `Hls.Events.FRAG_LOADED`; errors are not counted while `isPageHidden()`; reaching 4 without progress calls `failCurrent` (source failure) instead of retrying indefinitely. Fatal network/media retries remain bounded by the existing retry counters.

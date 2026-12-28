@@ -1,5 +1,5 @@
 import { all, get, run } from './db.js';
-import { ApiError, parseJson, slugify, toInt } from './util.js';
+import { ApiError, mapWithConcurrency, parseJson, slugify, toInt } from './util.js';
 import { sanitizeUpstreamHeaders, signProxyToken } from './auth.js';
 import { DEMO_PROVIDER_ID, demoStreams } from './demo.js';
 import { config } from './config.js';
@@ -538,18 +538,21 @@ function varsFor(row, season, episode) {
  *   loading it directly and falls back to the signed proxy URL on failure.
  * - "embed" providers (if an admin adds one) are returned as iframe URLs, flagged mode: "embed".
  */
+const STREAM_CHECK_CONCURRENCY = 6;
+
 export async function resolveSources(row, { season = null, episode = null } = {}) {
   const providers = listProviders().filter((p) => p.enabled);
-  const sources = [];
-  const skipped = [];
+  const outcomes = new Array(providers.length);
+  const directJobs = [];
 
-  for (const p of providers) {
+  for (let index = 0; index < providers.length; index++) {
+    const p = providers[index];
     if (p.kind === 'demo') {
       if (row.source !== 'demo') continue;
       const list = demoStreams(row.id, season, episode);
-      list.forEach((s, index) => {
-        sources.push({
-          id: `${p.id}:${index}`,
+      outcomes[index] = {
+        sources: list.map((s, streamIndex) => ({
+          id: `${p.id}:${streamIndex}`,
           providerId: p.id,
           providerName: p.name,
           mode: 'direct',
@@ -561,25 +564,25 @@ export async function resolveSources(row, { season = null, episode = null } = {}
           url: `/api/proxy?t=${signProxyToken(s.url, {})}`,
           directUrl: s.url,
           verified: 'demo',
-        });
-      });
+        })),
+      };
       continue;
     }
 
     const template = row.type === 'movie' ? p.movieUrl : p.seriesUrl;
     if (!template) continue;
     if (!row.tmdb_id) {
-      skipped.push({ providerId: p.id, reason: 'needs a TMDB id' });
+      outcomes[index] = { skipped: { providerId: p.id, reason: 'needs a TMDB id' } };
       continue;
     }
     if (row.type === 'series' && (season === null || episode === null)) {
-      skipped.push({ providerId: p.id, reason: 'season and episode required' });
+      outcomes[index] = { skipped: { providerId: p.id, reason: 'season and episode required' } };
       continue;
     }
 
     const url = fillTemplate(template, varsFor(row, season, episode));
     if (!url) {
-      skipped.push({ providerId: p.id, reason: 'template value missing' });
+      outcomes[index] = { skipped: { providerId: p.id, reason: 'template value missing' } };
       continue;
     }
 
@@ -599,38 +602,55 @@ export async function resolveSources(row, { season = null, episode = null } = {}
       };
       // Provider headers are needed by the server-side WAF probe only; non-enumerable so JSON never leaks them.
       Object.defineProperty(source, '_probeHeaders', { value: p.headers || {}, enumerable: false });
-      sources.push(source);
+      outcomes[index] = { sources: [source] };
       continue;
     }
 
-    const check = await checkStream(url, p.headers);
+    directJobs.push({ index, provider: p, url });
+  }
+
+  // Probe direct providers concurrently (bounded) so one slow upstream doesn't stall every source.
+  const checked = await mapWithConcurrency(directJobs, STREAM_CHECK_CONCURRENCY, async (job) => {
+    const check = await checkStream(job.url, job.provider.headers);
+    return { ...job, check };
+  });
+  for (const { index, provider: p, url, check } of checked) {
     if (!check.ok) {
-      skipped.push({ providerId: p.id, reason: check.detail || 'stream not playable' });
+      outcomes[index] = { skipped: { providerId: p.id, reason: check.detail || 'stream not playable' } };
       continue;
     }
     const kind = check.kind === 'hls' ? 'hls' : check.kind === 'webm' ? 'webm' : 'mp4';
-    sources.push({
-      id: `${p.id}:0`,
-      providerId: p.id,
-      providerName: p.name,
-      mode: 'direct',
-      kind,
-      label: check.kind === 'hls' ? 'HLS' : check.kind === 'webm' ? 'WebM' : 'MP4',
-      quality: 'Auto',
-      language: p.language || '',
-      subtitleLanguages: p.subtitleLanguages || [],
-      // Gate on the SANITIZED header set actually embedded in the token (F1):
-      // legacy/hand-edited rows with only disallowed/blank headers need no proxy headers.
-      url: (() => {
-        const safeHeaders = sanitizeUpstreamHeaders(p.headers);
-        return `/api/proxy?t=${signProxyToken(url, safeHeaders)}`;
-      })(),
-      ...(Object.keys(sanitizeUpstreamHeaders(p.headers)).length === 0 ? { directUrl: url } : {}),
-      // Honest label (L14): container-only when ffprobe was unavailable.
-      verified: String(check.detail || '').includes('ffprobe not installed') ? 'container-only' : 'checked',
-    });
+    // Gate on the SANITIZED header set actually embedded in the token (F1):
+    // legacy/hand-edited rows with only disallowed/blank headers need no proxy headers.
+    const safeHeaders = sanitizeUpstreamHeaders(p.headers);
+    outcomes[index] = {
+      sources: [
+        {
+          id: `${p.id}:0`,
+          providerId: p.id,
+          providerName: p.name,
+          mode: 'direct',
+          kind,
+          label: check.kind === 'hls' ? 'HLS' : check.kind === 'webm' ? 'WebM' : 'MP4',
+          quality: 'Auto',
+          language: p.language || '',
+          subtitleLanguages: p.subtitleLanguages || [],
+          url: `/api/proxy?t=${signProxyToken(url, safeHeaders)}`,
+          ...(Object.keys(safeHeaders).length === 0 ? { directUrl: url } : {}),
+          // Honest label (L14): container-only when ffprobe was unavailable.
+          verified: String(check.detail || '').includes('ffprobe not installed') ? 'container-only' : 'checked',
+        },
+      ],
+    };
   }
 
+  const sources = [];
+  const skipped = [];
+  for (const outcome of outcomes) {
+    if (!outcome) continue;
+    if (outcome.sources) sources.push(...outcome.sources);
+    if (outcome.skipped) skipped.push(outcome.skipped);
+  }
   // Put direct/proxied streams ahead of embeds so the player opens the verified path first.
   sources.sort((a, b) => (a.mode === b.mode ? 0 : a.mode === 'direct' ? -1 : 1));
   return { sources, skipped };

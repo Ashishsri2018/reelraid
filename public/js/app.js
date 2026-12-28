@@ -61,6 +61,7 @@ const NAV = [
 let cleanup = null;
 let renderSeq = 0;
 let shell = null; // { header, main, searchInput, menuBtn }
+let pendingHomePrefetch = null;
 
 /* ---------------------------------- routing ---------------------------------- */
 
@@ -167,9 +168,13 @@ function render() {
   main.replaceChildren();
   window.scrollTo(0, 0);
 
+  const homePrefetch = pendingHomePrefetch;
+  pendingHomePrefetch = null;
+
   const ctx = {
     siteName: site.siteName,
     config: site.config,
+    ...(homePrefetch ? { homePrefetch } : {}),
     navigate,
     setUrl(url) {
       try {
@@ -359,10 +364,25 @@ async function boot() {
   appRoot.replaceChildren(
     h('div', { class: 'boot-loading' }, h('span', { class: 'spinner' }), h('span', null, 'Loading…')),
   );
+  let homePrefetch = null;
+  const initialPath = currentLocation().path;
+  if (initialPath === '/' || initialPath === '/index.html') {
+    const ac = new AbortController();
+    const home = api.home(ac.signal);
+    const list = api.list(ac.signal).catch((err) => {
+      if (err?.name !== 'AbortError') console.warn('[boot] list prefetch failed', err);
+      return { continue: [] };
+    });
+    // A fast prefetch rejection before config resolves must not surface as unhandled;
+    // homeView still awaits `home` and shows the normal error state if it failed.
+    home.catch(() => {});
+    homePrefetch = { home, list, abort: () => ac.abort() };
+  }
   let cfg;
   try {
     cfg = await api.config();
   } catch (err) {
+    if (homePrefetch) homePrefetch.abort();
     appRoot.replaceChildren(
       h(
         'div',
@@ -377,6 +397,7 @@ async function boot() {
   site.siteName = cfg.siteName || site.siteName;
   site.tagline = cfg.tagline || site.tagline;
   site.config = cfg;
+  pendingHomePrefetch = homePrefetch;
   buildShell();
   render();
 }

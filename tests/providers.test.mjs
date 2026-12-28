@@ -16,6 +16,7 @@ process.env.REELRAID_ALLOW_PRIVATE_FETCH = '1'; // probe tests target a local mo
 process.env.FFPROBE_PATH = path.join(dataDir, 'missing-ffprobe'); // force container/content-type checks
 
 const providers = await import('../server/providers.js');
+const { mapWithConcurrency } = await import('../server/util.js');
 const {
   DEFAULT_EMBED_PROVIDERS,
   seedProviders,
@@ -300,6 +301,86 @@ test('direct providers expose directUrl only when no upstream headers are requir
     deleteProvider('direct-headers');
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+test('resolveSources probes direct providers with bounded concurrency and keeps provider order', async () => {
+  const delays = [120, 100, 80, 60, 40, 20, 10, 10];
+  const failing = new Set([1, 4]);
+  let active = 0;
+  let maxActive = 0;
+  const server = http.createServer((req, res) => {
+    const match = req.url.match(/^\/concurrent-(\d+)\.mp4/);
+    if (!match) {
+      res.writeHead(404, { 'Content-Type': 'text/plain' });
+      res.end('missing');
+      return;
+    }
+    const idx = Number(match[1]);
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    setTimeout(() => {
+      active -= 1;
+      if (failing.has(idx)) {
+        res.writeHead(404, { 'Content-Type': 'text/plain' });
+        res.end('missing');
+        return;
+      }
+      res.writeHead(206, {
+        'Content-Type': 'video/mp4',
+        'Content-Range': 'bytes 0-3/4',
+        'Content-Length': '4',
+      });
+      res.end(Buffer.from([0, 0, 0, 0]));
+    }, delays[idx] ?? 10);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const ids = delays.map((_, i) => `concurrent-${i}`);
+  try {
+    for (let i = 0; i < ids.length; i++) {
+      saveProvider({
+        id: ids[i],
+        name: `Concurrent ${i}`,
+        kind: 'direct',
+        movieUrl: `${base}/concurrent-${i}.mp4?tmdb={tmdb}`,
+        priority: 2 + i,
+      });
+    }
+    const { sources, skipped } = await resolveSources(movieRow);
+    assert.deepEqual(
+      sources.filter((s) => ids.includes(s.providerId)).map((s) => s.providerId),
+      ids.filter((_, i) => !failing.has(i)),
+      'successful direct sources stay in provider priority order',
+    );
+    assert.deepEqual(
+      skipped.filter((s) => ids.includes(s.providerId)).map((s) => s.providerId),
+      ids.filter((_, i) => failing.has(i)),
+      'skipped providers stay in provider priority order',
+    );
+    assert.ok(maxActive > 1, `expected parallel probes, saw max ${maxActive}`);
+    assert.ok(maxActive <= 6, `expected at most 6 probes, saw ${maxActive}`);
+  } finally {
+    for (const id of ids) deleteProvider(id);
+    await new Promise((resolve) => {
+      server.close(resolve);
+      server.closeAllConnections?.();
+    });
+  }
+});
+
+test('mapWithConcurrency bounds active work and preserves input order', async () => {
+  let active = 0;
+  let maxActive = 0;
+  const out = await mapWithConcurrency([30, 10, 20, 5], 2, async (ms, index) => {
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    await new Promise((resolve) => setTimeout(resolve, ms));
+    active -= 1;
+    return index;
+  });
+  assert.deepEqual(out, [0, 1, 2, 3]);
+  assert.equal(maxActive, 2);
+  assert.deepEqual(await mapWithConcurrency([], 4, async () => { throw new Error('should not run'); }), []);
 });
 
 test('captcha provider batch seeds once into existing databases without reviving deleted rows', async () => {

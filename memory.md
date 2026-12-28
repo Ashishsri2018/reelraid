@@ -212,3 +212,27 @@ Running log of changes shipped each session.
 - **PageSpeed mobile fixes** (local LH 13.9.1, before → after incl. pagespeed batch): Performance 55→78, Accessibility 93→97, Best Practices 100, SEO 91→100. FCP 1.5s→0.7s, TBT 140ms→30ms, CLS 1.0→0.108 (boot/page-loading reserve + billboard skeleton + footer reserve), render-blocking CSS deferred via preload + `defer-css.js` (external, CSP-safe), LCP hero preloaded + `fetchpriority=high` (discovery fixed; render delay remains — hero paints after `/api/home`, ~4.6s locally), badge contrast `#cc3a1f` (5.0:1), 48px mobile search target, descriptive billboard link text, art/favicon `max-age=604800`.
 - **Tests**: `tests/build-assets.test.mjs` (placeholder contract, build output minified+parseable, dir resolution); suite 129/129.
 - **Uncommitted** per instruction ("stop here… dont ship it yet") — branch `pagespeed-mobile` holds the batch.
+
+## 2026-12-28 — Lag/slow/UI regression fix after recent changes (branch `main`)
+
+### What changed
+
+- **Single inline stylesheet**: `scripts/shell-css.mjs` replaces `scripts/critical-css.mjs`; `public/index.html` uses one `<style><!-- INLINE_APP_CSS --></style>` placeholder. Dev stamps the full readable `app.css` at request time (mtime/size shell cache), `npm run build` stamps the minified full CSS into `dist/public/index.html`. Removed `public/js/defer-css.js` and the critical+deferred duplicate-CSS promotion; no external stylesheet `<link>`. Docker asset stage copies `shell-css.mjs` and still runs `scripts/build-assets.mjs`.
+- **Asset caching fixed**: unhashed `/js`, `/css`, `/vendor/hls.min.js` and the HTML shell now serve in-memory gzip with strong per-encoding ETags and `Cache-Control: no-cache` + `304` on `If-None-Match` (was 7-day `max-age` on unhashed modules, which mixed stale/current ES modules after deploys). Explicit `/index.html` route goes through shell stamping; images keep `public, max-age=604800`.
+- **Boot waterfall removed**: on `/` boot prefetches `/api/home` and `/api/list` parallel with `/api/config` (`pendingHomePrefetch` → `ctx.homePrefetch`), aborts on config failure/unmount; `homeView` consumes prefetch and keeps its normal error state.
+- **Watch page unblocked**: adjacent-season episode lookups deferred until after player/DOM mount; `refreshNeighborNav()` swaps Prev/Next and `player.setAdjacentEpisodes()` updates Media Session + ended-overlay Up-next when they arrive.
+- **Direct source probes bounded parallel**: `mapWithConcurrency()` in `server/util.js`; `resolveSources()` probes direct providers with `STREAM_CHECK_CONCURRENCY = 6` while preserving provider priority order in `sources`/`skipped` (then stable direct-before-embed sort).
+- **UI/scroll jank**: removed global `scroll-behavior: smooth`, row `scroll-snap-type` + card `content-visibility`/`contain-intrinsic-size`; mobile search control expands from icon on `:focus-within` with submit button active instead of clipped/collapsed.
+- **Tests**: `tests/build-assets.test.mjs` (full inline CSS contract, no external stylesheet), `tests/api.test.mjs` (inline CSS once, gzip, strong ETag/304, per-encoding ETag mismatch, `no-cache` assets, explicit `/index.html`), `tests/providers.test.mjs` (bounded parallel direct probes + stable order, `mapWithConcurrency` order/limit). Full suite 131/131, 12 suites, ~22.7 s.
+- **Docs**: `README.md`, `architecture.md`, `known-issues.md`, `AGENTS.md`, `memory.md` updated for inline full CSS, ETag revalidation tradeoff, boot prefetch, deferred watch lookups, bounded probing and scroll/mobile-search rules.
+
+### Measurements / verification
+
+- `npm run build` emits `dist/public/index.html` 55,357 B raw / 12,034 B gzip with one `<style>`, no placeholder; `dist/public/css/app.css` 54,144 B minified / 11,359 B gzip.
+- CDP audit against rebuilt `dist/public` (server `127.0.0.1:18991`): single inline stylesheet (527 rules, no external CSS request). Desktop LCP 352 ms / FCP 84 ms / CLS 0.0644, no long tasks; mobile throttled FCP 452 ms / LCP 1832 ms / CLS 0.1082. Screenshots `/tmp/opencode/shot-desktop.png`, `/tmp/opencode/shot-mobile.png` checked (mobile search icon-only until focused; layout intact).
+- Local audit server stopped; build output gitignored.
+
+### Decisions / open follow-ups
+
+- Unhashed assets use conditional revalidation (`no-cache` + ETag) rather than a build version query; documented as an accepted tradeoff in `known-issues.md`.
+- Committed on `main`; no push/deploy requested.

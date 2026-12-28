@@ -75,3 +75,21 @@ export function sleep(ms) {
 export function compactNumber(n) {
   return Number(n) || 0;
 }
+
+/** Runs `fn` over `items` with at most `limit` in flight; results keep input order. */
+export async function mapWithConcurrency(items, limit, fn) {
+  const list = Array.isArray(items) ? items : [];
+  if (!list.length) return [];
+  const workers = Math.min(list.length, Math.max(1, Math.floor(Number(limit)) || 1));
+  const results = new Array(list.length);
+  let next = 0;
+  async function worker() {
+    while (true) {
+      const index = next++;
+      if (index >= list.length) return;
+      results[index] = await fn(list[index], index);
+    }
+  }
+  await Promise.all(Array.from({ length: workers }, () => worker()));
+  return results;
+}

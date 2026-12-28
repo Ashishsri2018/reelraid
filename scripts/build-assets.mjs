@@ -4,22 +4,21 @@
  * Reads `public/` and writes `dist/public/`:
  *   - JS/CSS minified with esbuild (file-for-file; no bundling, import
  *     graphs and module URLs are untouched, so nothing can break at runtime).
- *   - `index.html`: critical CSS (everything in css/app.css before the
- *     pages marker) minified and stamped into the
- *     `<!-- INLINE_CRITICAL_CSS -->` placeholder; the full stylesheet
- *     still loads deferred via the preload link.
+ *   - `index.html`: the full css/app.css stylesheet minified and stamped into
+ *     the `<!-- INLINE_APP_CSS -->` placeholder, so the browser parses one
+ *     inline stylesheet with no extra render-blocking CSS request.
  *   - everything else (favicon.svg, …) copied verbatim.
  *
  * The server serves `dist/public/` when it exists (see server/app.js
  * resolvePublicDir); `npm run dev` / `npm start` without a build keep
- * serving readable `public/` with the critical CSS generated on the fly.
+ * serving readable `public/` with the full CSS generated on the fly.
  * Output is gitignored — never commit it.
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
-import { shellCssFrom, stampCriticalCss } from './critical-css.mjs';
+import { inlineCssFrom, stampInlineCss } from './shell-css.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SRC = path.join(ROOT, 'public');
@@ -55,16 +54,16 @@ async function main() {
   fs.mkdirSync(OUT, { recursive: true });
 
   const cssText = fs.readFileSync(path.join(SRC, 'css', 'app.css'), 'utf8');
-  const critical = shellCssFrom(cssText);
-  const criticalMin = (
+  const fullCss = inlineCssFrom(cssText);
+  const fullCssMin = (
     await esbuild.build({
-      stdin: { contents: critical, loader: 'css' },
+      stdin: { contents: fullCss, loader: 'css' },
       write: false,
       minify: true,
       logLevel: 'silent',
     })
   ).outputFiles?.[0]?.text;
-  if (!criticalMin) throw new Error('build-assets: critical CSS minification produced no output');
+  if (!fullCssMin) throw new Error('build-assets: full CSS minification produced no output');
 
   const files = walk(SRC);
   let minified = 0;
@@ -75,9 +74,9 @@ async function main() {
     const ext = path.extname(rel).toLowerCase();
     if (rel === 'index.html') {
       const html = fs.readFileSync(inPath, 'utf8');
-      const stamped = stampCriticalCss(html, criticalMin.trimEnd());
+      const stamped = stampInlineCss(html, fullCssMin.trimEnd());
       fs.writeFileSync(outPath, stamped);
-      console.log(`[build] index.html (critical CSS inlined, ${criticalMin.length} B minified)`);
+      console.log(`[build] index.html (full CSS inlined, ${fullCssMin.length} B minified)`);
     } else if (MINIFY_EXTS.has(ext)) {
       await minifyFile(inPath, outPath);
       minified += 1;

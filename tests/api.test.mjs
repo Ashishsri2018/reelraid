@@ -68,10 +68,38 @@ test('health, config, security headers and SPA shell', async () => {
   const home = await s.get('/');
   assert.equal(home.status, 200);
   assert.match(home.headers.get('content-type'), /^text\/html/);
+  assert.equal(home.headers.get('cache-control'), 'no-cache');
+  assert.match(home.headers.get('vary') || '', /Accept-Encoding/);
+  assert.ok(home.headers.get('etag'), 'shell has an ETag');
   assert.match(home.text, /<div id="app">/);
+  // The full app stylesheet is inlined once; no deferred/duplicate CSS sheets.
+  assert.match(home.text, /<style>[\s\S]*:root[\s\S]*\.player-video[\s\S]*<\/style>/);
+  assert.doesNotMatch(home.text, /data-defer-css|defer-css\.js|<link\b[^>]*\brel=["']stylesheet["']/i);
   // hls.js is no longer eager-loaded in the shell; player.js injects it lazily.
   assert.doesNotMatch(home.text, /<script[^>]*hls\.min\.js/);
   assert.match(home.text, /\/js\/app\.js/);
+
+  // Shell gzip + ETag/304 revalidation (sensitive to Accept-Encoding representation).
+  const homeGzip = await fetch(`${srv.base}/`, { headers: { 'accept-encoding': 'gzip' }, decompress: false });
+  assert.equal(homeGzip.status, 200);
+  assert.equal(homeGzip.headers.get('content-encoding'), 'gzip');
+  assert.equal(homeGzip.headers.get('cache-control'), 'no-cache');
+  const homeEtag = homeGzip.headers.get('etag');
+  assert.ok(homeEtag);
+  await homeGzip.arrayBuffer();
+  const home304 = await fetch(`${srv.base}/`, {
+    headers: { 'accept-encoding': 'gzip', 'if-none-match': homeEtag },
+    decompress: false,
+  });
+  assert.equal(home304.status, 304);
+  assert.equal((await home304.arrayBuffer()).byteLength, 0);
+
+  // Explicit /index.html goes through the shell stamping too.
+  const indexShell = await s.get('/index.html');
+  assert.equal(indexShell.status, 200);
+  assert.equal(indexShell.headers.get('cache-control'), 'no-cache');
+  assert.ok(indexShell.text.includes('.player-video'));
+  assert.ok(!indexShell.text.includes('INLINE_APP_CSS'));
   const csp = home.headers.get('content-security-policy');
   assert.ok(csp.includes("script-src 'self'"));
   assert.ok(csp.includes("object-src 'none'"));
@@ -108,16 +136,41 @@ test('health, config, security headers and SPA shell', async () => {
     assert.ok(res.text.length > 100, `${asset} should be non-empty`);
   }
 
-  // Versioned text assets: long cache + gzip when the client accepts it.
+  // Unhashed text assets: gzip + ETag/304 revalidation, not a long max-age.
   const css = await fetch(`${srv.base}/css/app.css`, { headers: { 'accept-encoding': 'gzip' }, decompress: false });
   assert.equal(css.status, 200);
   assert.equal(css.headers.get('content-encoding'), 'gzip');
-  assert.match(css.headers.get('cache-control') || '', /max-age=604800/);
-  const cssPlain = await fetch(`${srv.base}/css/app.css`);
+  assert.equal(css.headers.get('cache-control'), 'no-cache');
+  const cssEtag = css.headers.get('etag');
+  assert.ok(cssEtag, 'gzip CSS has an ETag');
+  await css.arrayBuffer();
+  const css304 = await fetch(`${srv.base}/css/app.css`, {
+    headers: { 'accept-encoding': 'gzip', 'if-none-match': cssEtag },
+    decompress: false,
+  });
+  assert.equal(css304.status, 304);
+  assert.equal((await css304.arrayBuffer()).byteLength, 0);
+
+  const cssPlain = await fetch(`${srv.base}/css/app.css`, { headers: { 'accept-encoding': 'identity' } });
   assert.equal(cssPlain.status, 200);
   assert.notEqual(cssPlain.headers.get('content-encoding'), 'gzip');
+  const cssPlainEtag = cssPlain.headers.get('etag');
+  assert.ok(cssPlainEtag);
+  assert.notEqual(cssPlainEtag, cssEtag, 'each encoding has its own ETag');
+  const cssPlain304 = await fetch(`${srv.base}/css/app.css`, {
+    headers: { 'accept-encoding': 'identity', 'if-none-match': cssPlainEtag },
+  });
+  assert.equal(cssPlain304.status, 304);
+  assert.equal(cssPlain304.headers.get('cache-control'), 'no-cache');
+  // A gzip ETag does not validate the identity representation.
+  const cssMismatch = await fetch(`${srv.base}/css/app.css`, {
+    headers: { 'accept-encoding': 'identity', 'if-none-match': cssEtag },
+  });
+  assert.equal(cssMismatch.status, 200);
+
   const vendor = await s.get('/vendor/hls.min.js');
-  assert.match(vendor.headers.get('cache-control') || '', /max-age=604800/);
+  assert.equal(vendor.headers.get('cache-control'), 'no-cache');
+  assert.ok(vendor.headers.get('etag'));
 
   const api404 = await s.get('/api/nope');
   assert.equal(api404.status, 404);

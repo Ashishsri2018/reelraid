@@ -6,7 +6,7 @@ FROM node:22-bookworm-slim AS assets
 WORKDIR /app
 COPY package.json package-lock.json ./
 COPY public ./public
-COPY scripts/build-assets.mjs scripts/critical-css.mjs ./scripts/
+COPY scripts/build-assets.mjs scripts/shell-css.mjs ./scripts/
 RUN npm ci && node scripts/build-assets.mjs
 
 FROM node:22-bookworm-slim

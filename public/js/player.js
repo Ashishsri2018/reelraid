@@ -2593,6 +2593,31 @@ export function createPlayer({
   return {
     selectSource,
     retryAll,
+    /** Updates Prev/Next targets when adjacent-season metadata arrives after player creation. */
+    setAdjacentEpisodes(episodes = {}) {
+      if (destroyed) return;
+      if (Object.hasOwn(episodes, 'next')) next = episodes.next || null;
+      if (Object.hasOwn(episodes, 'prev')) prev = episodes.prev || null;
+      if (ms) setupMediaSession();
+      if (next && root.classList.contains('is-ended') && !navigated) {
+        replayOverlay.classList.add('hidden');
+        countdownLeft = 6;
+        nextLabel.textContent = next.label;
+        nextCount.textContent = `Playing in ${countdownLeft}s`;
+        nextOverlay.classList.remove('hidden');
+        clearInterval(countdownTimer);
+        countdownTimer = setInterval(() => {
+          if (isPageHidden()) return;
+          countdownLeft -= 1;
+          if (countdownLeft <= 0) {
+            clearInterval(countdownTimer);
+            goNext();
+          } else {
+            nextCount.textContent = `Playing in ${countdownLeft}s`;
+          }
+        }, 1000);
+      }
+    },
     /**
      * Appends sources that arrived after the player was created (e.g. Stremio addons).
      * Existing playback is untouched; if nothing is playing yet or every source failed,

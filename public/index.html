@@ -8,18 +8,13 @@
     <meta name="description" content="Reelraid — movies and series, every stream verified playable in your browser." />
     <title>Reelraid — Movies and series. Press play.</title>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-    <!-- Critical above-the-fold CSS is generated from public/css/app.css
-         at serve/build time (scripts/critical-css.mjs). Do not paste CSS
-         here — edit app.css (everything before the pages section marker). -->
+    <!-- The full app stylesheet is generated from public/css/app.css at
+         serve/build time (scripts/shell-css.mjs). Do not paste CSS here. -->
     <style>
-    <!-- INLINE_CRITICAL_CSS -->
+    <!-- INLINE_APP_CSS -->
     </style>
-    <link rel="preload" as="style" href="/css/app.css" data-defer-css />
-    <noscript><link rel="stylesheet" href="/css/app.css" /></noscript>
-    <link rel="preload" as="image" href="/api/art/backdrop/demo%3Abig-buck-bunny.svg" fetchpriority="high" />
     <!-- hls.js (625 KB) is injected by player.js only when an HLS source
          actually plays — never on browse pages. -->
-    <script src="/js/defer-css.js" defer></script>
     <script type="module" src="/js/app.js"></script>
   </head>
   <body>

@@ -433,6 +433,7 @@ function buildBillboard(slides) {
 
 export function homeView(el, ctx) {
   const ac = new AbortController();
+  const prefetch = ctx.homePrefetch || null;
   let disposed = false;
   let billboardCleanup = null;
   let stremioReloadAc = null;
@@ -446,8 +447,13 @@ export function homeView(el, ctx) {
     let list = { continue: [] };
     try {
       const [homeRes, listRes] = await Promise.all([
-        api.home(ac.signal),
-        api.list(ac.signal).catch(() => ({ continue: [] })),
+        prefetch ? prefetch.home : api.home(ac.signal),
+        prefetch
+          ? prefetch.list
+          : api.list(ac.signal).catch((err) => {
+              if (err?.name !== 'AbortError') console.warn('[home] list fetch failed', err);
+              return { continue: [] };
+            }),
       ]);
       home = homeRes;
       list = listRes;
@@ -659,6 +665,7 @@ export function homeView(el, ctx) {
   return () => {
     disposed = true;
     ac.abort();
+    if (prefetch) prefetch.abort();
     if (stremioReloadAc) stremioReloadAc.abort();
     if (stremioHomePrefsHandler) {
       window.removeEventListener('rr:prefs-changed', stremioHomePrefsHandler);
@@ -1456,6 +1463,7 @@ export function watchView(el, ctx, params = {}) {
 
     let prevEp = null;
     let nextEp = null;
+    const neighborLookups = [];
     if (isSeries) {
       const idx = episodes.findIndex((e) => e.episode === episode);
       if (idx > 0) prevEp = episodes[idx - 1];
@@ -1464,35 +1472,14 @@ export function watchView(el, ctx, params = {}) {
         const seasonsWithEps = (detail.seasons || [])
           .filter((s) => s.episodeCount > 0 && s.season > 0)
           .sort((a, b) => a.season - b.season);
-        const jobs = [];
         if (!nextEp) {
           const later = seasonsWithEps.find((s) => s.season > season);
-          if (later) {
-            jobs.push(
-              api
-                .season(slug, later.season, ac.signal)
-                .then((res) => {
-                  if (res.episodes?.length) nextEp = res.episodes[0];
-                })
-                .catch(() => {}),
-            );
-          }
+          if (later) neighborLookups.push({ dir: 'next', season: later.season });
         }
         if (!prevEp) {
           const earlier = [...seasonsWithEps].reverse().find((s) => s.season < season);
-          if (earlier) {
-            jobs.push(
-              api
-                .season(slug, earlier.season, ac.signal)
-                .then((res) => {
-                  if (res.episodes?.length) prevEp = res.episodes[res.episodes.length - 1];
-                })
-                .catch(() => {}),
-            );
-          }
+          if (earlier) neighborLookups.push({ dir: 'prev', season: earlier.season });
         }
-        if (jobs.length) await Promise.all(jobs);
-        if (disposed) return;
       }
     }
 
@@ -1554,8 +1541,13 @@ export function watchView(el, ctx, params = {}) {
         providerId: sources[activeSourceIndex]?.providerId || null,
       });
 
-    const prevHref = prevEp ? watchHref(detail, prevEp.season, prevEp.episode) : null;
-    const nextHref = nextEp ? watchHref(detail, nextEp.season, nextEp.episode) : null;
+    const episodeLink = (ep) =>
+      ep
+        ? {
+            label: `${epCode(ep.season, ep.episode)}${ep.name ? ` · ${ep.name}` : ''}`,
+            onPlay: () => ctx.navigate(watchHref(detail, ep.season, ep.episode)),
+          }
+        : null;
     const navLink = (label, iconName, dir, href, title) =>
       href
         ? h(
@@ -1572,6 +1564,29 @@ export function watchView(el, ctx, params = {}) {
             h('span', null, label),
             dir === 'next' ? icon(iconName, 18) : null,
           );
+    const makeNeighborNav = (dir) => {
+      const ep = dir === 'prev' ? prevEp : nextEp;
+      const label = dir === 'prev' ? 'Prev' : 'Next';
+      const kind = dir === 'prev' ? 'Previous' : 'Next';
+      return navLink(
+        label,
+        dir === 'prev' ? 'arrowLeft' : 'arrowRight',
+        dir,
+        ep ? watchHref(detail, ep.season, ep.episode) : null,
+        ep ? `${kind}: ${epCode(ep.season, ep.episode)}` : `No ${kind.toLowerCase()} episode`,
+      );
+    };
+    let prevNavEl = isSeries ? makeNeighborNav('prev') : null;
+    let nextNavEl = isSeries ? makeNeighborNav('next') : null;
+    const refreshNeighborNav = () => {
+      if (!isSeries) return;
+      const nextPrev = makeNeighborNav('prev');
+      const nextNext = makeNeighborNav('next');
+      prevNavEl.replaceWith(nextPrev);
+      nextNavEl.replaceWith(nextNext);
+      prevNavEl = nextPrev;
+      nextNavEl = nextNext;
+    };
 
     const topbar = h(
       'div',
@@ -1603,12 +1618,8 @@ export function watchView(el, ctx, params = {}) {
       h(
         'div',
         { class: 'watch-top-right' },
-        isSeries
-          ? navLink('Prev', 'arrowLeft', 'prev', prevHref, prevEp ? `Previous: ${epCode(prevEp.season, prevEp.episode)}` : 'No previous episode')
-          : null,
-        isSeries
-          ? navLink('Next', 'arrowRight', 'next', nextHref, nextEp ? `Next: ${epCode(nextEp.season, nextEp.episode)}` : 'No next episode')
-          : null,
+        isSeries ? prevNavEl : null,
+        isSeries ? nextNavEl : null,
         h(
           'button',
           { class: 'btn btn-ghost btn-sm watch-nav', type: 'button', onclick: openReport },
@@ -2220,18 +2231,8 @@ export function watchView(el, ctx, params = {}) {
           startIndex: initialRawIndex,
           poster: detail.backdrop || '',
           startAt,
-          next: nextEp
-            ? {
-                label: `${epCode(nextEp.season, nextEp.episode)}${nextEp.name ? ` · ${nextEp.name}` : ''}`,
-                onPlay: () => ctx.navigate(watchHref(detail, nextEp.season, nextEp.episode)),
-              }
-            : null,
-          prev: prevEp
-            ? {
-                label: `${epCode(prevEp.season, prevEp.episode)}${prevEp.name ? ` · ${prevEp.name}` : ''}`,
-                onPlay: () => ctx.navigate(watchHref(detail, prevEp.season, prevEp.episode)),
-              }
-            : null,
+          next: episodeLink(nextEp),
+          prev: episodeLink(prevEp),
           media: {
             title: isSeries ? `${epCode(season, episode)}: ${epName}` : detail.title,
             artist: isSeries ? detail.title : detail.year ? `${detail.year}` : '',
@@ -2391,6 +2392,31 @@ export function watchView(el, ctx, params = {}) {
     /* ---------------------------------- player ---------------------------------- */
 
     if (sources.length) ensurePlayer();
+
+    // Adjacent-season lookups only decorate Prev/Next + Up next; never delay the page or player.
+    for (const lookup of neighborLookups) {
+      api
+        .season(slug, lookup.season, ac.signal)
+        .then((res) => {
+          if (disposed || !res?.episodes?.length) return;
+          if (lookup.dir === 'next') {
+            if (nextEp) return;
+            nextEp = res.episodes[0];
+          } else {
+            if (prevEp) return;
+            prevEp = res.episodes[res.episodes.length - 1];
+          }
+          refreshNeighborNav();
+          if (player && typeof player.setAdjacentEpisodes === 'function') {
+            player.setAdjacentEpisodes({ prev: episodeLink(prevEp), next: episodeLink(nextEp) });
+          }
+        })
+        .catch((err) => {
+          if (disposed || err?.name === 'AbortError') return;
+          console.warn('[watch] adjacent season lookup failed', err);
+        });
+    }
+
     startStremioFor(stremioPlan);
     if (!sources.length) showEmptyStage();
 

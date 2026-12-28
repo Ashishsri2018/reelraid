@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -9,7 +10,7 @@ import { ApiError } from './util.js';
 import { TmdbError } from './tmdb.js';
 import { api } from './routes/api.js';
 import { adminApi } from './routes/admin.js';
-import { shellCssFrom, stampCriticalCss, CRITICAL_CSS_PLACEHOLDER } from '../scripts/critical-css.mjs';
+import { readInlineCss, stampInlineCss, INLINE_CSS_PLACEHOLDER } from '../scripts/shell-css.mjs';
 
 const CSP = [
   "default-src 'self'",
@@ -39,41 +40,77 @@ export function resolvePublicDir(root = config.root) {
   return path.join(root, 'public');
 }
 
-// Dev shell cache: template + critical CSS, invalidated by css mtime.
-let shellCache = null;
-function loadShellTemplate(publicDir) {
-  const templatePath = path.join(publicDir, 'index.html');
-  const cssPath = path.join(publicDir, 'css', 'app.css');
-  let templateMtime = 0;
-  let cssMtime = 0;
-  try {
-    templateMtime = fs.statSync(templatePath).mtimeMs;
-  } catch {
-    /* missing template surfaces as a 500 below */
-  }
-  try {
-    cssMtime = fs.statSync(cssPath).mtimeMs;
-  } catch {
-    /* missing css likewise */
-  }
-  if (shellCache && shellCache.dir === publicDir && shellCache.templateMtime === templateMtime && shellCache.cssMtime === cssMtime) {
-    return shellCache.html;
-  }
-  const template = fs.readFileSync(templatePath, 'utf8');
-  let html = template;
-  if (template.includes(CRITICAL_CSS_PLACEHOLDER)) {
-    html = stampCriticalCss(template, shellCssFrom(fs.readFileSync(cssPath, 'utf8')).trimEnd());
-  }
-  shellCache = { dir: publicDir, templateMtime, cssMtime, html };
-  return html;
+function etagFor(body) {
+  return `"${crypto.createHash('sha1').update(body).digest('base64url')}"`;
 }
 
-/** Serves index.html; dev templates get their inline critical CSS generated. */
+function wantsGzip(req) {
+  return /(?:^|,)\s*gzip\s*(?:;|$)/i.test(String(req.headers['accept-encoding'] || ''));
+}
+
+function etagMatches(headerValue, etag) {
+  if (!headerValue) return false;
+  const raw = String(headerValue).trim();
+  if (raw === '*') return true;
+  const want = etag.replace(/^W\//, '');
+  return raw.split(',').some((part) => part.trim().replace(/^W\//, '') === want);
+}
+
+const COMPRESSIBLE = new Set(['.html', '.css', '.js', '.mjs', '.json', '.svg', '.txt']);
+
+// Shell cache: template + inlined full CSS (dev), or the pre-stamped built
+// shell, with gzip and ETags computed once per change.
+let shellCache = null;
+function loadShell(publicDir) {
+  const templatePath = path.join(publicDir, 'index.html');
+  const templateStat = fs.statSync(templatePath);
+  const template = fs.readFileSync(templatePath, 'utf8');
+  const needsCss = template.includes(INLINE_CSS_PLACEHOLDER);
+  const cssPath = path.join(publicDir, 'css', 'app.css');
+  const cssStat = needsCss ? fs.statSync(cssPath) : null;
+  if (
+    shellCache &&
+    shellCache.dir === publicDir &&
+    shellCache.templateMtime === templateStat.mtimeMs &&
+    shellCache.templateSize === templateStat.size &&
+    shellCache.cssMtime === (cssStat?.mtimeMs ?? 0) &&
+    shellCache.cssSize === (cssStat?.size ?? 0)
+  ) {
+    return shellCache;
+  }
+  const html = needsCss ? stampInlineCss(template, readInlineCss(cssPath)) : template;
+  const body = Buffer.from(html, 'utf8');
+  const gzip = zlib.gzipSync(body);
+  shellCache = {
+    dir: publicDir,
+    templateMtime: templateStat.mtimeMs,
+    templateSize: templateStat.size,
+    cssMtime: cssStat?.mtimeMs ?? 0,
+    cssSize: cssStat?.size ?? 0,
+    html,
+    body,
+    gzip,
+    etag: etagFor(body),
+    gzipEtag: etagFor(gzip),
+  };
+  return shellCache;
+}
+
+/** Serves index.html with gzip + ETag; dev templates get the inlined app CSS generated. */
 function serveSpaShell(req, res, publicDir) {
   try {
-    const html = loadShellTemplate(publicDir);
+    const shell = loadShell(publicDir);
+    const useGzip = wantsGzip(req);
+    const etag = useGzip ? shell.gzipEtag : shell.etag;
+    res.set('Cache-Control', 'no-cache');
+    res.set('Vary', 'Accept-Encoding');
+    res.set('ETag', etag);
+    if (etagMatches(req.headers['if-none-match'], etag)) return res.status(304).end();
+    const body = useGzip ? shell.gzip : shell.body;
     res.type('text/html; charset=utf-8');
-    return res.end(req.method === 'HEAD' ? undefined : html);
+    if (useGzip) res.set('Content-Encoding', 'gzip');
+    res.set('Content-Length', String(body.length));
+    return res.end(req.method === 'HEAD' ? undefined : body);
   } catch (err) {
     console.error('[spa] failed to serve shell:', err?.stack || err);
     return res.status(500).type('text/plain; charset=utf-8').send('Failed to load the app shell.');
@@ -97,46 +134,61 @@ export function createApp({ seed = true } = {}) {
 
   app.use('/api', express.json({ limit: '128kb' }));
 
-  /* Static-asset serving with in-memory gzip + long cache headers.
-   * The SPA shell (index.html) stays no-cache. Versioned assets under
-   * /js, /css and /vendor/: `public, max-age=604800` + gzip (a ~3-7x wire
-   * saving on text clients, computed once at boot, not per request).
-   * Stale deployments are bounded by the 7-day max-age; bump the version
-   * query (?v=) on asset URLs when a breaking cache-bust is needed. */
-  const gzipCache = new Map(); // absolute path -> compressed Buffer
-  function gzipped(file) {
-    let buf = gzipCache.get(file);
-    if (!buf) {
-      buf = zlib.gzipSync(fs.readFileSync(file));
-      gzipCache.set(file, buf);
-    }
-    return buf;
+  /* Static-asset serving with in-memory gzip + ETag revalidation.
+   * Unhashed `/js`, `/css` and `/vendor` URLs change between deploys, and
+   * ES module imports cannot be cache-busted per file, so they use
+   * `no-cache` + strong ETag/304 instead of a long max-age (browsers keep
+   * the bytes and revalidate cheaply, never mixing old and new modules).
+   * Bytes + gzip are cached in memory per path and invalidated by size/mtime. */
+  const fileCache = new Map(); // absolute path -> { mtimeMs, size, body, gzip, etag, gzipEtag }
+  function loadFileAsset(file) {
+    const stat = fs.statSync(file);
+    const cached = fileCache.get(file);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached;
+    const body = fs.readFileSync(file);
+    const gzip = zlib.gzipSync(body);
+    const entry = {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      body,
+      gzip,
+      etag: etagFor(body),
+      gzipEtag: etagFor(gzip),
+    };
+    fileCache.set(file, entry);
+    return entry;
   }
-  const COMPRESSIBLE = new Set(['.html', '.css', '.js', '.mjs', '.json', '.svg', '.txt']);
-  function serveStaticFile(req, res, file, { immutable = false } = {}) {
+  function serveStaticFile(req, res, file, { cacheControl = 'no-cache' } = {}) {
+    let asset;
+    try {
+      asset = loadFileAsset(file);
+    } catch {
+      return false;
+    }
     const ext = path.extname(file).toLowerCase();
-    res.set('Cache-Control', immutable ? 'public, max-age=604800' : 'no-cache');
+    const compressible = COMPRESSIBLE.has(ext);
+    const useGzip = compressible && wantsGzip(req);
+    const etag = useGzip ? asset.gzipEtag : asset.etag;
+    res.set('Cache-Control', cacheControl);
+    if (compressible) res.set('Vary', 'Accept-Encoding');
+    res.set('ETag', etag);
+    if (etagMatches(req.headers['if-none-match'], etag)) {
+      res.status(304).end();
+      return true;
+    }
     if (ext === '.js' || ext === '.mjs') res.type('application/javascript');
     else if (ext === '.css') res.type('text/css');
-    const acceptsGzip = /(?:^|,)\s*gzip\s*(?:;|$)/.test(String(req.headers['accept-encoding'] || ''));
-    if (acceptsGzip && COMPRESSIBLE.has(ext) && fs.existsSync(file)) {
-      try {
-        const buf = gzipped(file);
-        res.set('Content-Encoding', 'gzip');
-        res.set('Vary', 'Accept-Encoding');
-        res.set('Content-Length', String(buf.length));
-        return res.end(req.method === 'HEAD' ? undefined : buf);
-      } catch {
-        /* fall through to sendFile */
-      }
-    }
-    return res.sendFile(file);
+    const body = useGzip ? asset.gzip : asset.body;
+    if (useGzip) res.set('Content-Encoding', 'gzip');
+    res.set('Content-Length', String(body.length));
+    res.end(req.method === 'HEAD' ? undefined : body);
+    return true;
   }
 
   const hlsFile = path.join(config.root, 'node_modules', 'hls.js', 'dist', 'hls.min.js');
   if (fs.existsSync(hlsFile)) {
-    app.get('/vendor/hls.min.js', (req, res) => {
-      serveStaticFile(req, res, hlsFile, { immutable: true });
+    app.get('/vendor/hls.min.js', (req, res, next) => {
+      if (!serveStaticFile(req, res, hlsFile, { cacheControl: 'no-cache' })) return next();
     });
   }
 
@@ -148,20 +200,32 @@ export function createApp({ seed = true } = {}) {
   /* Public dir: built (minified) assets win when present — `npm run build`
    * writes dist/public; otherwise readable sources serve. PUBLIC_DIR forces
    * a choice (tests pin it to `public` so a stale local build never leaks
-   * into the suite). The SPA shell's inline critical CSS is generated from
+   * into the suite). The SPA shell's inline full CSS is generated from
    * css/app.css on every request in dev (mtime-cached), pre-stamped at
    * build time in dist — either way app.css is the only CSS source. */
   const publicDir = resolvePublicDir();
 
-  // Versioned text assets get the gzip + long-cache treatment; everything
-  // else (index.html shell, favicon) keeps the default express.static
-  // behavior (etag, no-cache shell via the fallback below).
+  // Explicit `/index.html` must go through the shell stamping too, not raw express.static.
+  app.use((req, res, next) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+    if (req.path !== '/index.html') return next();
+    serveSpaShell(req, res, publicDir);
+  });
+
+  // JS/CSS modules: gzip + ETag/304 revalidation, no long max-age.
   app.use((req, res, next) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') return next();
     if (!req.path.startsWith('/js/') && !req.path.startsWith('/css/')) return next();
     const file = path.join(publicDir, req.path);
-    if (!file.startsWith(`${publicDir}/`) || !fs.existsSync(file)) return next();
-    return serveStaticFile(req, res, file, { immutable: true });
+    if (!file.startsWith(`${publicDir}${path.sep}`)) return next();
+    let stat;
+    try {
+      stat = fs.statSync(file);
+    } catch {
+      return next();
+    }
+    if (!stat.isFile()) return next();
+    if (!serveStaticFile(req, res, file, { cacheControl: 'no-cache' })) return next();
   });
   app.use(
     express.static(publicDir, {
@@ -169,8 +233,8 @@ export function createApp({ seed = true } = {}) {
       etag: true,
       setHeaders(res, filePath) {
         // Static images (favicon) are stable per deploy: cache a week.
-        // The HTML shell is served by the fallback below (generated inline
-        // critical CSS in dev; pre-stamped file in dist builds).
+        // The HTML shell is served by the fallback below (inlined full CSS
+        // generated in dev; pre-stamped file in dist builds).
         if (/\.(svg|png|jpg|jpeg|gif|webp|ico)$/i.test(filePath)) {
           res.set('Cache-Control', 'public, max-age=604800');
         }
@@ -183,7 +247,6 @@ export function createApp({ seed = true } = {}) {
     if (req.method !== 'GET' && req.method !== 'HEAD') return next();
     if (req.path.startsWith('/api/') || req.path === '/api') return next();
     if (path.extname(req.path)) return next();
-    res.set('Cache-Control', 'no-cache');
     serveSpaShell(req, res, publicDir);
   });
 
