@@ -310,7 +310,8 @@ test('rewriteManifest crossHost signs public off-site URIs, propagates the flag 
   const key = verifyProxyToken(tokenUrl(out[1]));
   assert.equal(key.u, 'https://keys.example.com/key.bin');
   assert.equal(key.x, true);
-  assert.equal(key.h.Referer, 'https://ref.example/');
+  // Cross-domain nested fetches must not leak host-scoped provider headers (L11).
+  assert.equal(key.h.Referer, undefined);
   const seg = verifyProxyToken(tokenUrl(out[3]));
   assert.equal(seg.u, 'https://cdn.other.example/video/seg-1.ts');
   assert.equal(seg.x, true);
@@ -400,7 +401,7 @@ test('proxy streams progressive video, passes Range/HEAD through, and forwards a
     assert.equal(ranged.headers.get('content-length'), '10');
     assert.equal(ranged.headers.get('content-range'), 'bytes 0-9/100');
     assert.equal(ranged.headers.get('accept-ranges'), 'bytes');
-    assert.equal(ranged.headers.get('cache-control'), 'public, max-age=3600');
+    assert.equal(ranged.headers.get('cache-control'), 'private, max-age=3600'); // token-gated bodies must not be publicly cached
     assert.equal(ranged.headers.get('access-control-allow-origin'), '*');
     assert.deepEqual([...ranged.buf], [...body]);
     assert.equal(calls[0].method, 'GET');

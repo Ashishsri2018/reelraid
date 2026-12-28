@@ -4,6 +4,16 @@ import { config } from './config.js';
 import { get, run } from './db.js';
 import { detectWaf, readBodyLimited } from './waf.js';
 
+// proxy.js imports DEFAULT_UA from here, so import lazily to avoid a cycle at module init.
+let fetchPublicFn = null;
+async function fetchPublicUrl(url, opts) {
+  if (!fetchPublicFn) {
+    const mod = await import('./proxy.js');
+    fetchPublicFn = mod.fetchPublic;
+  }
+  return fetchPublicFn(url, opts);
+}
+
 export const DEFAULT_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
@@ -12,10 +22,13 @@ const BROWSER_VIDEO = new Set(['h264', 'vp8', 'vp9', 'av1']);
 const BROWSER_AUDIO = new Set(['aac', 'mp3', 'opus', 'vorbis', 'flac']);
 const DIRECT_EXTENSIONS = new Set(['.mp4', '.m4v', '.mov', '.webm']);
 
+const FFPROBE_PROBE_TTL_MS = 5 * 60 * 1000;
 let ffprobeProbe = null;
+let ffprobeProbedAt = 0;
 
 export function ffprobeAvailable() {
-  if (!ffprobeProbe) {
+  if (!ffprobeProbe || Date.now() - ffprobeProbedAt > FFPROBE_PROBE_TTL_MS) {
+    ffprobeProbedAt = Date.now();
     ffprobeProbe = new Promise((resolve) => {
       execFile(config.ffprobePath, ['-version'], { timeout: 5000 }, (err) => resolve(!err));
     });
@@ -49,20 +62,24 @@ async function probeCodecs(url, headers) {
   } catch {
     return { available: true, ok: false, detail: 'ffprobe returned unreadable output' };
   }
-  const video = streams.find((s) => s.codec_type === 'video');
-  const audio = streams.find((s) => s.codec_type === 'audio');
-  if (!video) return { available: true, ok: false, detail: 'no video stream found' };
-  if (!BROWSER_VIDEO.has(video.codec_name)) {
-    return { available: true, ok: false, detail: `video codec "${video.codec_name}" is not browser-playable` };
+  const videos = streams.filter((s) => s.codec_type === 'video');
+  const audios = streams.filter((s) => s.codec_type === 'audio');
+  if (!videos.length) return { available: true, ok: false, detail: 'no video stream found' };
+  for (const v of videos) {
+    if (!BROWSER_VIDEO.has(v.codec_name)) {
+      return { available: true, ok: false, detail: `video codec "${v.codec_name}" is not browser-playable` };
+    }
   }
-  if (audio && !BROWSER_AUDIO.has(audio.codec_name)) {
-    return { available: true, ok: false, detail: `audio codec "${audio.codec_name}" is not browser-playable` };
+  for (const a of audios) {
+    if (!BROWSER_AUDIO.has(a.codec_name)) {
+      return { available: true, ok: false, detail: `audio codec "${a.codec_name}" is not browser-playable` };
+    }
   }
   return {
     available: true,
     ok: true,
-    video: video.codec_name,
-    audio: audio?.codec_name || null,
+    video: videos[0].codec_name,
+    audio: audios[0]?.codec_name || null,
   };
 }
 
@@ -113,6 +130,25 @@ export async function checkStream(url, headers = {}, { useCache = true } = {}) {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     return { ok: false, kind: null, detail: 'Only http(s) streams are supported' };
   }
+  // SSRF guard (H1): literal private/loopback targets are refused before any fetch,
+  // unless the operator explicitly enabled loopback probing for local dev/tests.
+  // Hostname targets are validated + pinned inside fetchPublicUrl per hop.
+  {
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    const isIpLiteral = /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':');
+    const isLoopback = host === 'localhost' || host === '::1' || /^127\./.test(host);
+    if ((isIpLiteral || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal'))
+      && !(process.env.REELRAID_ALLOW_PRIVATE_FETCH === '1' && isLoopback)) {
+      try {
+        const { isBlockedAddress } = await import('./proxy.js');
+        if (isIpLiteral ? isBlockedAddress(host) : true) {
+          return { ok: false, kind: null, detail: 'Refusing to probe a private or loopback address.' };
+        }
+      } catch {
+        /* proxy module unavailable: fetchPublicUrl still guards per hop */
+      }
+    }
+  }
 
   const key = cacheKey(url, headers);
   if (useCache) {
@@ -140,9 +176,8 @@ async function performCheck(parsed, headers) {
 
   let res;
   try {
-    res = await fetch(parsed.href, {
+    res = await fetchPublicUrl(parsed.href, {
       headers: { ...reqHeaders, Range: 'bytes=0-65535' },
-      redirect: 'follow',
       signal: AbortSignal.timeout(15000),
     });
   } catch (err) {
@@ -198,9 +233,8 @@ async function performCheck(parsed, headers) {
 async function checkManifest(url, reqHeaders) {
   let res;
   try {
-    res = await fetch(url, {
+    res = await fetchPublicUrl(url, {
       headers: { ...reqHeaders, Accept: '*/*' },
-      redirect: 'follow',
       signal: AbortSignal.timeout(15000),
     });
   } catch (err) {
@@ -211,7 +245,14 @@ async function checkManifest(url, reqHeaders) {
     const waf = detectWaf(res.status, res.headers, raw);
     return { ok: false, kind: 'hls', detail: waf ? `Manifest blocked by ${waf.label} (HTTP ${res.status})` : `Manifest responded ${res.status}` };
   }
-  const text = (await res.text()).slice(0, 262144);
+  let text;
+  try {
+    // Bounded read (M3/M4): never buffer past 256 KiB, and never throw out of the check.
+    const rawBuf = await readBodyLimited(res, 262144, { returnBuffer: true });
+    text = Buffer.isBuffer(rawBuf) ? rawBuf.toString('utf8') : String(rawBuf || '');
+  } catch (err) {
+    return { ok: false, kind: 'hls', detail: `Unreachable: ${err?.name === 'TimeoutError' ? 'timed out' : err.message || 'stream read failed'}` };
+  }
   if (!text.trimStart().startsWith('#EXTM3U')) {
     const waf = detectWaf(res.status, res.headers, text.slice(0, 32768));
     if (waf) return { ok: false, kind: 'hls', detail: `Manifest returned a ${waf.label} page, not an HLS manifest` };

@@ -6,6 +6,54 @@ import { config } from './config.js';
 import { signProxyToken, verifyProxyToken } from './auth.js';
 import { DEFAULT_UA } from './streamcheck.js';
 
+// undici is only needed to pin the validated DNS answer into the connection (H2). Its
+// pinned `lookup` receives the exact addresses `resolvePublic` validated, so a rebinding
+// hostname cannot serve "public" to the check and "private" to the connect. Imported
+// dynamically so a missing/broken install degrades to the pre-fix behaviour (check, then
+// fetch) instead of taking the server down at startup.
+let undiciAgentCtor = null;
+let undiciAgentPromise = null;
+export function loadUndiciAgent() {
+  if (undiciAgentCtor) return Promise.resolve(undiciAgentCtor);
+  if (!undiciAgentPromise) {
+    undiciAgentPromise = import('undici')
+      .then((mod) => {
+        undiciAgentCtor = mod.Agent;
+        return undiciAgentCtor;
+      })
+      .catch(() => null);
+  }
+  return undiciAgentPromise;
+}
+
+// One dispatcher per validated hostname set; keyed by the sorted address list so a
+// re-resolution never silently reuses a stale pin for a changed answer.
+const pinnedAgents = new Map();
+export async function pinnedDispatcherFor(addresses) {
+  const Agent = await loadUndiciAgent();
+  if (!Agent) return undefined;
+  const list = (addresses || []).filter((a) => a && net.isIP(a));
+  if (!list.length) return undefined;
+  const key = [...list].sort().join(',');
+  let agent = pinnedAgents.get(key);
+  if (!agent) {
+    // undici calls lookup with { all: true } on current Node; handle both shapes.
+    const lookup = (_hostname, options, callback) => {
+      const wantsAll = options && options.all === true;
+      if (wantsAll) {
+        callback(null, list.map((address) => ({ address, family: net.isIPv6(address) ? 6 : 4 })));
+      } else {
+        const first = list[0];
+        callback(null, first, net.isIPv6(first) ? 6 : 4);
+      }
+    };
+    agent = new Agent({ connect: { lookup } });
+    if (pinnedAgents.size > 64) pinnedAgents.clear();
+    pinnedAgents.set(key, agent);
+  }
+  return agent;
+}
+
 /* ------------------------------------------------------------------ */
 /* Bounded byte cache: HLS segments/small files and MP4 tail windows   */
 /* ------------------------------------------------------------------ */
@@ -121,7 +169,7 @@ function sendCachedSegment(req, res, entry) {
   res.set({
     'Content-Type': entry.contentType,
     'Content-Length': String(entry.buf.length),
-    'Cache-Control': 'public, max-age=3600',
+    'Cache-Control': 'private, max-age=3600',
     'Accept-Ranges': 'bytes',
     'Access-Control-Allow-Origin': '*',
   });
@@ -258,25 +306,38 @@ function expandIpv6(ip) {
 function isBlockedIpv6(ip) {
   const g = expandIpv6(ip);
   if (!g) return true;
+  const v4Of = () => `${g[6] >> 8}.${g[6] & 255}.${g[7] >> 8}.${g[7] & 255}`;
   const allZeroPrefix = g.slice(0, 5).every((x) => x === 0);
   if (allZeroPrefix && g[5] === 0) {
     // ::, ::1, and IPv4-compatible ::a.b.c.d
     if (g[6] === 0 && g[7] <= 1) return true;
-    return isBlockedIpv4(`${g[6] >> 8}.${g[6] & 255}.${g[7] >> 8}.${g[7] & 255}`);
+    return isBlockedIpv4(v4Of());
   }
   if (allZeroPrefix && g[5] === 0xffff) {
     // IPv4-mapped ::ffff:a.b.c.d
-    return isBlockedIpv4(`${g[6] >> 8}.${g[6] & 255}.${g[7] >> 8}.${g[7] & 255}`);
+    return isBlockedIpv4(v4Of());
   }
-  if (g[0] === 0x64 && g[1] === 0xff9b) {
-    // NAT64 64:ff9b::/96
-    return isBlockedIpv4(`${g[6] >> 8}.${g[6] & 255}.${g[7] >> 8}.${g[7] & 255}`);
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) {
+    // IPv4-translated ::ffff:0:a.b.c.d — same embedded-v4 treatment as mapped.
+    return isBlockedIpv4(v4Of());
+  }
+  if (g[0] === 0x64 && g[1] === 0xff9b && g.slice(2, 6).every((x) => x === 0)) {
+    // NAT64 well-known prefix 64:ff9b::/96
+    return isBlockedIpv4(v4Of());
   }
   if ((g[0] & 0xfe00) === 0xfc00) return true; // unique local fc00::/7
   if ((g[0] & 0xffc0) === 0xfe80) return true; // link-local fe80::/10
   if ((g[0] & 0xff00) === 0xff00) return true; // multicast ff00::/8
+  if ((g[0] & 0xffc0) === 0xfec0) return true; // deprecated site-local fec0::/10
   if (g[0] === 0x2001 && g[1] === 0x0db8) return true; // documentation
   if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true; // discard-only 100::/64
+  if (g[0] === 0x2001 && g[1] === 0x0002) return true; // benchmarking 2001:2::/48
+  if (g[0] === 0x2001 && (g[1] & 0xfff0) === 0x0010) return true; // ORCHIDv1 2001:10::/28
+  if (g[0] === 0x2001 && (g[1] & 0xfff0) === 0x0020) return true; // ORCHIDv2 2001:20::/28
+  if (g[0] === 0x2001 && g[1] === 0x0000) return true; // Teredo 2001::/32 (embeds an IPv4)
+  if (g[0] === 0x2002) return true; // 6to4 2002::/16 (embeds an IPv4)
+  if (g[0] === 0x3fff && (g[1] & 0xfff0) === 0x0000) return true; // documentation 3fff::/20
+  if (g[0] === 0x5f00) return true; // SRv6 SIDs 5f00::/16
   return false;
 }
 
@@ -288,7 +349,8 @@ export function isBlockedAddress(address) {
 
 const dnsCache = new Map();
 
-async function resolvePublic(hostname) {
+/** Resolves and validates a hostname; returns the validated address list for pinning. */
+export async function resolvePublic(hostname) {
   // WHATWG URL keeps the brackets on IPv6 literals (e.g. "[::1]"); net.isIP needs them stripped.
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
   if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
@@ -296,7 +358,7 @@ async function resolvePublic(hostname) {
   }
   if (net.isIP(host)) {
     if (isBlockedAddress(host)) throw new ProxyError(403, 'Refusing to fetch a private or loopback address.');
-    return;
+    return [host];
   }
   const cached = dnsCache.get(host);
   let addresses;
@@ -316,6 +378,7 @@ async function resolvePublic(hostname) {
   for (const addr of addresses) {
     if (isBlockedAddress(addr)) throw new ProxyError(403, 'Refusing to fetch a private or loopback address.');
   }
+  return addresses;
 }
 
 export class ProxyError extends Error {
@@ -336,8 +399,114 @@ export async function assertPublicUrl(rawUrl) {
     throw new ProxyError(400, 'Only http(s) URLs can be proxied.');
   }
   if (u.username || u.password) throw new ProxyError(400, 'Credentials in upstream URLs are not allowed.');
-  await resolvePublic(u.hostname);
+  u.addresses = await resolvePublic(u.hostname);
   return u;
+}
+
+/**
+ * Shared guarded fetch for probes/checks (H1): validates the start URL and every
+ * redirect hop against the same SSRF guard as the proxy, pins validated DNS, and
+ * follows redirects manually (bounded) so `res.url` is a validated URL.
+ * Returns a Response-like object via the global fetch (honors `{dispatcher}`).
+ */
+// Test/dev loopback carve-out: when the operator explicitly allows it AND the target is a
+// literal loopback address, skip the public-address validation/pinning. Production never
+// sets this (default off); the proxy handler itself NEVER uses the carve-out — only the
+// probe/check fetches, against URLs the tests point at a local mock server.
+const allowPrivateFetch = () => process.env.REELRAID_ALLOW_PRIVATE_FETCH === '1';
+
+function isLoopbackLiteral(hostname) {
+  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (h === 'localhost' || h === '::1') return true;
+  const m = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  return Boolean(m);
+}
+
+export async function fetchPublic(startUrl, { method = 'GET', headers = {}, signal, maxRedirects = 5 } = {}) {
+  let current = startUrl;
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    let validated = null;
+    let dispatcher;
+    let probeHost;
+    try {
+      probeHost = new URL(current).hostname;
+    } catch {
+      probeHost = '';
+    }
+    if (allowPrivateFetch() && isLoopbackLiteral(probeHost)) {
+      // Deliberately unguarded: local mock/dev target only (see note above).
+    } else {
+      validated = await assertPublicUrl(current);
+      dispatcher = await pinnedDispatcherFor(validated.addresses);
+    }
+    const res = await fetch(current, {
+      method,
+      headers,
+      redirect: 'manual',
+      signal,
+      ...(dispatcher ? { dispatcher } : {}),
+    });
+    if (!REDIRECT_STATUSES.has(res.status)) return res;
+    const location = res.headers.get('location');
+    res.body?.cancel?.().catch(() => {});
+    if (!location) {
+      const err = new Error('Upstream redirect had no Location header.');
+      err.code = 'bad_redirect';
+      throw err;
+    }
+    if (hop === maxRedirects) {
+      const err = new Error('Too many upstream redirects.');
+      err.code = 'too_many_redirects';
+      throw err;
+    }
+    current = new URL(location, current).href;
+  }
+  const err = new Error('Too many upstream redirects.');
+  err.code = 'too_many_redirects';
+  throw err;
+}
+
+/** Reads a Response body up to `maxBytes`; throws `too_large` past the cap. Client aborts propagate. */
+export async function readBodyCapped(res, maxBytes) {
+  const chunks = [];
+  let total = 0;
+  const body = res?.body;
+  if (body && typeof body.getReader === 'function') {
+    const reader = body.getReader();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength ?? value.length ?? 0;
+        if (total > maxBytes) {
+          try {
+            await reader.cancel();
+          } catch {
+            /* closed */
+          }
+          const err = new Error('Response body too large.');
+          err.code = 'too_large';
+          throw err;
+        }
+        chunks.push(Buffer.isBuffer(value) ? value : Buffer.from(value));
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        /* released */
+      }
+    }
+    return Buffer.concat(chunks, total);
+  }
+  const buf = Buffer.from(await res.text());
+  if (buf.length > maxBytes) {
+    const err = new Error('Response body too large.');
+    err.code = 'too_large';
+    throw err;
+  }
+  return buf;
 }
 
 /* ------------------------------------------------------------------ */
@@ -349,23 +518,62 @@ function coarseDomain(host) {
   return parts.length <= 2 ? host : parts.slice(-2).join('.');
 }
 
+const MULTI_LABEL_SUFFIXES = new Set([
+  'ac.uk', 'co.uk', 'gov.uk', 'me.uk', 'net.uk', 'org.uk', 'police.uk', 'sch.uk',
+  'asn.au', 'com.au', 'edu.au', 'gov.au', 'id.au', 'net.au', 'org.au',
+  'br.com', 'cn.com', 'co.br', 'com.br', 'dev.br', 'eco.br', 'emp.br', 'eng.br',
+  'ind.br', 'net.br', 'org.br', 'pro.br', 'com.cn', 'net.cn', 'org.cn', 'gov.cn',
+  'edu.cn', 'ac.cn', 'co.in', 'com.in', 'co.jp', 'com.tw', 'co.kr', 'co.nz',
+  'com.sg', 'com.hk', 'co.za', 'com.mx', 'com.ar', 'com.pl', 'co.il', 'com.tr',
+  'github.io', 'gitlab.io', 'herokuapp.com', 'workers.dev', 'pages.dev',
+  'amazonaws.com', 's3.amazonaws.com', 'cloudfront.net', 'azurewebsites.net',
+  'blob.core.windows.net', 'firebaseapp.com', 'web.app', 'vercel.app',
+  'netlify.app', 'fly.dev', 'onrender.com', 'railway.app', 'deno.net',
+  'archive.org', 'web.archive.org',
+]);
+
+/** Registrable-domain approximation: last 2 labels, or last 3 under a known multi-label suffix. */
+function registrableDomain(host) {
+  const h = String(host || '').replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
+  if (net.isIP(h)) return h;
+  const parts = h.split('.').filter(Boolean);
+  if (parts.length <= 2) return h;
+  const last2 = parts.slice(-2).join('.');
+  if (MULTI_LABEL_SUFFIXES.has(last2) && parts.length > 3) return parts.slice(-3).join('.');
+  return last2;
+}
+
 function nestedHostAllowed(targetHost, parentHost) {
-  const t = targetHost.toLowerCase().replace(/\.$/, '');
-  const p = parentHost.toLowerCase().replace(/\.$/, '');
+  const t = targetHost.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  const p = parentHost.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (net.isIP(t) || net.isIP(p)) return t === p;
   if (t === p) return true;
   if (t.endsWith(`.${p}`) || p.endsWith(`.${t}`)) return true;
-  // Two-label suffix match covers CDN subdomains (e.g. archive.org → dn600.us.archive.org).
-  if (coarseDomain(t) === coarseDomain(p)) return true;
+  if (registrableDomain(t) === registrableDomain(p)) return true;
   return config.proxyAllowHosts.some((allowed) => t === allowed || t.endsWith(`.${allowed}`));
 }
 
 function rejectLiteralPrivateHost(hostname) {
-  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
   if (net.isIP(h) && isBlockedAddress(h)) return true;
   return h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal');
 }
 
-function rewriteNestedUri(ref, baseUrl, providerHeaders, { crossHost = false } = {}) {
+/** Headers that must never follow a redirect/nested fetch to a different host. */
+const HOST_SCOPED_HEADERS = new Set(['referer', 'origin']);
+
+export function headersForHost(providerHeaders, fromHost, toHost) {
+  const out = { ...(providerHeaders || {}) };
+  const norm = (h) => String(h || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (norm(fromHost) !== norm(toHost)) {
+    for (const key of Object.keys(out)) {
+      if (HOST_SCOPED_HEADERS.has(key.toLowerCase())) delete out[key];
+    }
+  }
+  return out;
+}
+
+function rewriteNestedUri(ref, baseUrl, providerHeaders, { crossHost = false, parentExp = null } = {}) {
   if (!ref || /^(data|blob|skd):/i.test(ref)) return null;
   let abs;
   try {
@@ -376,8 +584,24 @@ function rewriteNestedUri(ref, baseUrl, providerHeaders, { crossHost = false } =
   if (abs.protocol !== 'http:' && abs.protocol !== 'https:') return null;
   if (abs.username || abs.password) return null;
   if (rejectLiteralPrivateHost(abs.hostname)) return null;
-  if (!crossHost && !nestedHostAllowed(abs.hostname, new URL(baseUrl).hostname)) return null;
-  const token = signProxyToken(abs.href, providerHeaders, config.proxyTokenTtlMs, { crossHost });
+  let parentHost = '';
+  try {
+    parentHost = new URL(baseUrl).hostname;
+  } catch {
+    return null;
+  }
+  if (!crossHost && !nestedHostAllowed(abs.hostname, parentHost)) return null;
+  // Hop-scoping (L11): Referer/Origin follow the request to nested hosts on the same
+  // registrable domain (CDN key/segment CDNs need the provider Referer), but are
+  // dropped when the nested URI crosses to a different registrable domain.
+  const sameRegistrable = registrableDomain(abs.hostname) === registrableDomain(parentHost);
+  const scoped = sameRegistrable ? { ...(providerHeaders || {}) } : headersForHost(providerHeaders, parentHost, abs.hostname);
+  // Nested tokens must not outlive (or renew) the parent token's TTL.
+  const now = Date.now();
+  let ttlMs = config.proxyTokenTtlMs;
+  if (Number.isFinite(parentExp)) ttlMs = Math.min(ttlMs, parentExp - now);
+  if (ttlMs <= 0) return null;
+  const token = signProxyToken(abs.href, scoped, ttlMs, { crossHost });
   return `/api/proxy?t=${token}`;
 }
 
@@ -388,6 +612,7 @@ function rewriteNestedUri(ref, baseUrl, providerHeaders, { crossHost = false } =
  */
 export function rewriteManifest(text, baseUrl, providerHeaders = {}, options = {}) {
   const crossHost = options?.crossHost === true;
+  const parentExp = Number.isFinite(options?.parentExp) ? options.parentExp : null;
   const lines = text.split(/\r?\n/);
   const out = [];
   for (const line of lines) {
@@ -399,12 +624,12 @@ export function rewriteManifest(text, baseUrl, providerHeaders = {}, options = {
     if (trimmed.startsWith('#')) {
       out.push(
         line.replace(/URI="([^"]+)"/g, (whole, uri) => {
-          const next = rewriteNestedUri(uri, baseUrl, providerHeaders, { crossHost });
+          const next = rewriteNestedUri(uri, baseUrl, providerHeaders, { crossHost, parentExp });
           return next ? `URI="${next}"` : whole;
         }),
       );
     } else {
-      out.push(rewriteNestedUri(trimmed, baseUrl, providerHeaders, { crossHost }) || trimmed);
+      out.push(rewriteNestedUri(trimmed, baseUrl, providerHeaders, { crossHost, parentExp }) || trimmed);
     }
   }
   return out.join('\n');
@@ -421,7 +646,12 @@ export async function fetchUpstream(startUrl, { method, range, providerHeaders, 
   const maxHops = 5;
 
   for (let hop = 0; hop <= maxHops; hop++) {
-    await assertPublicUrl(current);
+    const validated = await assertPublicUrl(current);
+    // Provider headers are forwarded on every hop: known-page resolution (e.g.
+    // PenguPlay -> R2) requires the page Referer at the final CDN hop, and the
+    // headers are allowlist-sanitized (no Authorization). Manifest-embedded
+    // cross-domain hops are scoped at signing time in rewriteNestedUri instead.
+    const hopHeaders = { ...(providerHeaders || {}) };
 
     const controller = new AbortController();
     let abortReason = 'client closed';
@@ -435,6 +665,7 @@ export async function fetchUpstream(startUrl, { method, range, providerHeaders, 
 
     let upstream;
     try {
+      const dispatcher = await pinnedDispatcherFor(validated.addresses);
       upstream = await fetch(current, {
         method: method === 'HEAD' ? 'HEAD' : 'GET',
         headers: {
@@ -443,10 +674,11 @@ export async function fetchUpstream(startUrl, { method, range, providerHeaders, 
           'Accept-Language': 'en-US,en;q=0.9',
           'Accept-Encoding': 'identity',
           ...(range ? { Range: range } : {}),
-          ...providerHeaders,
+          ...hopHeaders,
         },
         redirect: 'manual',
         signal: controller.signal,
+        ...(dispatcher ? { dispatcher } : {}),
       });
     } catch (err) {
       clearTimeout(timer);
@@ -531,7 +763,7 @@ export async function proxyHandler(req, res) {
         'Content-Type': tail.contentType,
         'Content-Length': String(slice.length),
         'Content-Range': `bytes ${rangeStart}-${tail.end}/${tail.total}`,
-        'Cache-Control': 'public, max-age=3600',
+        'Cache-Control': 'private, max-age=3600',
         'Accept-Ranges': 'bytes',
         'Access-Control-Allow-Origin': '*',
       });
@@ -565,20 +797,25 @@ export async function proxyHandler(req, res) {
         upstream.body?.cancel().catch(() => {});
         return res.status(502).json({ error: { code: 'manifest_too_large', message: 'HLS manifest is unreasonably large.' } });
       }
-      let text = '';
+      let buf;
       try {
         if (ct.startsWith('video/')) {
           upstream.body?.cancel().catch(() => {});
           return res.status(502).json({ error: { code: 'not_hls', message: 'Expected an HLS manifest but got video data.' } });
         }
-        text = await upstream.text();
-      } catch {
+        buf = await readBodyCapped(upstream, 4 * 1024 * 1024);
+      } catch (err) {
+        if (err?.code === 'too_large') {
+          return res.status(502).json({ error: { code: 'manifest_too_large', message: 'HLS manifest is unreasonably large.' } });
+        }
+        if (clientAbort.signal.aborted) return undefined;
         return res.status(502).json({ error: { code: 'upstream_error', message: 'Failed to read HLS manifest.' } });
       }
-      if (text.length > 4 * 1024 * 1024 || !text.trimStart().startsWith('#EXTM3U')) {
+      const text = buf.toString('utf8');
+      if (!text.trimStart().startsWith('#EXTM3U')) {
         return res.status(502).json({ error: { code: 'not_hls', message: 'Upstream did not return a valid HLS manifest.' } });
       }
-      const rewritten = rewriteManifest(text, finalUrl, payload.h, { crossHost: payload.x === true });
+      const rewritten = rewriteManifest(text, finalUrl, payload.h, { crossHost: payload.x === true, parentExp: payload.exp });
       res.status(200);
       res.set({
         'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
@@ -593,7 +830,7 @@ export async function proxyHandler(req, res) {
     const contentType = upstreamType.startsWith('video/') ? upstreamType : guessContentType(new URL(finalUrl).pathname);
     const headers = {
       'Content-Type': contentType,
-      'Cache-Control': 'public, max-age=3600',
+      'Cache-Control': 'private, max-age=3600',
       'Accept-Ranges': 'bytes',
       'Access-Control-Allow-Origin': '*',
     };

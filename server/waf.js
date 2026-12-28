@@ -19,8 +19,8 @@ export const PROBE_UA =
 const MAX_BODY_BYTES = 65536;
 const inFlight = new Map();
 
-export function readBodyLimited(res, maxBytes = MAX_BODY_BYTES) {
-  if (!res.body) return Promise.resolve('');
+export function readBodyLimited(res, maxBytes = MAX_BODY_BYTES, { returnBuffer = false } = {}) {
+  if (!res.body) return Promise.resolve(returnBuffer ? Buffer.alloc(0) : '');
   const reader = res.body.getReader();
   const chunks = [];
   let total = 0;
@@ -48,7 +48,8 @@ export function readBodyLimited(res, maxBytes = MAX_BODY_BYTES) {
         /* already released */
       }
     }
-    return Buffer.concat(chunks).toString('utf8');
+    const buf = Buffer.concat(chunks);
+    return returnBuffer ? buf : buf.toString('utf8');
   })();
 }
 
@@ -332,20 +333,32 @@ function failedProbe(detail) {
   };
 }
 
+let fetchPublicFn = null;
+async function fetchPublicUrl(url, opts) {
+  if (!fetchPublicFn) {
+    const mod = await import('./proxy.js');
+    fetchPublicFn = mod.fetchPublic;
+  }
+  return fetchPublicFn(url, opts);
+}
+
 async function runProbe(parsed, headers = {}) {
   let res;
   try {
-    res = await fetch(parsed.href, {
+    // Guarded fetch (H1): validates start URL + every redirect hop, pins DNS.
+    res = await fetchPublicUrl(parsed.href, {
       headers: {
         'User-Agent': PROBE_UA,
         Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         'Accept-Language': 'en-US,en;q=0.9',
         ...headers,
       },
-      redirect: 'follow',
       signal: AbortSignal.timeout(config.embedProbeTimeoutMs),
     });
   } catch (err) {
+    if (err?.name === 'ProxyError' || err?.status === 403 || err?.status === 400) {
+      return failedProbe('Probe refused: private or invalid upstream.');
+    }
     const timedOut = err?.name === 'TimeoutError' || err?.name === 'AbortError';
     return failedProbe(timedOut ? 'Probe timed out' : `Probe failed: ${err?.message || 'network error'}`);
   }

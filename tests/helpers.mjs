@@ -38,6 +38,7 @@ export async function startTestServer(overrides = {}) {
     SECRET: 'test-secret',
     SEED_DEMO: 'true',
     PROXY_ALLOW_HOSTS: '',
+    REELRAID_ALLOW_PRIVATE_FETCH: '1',
     ...overrides,
   };
   const child = spawn(process.execPath, ['--no-warnings', 'server/index.js'], {

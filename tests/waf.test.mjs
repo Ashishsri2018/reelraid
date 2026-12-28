@@ -12,6 +12,7 @@ process.env.TMDB_API_KEY = '';
 process.env.TMDB_READ_TOKEN = '';
 process.env.ADMIN_TOKEN = 'test-admin-token';
 process.env.SECRET = 'test-secret';
+process.env.REELRAID_ALLOW_PRIVATE_FETCH = '1'; // probe tests target a local mock server
 process.env.EMBED_PROBE_TIMEOUT_MS = '700';
 
 const waf = await import('../server/waf.js');
