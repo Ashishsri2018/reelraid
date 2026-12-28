@@ -1,7 +1,7 @@
 import express from 'express';
 import { config, tmdbConfigured } from '../config.js';
 import { checkAdminToken, requireAdmin } from '../auth.js';
-import { get, getMeta } from '../db.js';
+import { get } from '../db.js';
 import * as catalog from '../catalog.js';
 import {
   deleteProvider,
@@ -67,7 +67,7 @@ adminApi.get('/overview', async (_req, res) => {
   const reports = get('SELECT COUNT(*) AS n FROM reports WHERE resolved = 0').n;
   const watchlist = get('SELECT COUNT(*) AS n FROM watchlist').n;
   const progress = get('SELECT COUNT(*) AS n FROM progress').n;
-  const synced = getMeta('collections_synced_at');
+  const syncedAt = catalog.collectionsSyncedAt();
   res.json({
     siteName: config.siteName,
     version: config.version,
@@ -84,7 +84,7 @@ adminApi.get('/overview', async (_req, res) => {
     reportsOpen: reports,
     watchlistEntries: watchlist,
     progressEntries: progress,
-    collectionsSyncedAt: synced?.updatedAt || null,
+    collectionsSyncedAt: syncedAt,
     memory: getMemoryStats(),
   });
 });

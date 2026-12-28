@@ -113,6 +113,7 @@ export const config = {
   tmdbKey: (env.TMDB_API_KEY || '').trim(),
   tmdbToken: (env.TMDB_READ_TOKEN || '').trim(),
   tmdbTimeoutMs: positiveInt(env.TMDB_TIMEOUT_MS, 15000, 100, 120000),
+  tmdbApiBase: (env.TMDB_API_BASE || 'https://api.themoviedb.org/3').replace(/\/+$/, ''),
   tmdbImageBase: (env.TMDB_IMAGE_BASE || 'https://image.tmdb.org/t/p').replace(/\/+$/, ''),
   collectionsTtlMs: hours(env.COLLECTIONS_TTL_HOURS, 6),
   detailTtlMs: hours(env.DETAIL_TTL_HOURS, 24 * 7),

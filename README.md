@@ -1,6 +1,6 @@
 # Reelraid
 
-A self-hosted movie & series streaming site: browse, search, title pages with seasons and episodes, a player that handles MP4 and HLS, a per-browser watchlist, continue-watching progress, problem reports, and a token-protected admin panel.
+A self-hosted movie, series & anime streaming site: browse, search, title pages with seasons and episodes, a player that handles MP4 and HLS, a per-browser watchlist, continue-watching progress, problem reports, and a token-protected admin panel.
 
 > **Disclaimer:** Reelraid is a browser interface only. It stores no master copies of any media and owns none of the content it can play. Embeds and consented direct plays load browser→provider at playback time; proxied plays relay bytes through the server transiently (with a short-lived in-memory cache) — Reelraid does not keep a library of its own. Metadata/artwork comes from TMDB or the providers you configure. All trademarks, artwork, and media belong to their respective owners. Reelraid is not affiliated with TMDB, Stremio, or any provider it can point to. Operators are responsible for only configuring providers and addons they are permitted to use, and for complying with applicable laws in their jurisdiction.
 
@@ -22,7 +22,7 @@ npm start
 
 Open `http://localhost:8080`. The first start creates `data/reelraid.db`, a signing key at `data/secret.key`, and an admin token at `data/admin-token.txt` (also printed in the console). The admin panel lives at `/admin`.
 
-With no TMDB key, the home page shows the bundled demo library. Put `TMDB_API_KEY=...` (or `TMDB_READ_TOKEN=...`) in `.env` to turn on live metadata, trending/popular/top-rated rows, search against TMDB, and admin import.
+With no TMDB key, the home page shows the bundled demo library. Put `TMDB_API_KEY=...` (or `TMDB_READ_TOKEN=...`) in `.env` to turn on live metadata, lazy TMDB collections for Movies, Series and Anime, search against TMDB, and admin import. Collections sync only when a section is opened, not when Home loads.
 
 Other scripts:
 
@@ -34,7 +34,7 @@ npm test        # run the test suite (node:test, isolated temp DATA_DIR per suit
 
 ## Features
 
-- **Catalog**: movies and series only. Home page with a billboard, rows (Continue Watching, TMDB collections when configured, the demo library always), browse with type/genre/sort/search filters, pagination, detail pages with seasons/episodes, similar titles, generated SVG poster/backdrop art for titles without images.
+- **Catalog**: Movies, Series and Anime sections. TMDB collections lazy-load per section the first time it is opened (Home renders only cached rows); Anime is a curated view over ordinary movie/series rows from TMDB's Animation + Japanese-language discover queries. Home page with a billboard, rows (Continue Watching, cached TMDB collections when configured, the demo library always), browse with type/genre/sort filters, pagination, detail pages with seasons/episodes, similar titles, generated SVG poster/backdrop art for titles without images.
 - **Player**: one `<video>` element for progressive MP4/WebM/MKV and HLS. HLS is played natively on Safari/iOS and through the locally served `hls.js` everywhere else. Source dropdown ordered by viewer preferences, favorite-provider star, quality/source/language badges, resume prompt, "Start over", next-episode for series, explicit error overlay when nothing plays, consent-gated direct playback for sources that need no upstream headers (**Play direct** / **Use proxy** prompt, remembered per tab, same-source proxy fallback on failure), automatic failover to the next untried direct source (toggleable), a 20 s no-progress stall watchdog and HLS repeated-segment-error cutoff, in-player **Captions** and **Quality** menus (HLS/native subtitle tracks; HLS levels or alternative source qualities), pause only through playback controls (a single click on the video never pauses), double-click fullscreen, tab-return auto-resume, current-source restore on browser reload, bounded browser-side fetch retry for Stremio addons, and OS media controls (MediaSession metadata, play/pause/seek/prev/next handlers, position state for direct sources).
 - **Viewer settings**: header **Settings** dialog persisted in `localStorage` (`rr_prefs_v1`) — stream language, subtitle language, preferred resolution, favorite providers, auto-switch on failure, and Stremio addons. Sources are stable-ranked favorites first, then language, resolution and subtitle matches; unmatched preferences keep server order and show fallback notes on the watch page. Favorites load first and are saved with the rest of the preferences.
 - **Stremio addons (per browser, off by default)**: add Stremio addons by manifest URL in Settings for extra home catalogs and playable source links. A master switch plus a per-addon switch control everything; both default off and new addons start disabled. Manifests, catalogs and stream payloads are fetched directly from the browser with plain CORS `GET` requests — the server never fetches an addon JSON URL. When any catalog addon is active it takes over the home page, hiding the default billboard and rows until it is turned off; the default home returns automatically. HTTPS HLS/MP4/WebM/MKV links are listed, and known file/redirect pages (PenguPlay, PixelDrain, HubCloud/HubDrive) are resolved server-side by `POST /api/stremio/proxy` into signed `/api/proxy` URLs with the stream's proxy headers (responses whose sanitized headers are empty also include `directUrl`, which the browser validates and passes to the player's consent gate); torrents, external links and unsupported containers are ignored. Link fetches and preparation run in parallel with a configurable source timeout (5–180 s, default 60 s) that stays active through resolution, feed the player incrementally, and each source addon appears as its own card with its own source menu and favorite star, separate from the local/embed dropdown but still ranked and failed over with every other source. The player fails a stalled source after 20 s without playback progress and cuts over on repeated non-fatal HLS segment errors.
@@ -63,8 +63,9 @@ Copy `.env.example` to `.env` and edit. Real environment variables take preceden
 | `TMDB_API_KEY` | — | TMDB v3 API key |
 | `TMDB_READ_TOKEN` | — | TMDB v4 read access token (alternative to the key) |
 | `TMDB_TIMEOUT_MS` | `15000` | TMDB request timeout |
+| `TMDB_API_BASE` | `https://api.themoviedb.org/3` | TMDB API base URL (override for testing or a proxy) |
 | `TMDB_IMAGE_BASE` | `https://image.tmdb.org/t/p` | TMDB image base URL |
-| `COLLECTIONS_TTL_HOURS` | `6` | Cache lifetime for TMDB home rows |
+| `COLLECTIONS_TTL_HOURS` | `6` | Cache lifetime for TMDB collections (refreshed lazily per section on Movies/Series/Anime browse) |
 | `DETAIL_TTL_HOURS` | `168` | Refresh interval for TMDB title details |
 | `SEASON_TTL_HOURS` | `168` | Refresh interval for TMDB season data |
 | `SEED_DEMO` | `true` | Seed the bundled demo catalog (`false` to skip) |
@@ -84,7 +85,11 @@ If `SECRET` is left unset, changing `data/secret.key` invalidates outstanding pr
 
 **Demo library** (`SEED_DEMO=true`): 10 open-licensed titles — 8 movies and 2 series (5 episodes) — with stream URLs pointing at archive.org and `demo.unified-streaming.com`. Every URL is a hand-verified H.264/AAC MP4 or multi-bitrate HLS. When TMDB is not configured, `/api/home` returns `demo_movies`, `demo_series`, `demo_shorts`, `demo_new`, `demo_top`.
 
-**TMDB** (when a key or read token is present): home returns six TMDB rows (trending/popular/top-rated movies and series) plus the demo row; collections are cached in SQLite. Titles are added lazily as you browse/search or explicitly through Admin → Catalog (search TMDB, import). Imported titles have metadata and artwork but no stream until a provider template matches them.
+**TMDB** (when a key or read token is present): collections are synced lazily, per section — the first time Movies is opened, only the movie collections (trending/popular/top-rated) are fetched; the first time Series is opened, only the series collections are fetched; the first time Anime is opened, only the anime collections are fetched. Each section is cached in SQLite under its own marker (`collections_synced_at:movie`, `:series`, `:anime`) for `COLLECTIONS_TTL_HOURS` and re-synced on the next browse after expiry; Admin → Catalog → Sync forces all three. Opening Home makes no TMDB request: it renders whatever collections are already cached (six movie/series rows plus three anime rows once all three sections are synced) plus the demo row, falling back to the demo rows on a cold database.
+
+**Anime**: `/anime` is a curated view over normal `movie` and `series` rows, filled by three TMDB discover queries filtered to `with_genres=16` (Animation) and `with_original_language=ja`: `trending_anime` (TV, popularity), `popular_anime_movies` (movie, popularity) and `top_anime` (TV, rating). Membership is tracked through those collection rows, so no separate media type is stored — detail pages, seasons/episodes, providers and playback work exactly as they do from Movies and Series. Because anime titles remain ordinary movie/series rows, they also appear in the Movies/Series browse lists; `/api/titles?type=anime` and `/api/genres?type=anime` filter to the anime collections, and Home shows the three anime rows with see-all links to `/anime` once synced.
+
+Titles are also added lazily as you search or explicitly through Admin → Catalog (search TMDB, import). Imported titles have metadata and artwork but no stream until a provider template matches them.
 
 ## Providers
 
@@ -280,7 +285,7 @@ Open `/admin` and enter the token. The API requires `Authorization: Bearer <ADMI
 - **Overview**: catalog counts, provider counts, open reports, watchlist/progress row counts, ffprobe availability, TMDB status, last collection sync, and live memory cards: **Memory used**, **Memory available** and **Node process RSS** (`server/memory.js`). Effective memory follows a finite cgroup v2/v1 container limit when one exists below host RAM, otherwise host RAM from `/proc/meminfo` (`MemAvailable` preferred). The System panel lists system memory, container memory (or "No cgroup cap — host RAM applies"), Node process memory, and the sample timestamp.
 - **Providers**: list, add, edit, enable/disable, delete, and **Test** each. The form includes **Stream language** and **Subtitle languages** fields (displayed as badges on each provider row); built-in provider fields are locked and only priority/enabled are sent. The form has a **Test template** button that validates the draft and probes sample URLs (movie TMDB 550, series TMDB 1399 S1E1). Direct drafts run `checkStream()`; embed drafts fetch the sample embed page (cache bypassed) and report `OK` only when HTTP status is 2xx, framing headers allow Reelraid, and no WAF/captcha was detected. A challenge, WAF block, framing block, HTTP error or timeout is reported as `FAILED` with the specific reason (status, WAF label, frame header) and whether viewers can solve it in-frame or in a new tab.
 - **Reports**: open/resolved filters, resolve button, link to the title.
-- **Catalog**: local title list with search, plus TMDB search and one-click import when TMDB is configured; manual collection sync.
+- **Catalog**: local title list with search, plus TMDB search and one-click import when TMDB is configured; manual collection sync (all three scopes: movie, series, anime).
 
 ## API summary
 
@@ -292,9 +297,9 @@ Public (`/api`):
 | `GET /providers` | Enabled providers with `{id,name,kind,priority,language,subtitleLanguages}` (no templates/headers/notes) |
 | `GET /art/:kind/:file` | Generated poster/backdrop SVG (`poster`/`backdrop`) |
 | `GET|HEAD /proxy?t=` | Signed stream proxy |
-| `GET /home` | Billboards + rows |
-| `GET /genres?type=` | Genre list with counts |
-| `GET /titles?type=&genre=&sort=&q=&page=&perPage=` | Browse (`popular`, `rating`, `newest`, `release`, `title`) |
+| `GET /home` | Billboards + rows (reads cached collections; never calls TMDB) |
+| `GET /genres?type=` | Genre list with counts; `type` is `movie`, `series` or `anime` and syncs that section's TMDB collections when stale |
+| `GET /titles?type=&genre=&sort=&q=&page=&perPage=` | Browse (`popular`, `rating`, `newest`, `release`, `title`); `type` is `movie`, `series` or `anime`; a typed request syncs that section's TMDB collections when stale. `anime` filters to the anime collection rows |
 | `GET /search?q=` | Local search + TMDB (when configured), deduped |
 | `GET /titles/:slug` | Detail (seasons/episodes for series, progress, watchlist flag, similar) |
 | `GET /titles/:slug/season/:season` | Lazy-load a season's episodes |
@@ -312,7 +317,7 @@ Errors are JSON: `{ "error": { "code": "...", "message": "..." } }`. Request bod
 
 ## Front-end routes
 
-`/` home · `/movies` · `/series` · `/search?q=` · `/title/:slug` · `/watch/:slug?season=&episode=` · `/list` · `/admin`
+`/` home · `/movies` · `/series` · `/anime` · `/search?q=` · `/title/:slug` · `/watch/:slug?season=&episode=` · `/list` · `/admin`
 
 The front end is a no-build vanilla JS SPA (`public/js/{app,api,ui,views,player,admin,prefs,settings,stremio}.js`). `hls.js` is served from `/vendor/hls.min.js` out of `node_modules`. CSP is strict for scripts and frames: scripts only from self (no `unsafe-eval`), frames from `https:`, `frame-ancestors 'self'`; media allows self/blob/https, images self/data/https, and connect-src self/https so browser-side Stremio fetches and direct streams work. Because `script-src` has no `unsafe-eval`, tests interacting with the site must not rely on string-eval waits.
 
@@ -322,8 +327,9 @@ The front end is a no-build vanilla JS SPA (`public/js/{app,api,ui,views,player,
 npm test
 ```
 
-Node's built-in test runner (`node:test`) with ten suites (115 tests):
+Node's built-in test runner (`node:test`) with eleven suites (118 tests):
 
+- `tests/lazy-catalog.test.mjs` — spawns the real server against a local mock TMDB (`TMDB_API_BASE`): Home makes zero TMDB calls and serves demo rows on a cold DB, Movies syncs only movie endpoints, Series syncs only TV endpoints, Anime syncs only the three Animation + Japanese-language discover queries and filters `/api/titles?type=anime` and `/api/genres?type=anime` to them, repeat requests inside the TTL hit the cache, and Home renders the cached movie/series/anime rows afterward.
 - `tests/proxy.test.mjs` — SSRF address classification, URL rejection, token sign/verify/tamper/expiry and `crossHost`, HLS manifest rewriting (same-site and cross-host), MP4/MKV Range/HEAD passthrough and content types, redirect handling, HLS master→variant→key/init/segment chain, bad manifests, segment cache GET/HEAD hits and Range bypass, byte-budget eviction, 2 MiB entry cap, zero-budget disable, MP4 tail prefetch/hit/backoff. Uses a public IP literal and a stubbed `fetch`; no external network.
 - `tests/api.test.mjs` — spawns the real server with a temp `DATA_DIR` and TMDB disabled: headers/CSP/SPA fallback/assets, art, home, browse, search, detail/seasons, sources (decode and verify signed tokens, `directUrl` on header-free sources, source language metadata), `/api/providers`, watchlist isolation, progress, reports, validation, `POST /api/stremio/resolve` (local IMDb/TMDB hit, meta cache, validation, 503/404 paths), and `POST /api/stremio/proxy` (item-count validation, direct signing with `x` and sanitized headers, unsupported schemes, per-item errors).
 - `tests/stremio-media.test.mjs` — resolver unit suite with stubbed `fetch`/DNS: direct media signing (`directUrl` only when sanitized headers are empty), Pengu redirect/cache, PixelDrain, HubCloud chain and direct-first preference, HubDrive dead ends, four-candidate/two-hop bounds, SSRF private redirect refusal, redirect-loop bound, cancellation, batch order/isolation and concurrency cap.
@@ -358,7 +364,7 @@ server/
   config.js       .env loading + config
   db.js           node:sqlite schema (titles, episodes, providers, stream_checks, embed_checks, watchlist, progress, reports, collections, meta)
   demo.js         demo catalog + hand-verified stream URLs
-  catalog.js      seeding, TMDB collection sync, home, browse, search, detail, progress, watchlist, reports, import
+  catalog.js      seeding, lazy per-section TMDB collection sync (movie/series/anime), home, browse, search, detail, progress, watchlist, reports, import
   tmdb.js         TMDB client + mappers
   providers.js    provider validation/CRUD, template testing, resolveSources
   streamcheck.js  browser-playable gate (HTTP + ffprobe codec allowlist, SQLite cache)

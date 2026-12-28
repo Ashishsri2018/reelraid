@@ -13,7 +13,41 @@ const COLLECTIONS = [
   { key: 'top_series', label: 'Top Rated Series', type: 'series', load: () => tmdb.topRated('tv') },
 ];
 
-let collectionSync = null;
+const ANIME_DISCOVER_TV = {
+  with_genres: '16',
+  with_original_language: 'ja',
+  include_adult: 'false',
+};
+
+// Anime is a curated view over ordinary movie/series rows: the collections below fill the
+// anime pool from TMDB's Animation + Japanese-language discover queries. Titles keep their
+// real type for detail pages, seasons/episodes and provider templates.
+const ANIME_COLLECTIONS = [
+  {
+    key: 'trending_anime',
+    label: 'Trending Anime',
+    type: 'series',
+    load: () => tmdb.discover('tv', { ...ANIME_DISCOVER_TV, sort_by: 'popularity.desc', 'vote_count.gte': '20' }),
+  },
+  {
+    key: 'popular_anime_movies',
+    label: 'Popular Anime Movies',
+    type: 'movie',
+    load: () => tmdb.discover('movie', { ...ANIME_DISCOVER_TV, sort_by: 'popularity.desc', 'vote_count.gte': '20' }),
+  },
+  {
+    key: 'top_anime',
+    label: 'Top Rated Anime',
+    type: 'series',
+    load: () => tmdb.discover('tv', { ...ANIME_DISCOVER_TV, sort_by: 'vote_average.desc', 'vote_count.gte': '200' }),
+  },
+];
+
+const ANIME_COLLECTION_KEYS = ANIME_COLLECTIONS.map((c) => c.key);
+const HOME_COLLECTIONS = [...COLLECTIONS, ...ANIME_COLLECTIONS];
+const COLLECTION_TYPES = ['movie', 'series', 'anime'];
+
+const collectionSync = new Map(); // media type -> Promise<result>
 const detailInFlight = new Map(); // titleId -> Promise<row>
 const seasonMisses = new Map(); // `${titleId}:${season}` -> last failed fetch ts
 const seasonInFlight = new Map(); // `${titleId}:${season}` -> Promise<episodes>
@@ -256,18 +290,41 @@ export function seedDemoCatalog() {
 /* TMDB collections and home                                           */
 /* ------------------------------------------------------------------ */
 
-export async function refreshCollections({ force = false } = {}) {
-  if (!tmdbConfigured()) return { skipped: true, reason: 'tmdb_not_configured' };
-  const meta = getMeta('collections_synced_at');
-  if (!force && meta && Date.now() - meta.updatedAt < config.collectionsTtlMs) {
-    return { cached: true };
-  }
-  if (collectionSync) return collectionSync;
+function typeSyncKey(type) {
+  return `collections_synced_at:${type}`;
+}
 
-  collectionSync = (async () => {
+// Databases synced before per-type timestamps existed have one shared marker covering
+// movies and series only (anime joined later and always needs its own marker).
+function lastSyncedFor(type) {
+  const typed = getMeta(typeSyncKey(type));
+  if (typed) return typed;
+  return type === 'anime' ? null : getMeta('collections_synced_at');
+}
+
+function typeIsFresh(type) {
+  const meta = lastSyncedFor(type);
+  return Boolean(meta && Date.now() - meta.updatedAt < config.collectionsTtlMs);
+}
+
+export function collectionsSyncedAt() {
+  let latest = getMeta('collections_synced_at')?.updatedAt || 0;
+  for (const type of COLLECTION_TYPES) {
+    const meta = getMeta(typeSyncKey(type));
+    if (meta && meta.updatedAt > latest) latest = meta.updatedAt;
+  }
+  return latest || null;
+}
+
+function syncCollectionType(type) {
+  const existing = collectionSync.get(type);
+  if (existing) return existing;
+
+  const job = (async () => {
     const errors = [];
     let succeeded = 0;
-    for (const def of COLLECTIONS) {
+    const defs = type === 'anime' ? ANIME_COLLECTIONS : COLLECTIONS.filter((c) => c.type === type);
+    for (const def of defs) {
       try {
         const raw = await def.load();
         const mapped = raw.map((item) => mapTmdb(item, def.type)).filter(Boolean);
@@ -288,15 +345,31 @@ export async function refreshCollections({ force = false } = {}) {
         console.error(`[tmdb] collection ${def.key}: ${err.message}`);
       }
     }
-    if (errors.length === 0 && succeeded > 0) setMeta('collections_synced_at', Date.now());
+    if (errors.length === 0 && succeeded > 0) setMeta(typeSyncKey(type), Date.now());
     return { succeeded, errors };
-  })();
+  })().finally(() => {
+    if (collectionSync.get(type) === job) collectionSync.delete(type);
+  });
+  collectionSync.set(type, job);
+  return job;
+}
 
-  try {
-    return await collectionSync;
-  } finally {
-    collectionSync = null;
+// Syncs TMDB collections lazily. `type` limits the work to one section (Movies, Series
+// or Anime); omit it to cover all three (admin sync).
+export async function refreshCollections({ force = false, type = null } = {}) {
+  if (!tmdbConfigured()) return { skipped: true, reason: 'tmdb_not_configured' };
+  const types = COLLECTION_TYPES.includes(type) ? [type] : COLLECTION_TYPES;
+  const due = types.filter((t) => force || !typeIsFresh(t));
+  if (!due.length) return { cached: true };
+
+  const results = [];
+  for (const t of due) {
+    results.push(await syncCollectionType(t));
   }
+  return {
+    succeeded: results.reduce((n, r) => n + r.succeeded, 0),
+    errors: results.flatMap((r) => r.errors),
+  };
 }
 
 function demoHomeRows() {
@@ -313,15 +386,12 @@ function demoHomeRows() {
   return rows;
 }
 
+// Home reads whatever collection rows are already cached; it never calls TMDB.
+// Collections are filled lazily when Movies or Series is opened (or via admin sync).
 export async function getHome() {
   let rows = [];
   if (tmdbConfigured()) {
-    try {
-      await refreshCollections();
-    } catch (err) {
-      console.error(`[home] collections sync failed: ${err.message}`);
-    }
-    for (const def of COLLECTIONS) {
+    for (const def of HOME_COLLECTIONS) {
       const items = all(
         `SELECT t.* FROM collections c JOIN titles t ON t.id = c.title_id
          WHERE c.name = ? ORDER BY c.rank ASC`,
@@ -360,12 +430,19 @@ function likePattern(q) {
   return `%${String(q).replace(/[\\%_]/g, (m) => `\\${m}`)}%`;
 }
 
+function animePlaceholders() {
+  return ANIME_COLLECTION_KEYS.map(() => '?').join(',');
+}
+
 export function browse({ type, genre, sort = 'popular', q = '', page = 1, perPage = 30 } = {}) {
   const where = [];
   const params = [];
   if (type === 'movie' || type === 'series') {
     where.push('type = ?');
     params.push(type);
+  } else if (type === 'anime') {
+    where.push(`id IN (SELECT title_id FROM collections WHERE name IN (${animePlaceholders()}))`);
+    params.push(...ANIME_COLLECTION_KEYS);
   }
   if (genre) {
     where.push('EXISTS (SELECT 1 FROM json_each(titles.genres) je WHERE je.value = ?)');
@@ -440,6 +517,15 @@ export function listGenres(type) {
        FROM titles t, json_each(t.genres) je
        WHERE t.type = ? GROUP BY je.value ORDER BY count DESC, name COLLATE NOCASE ASC`,
       type,
+    );
+  }
+  if (type === 'anime') {
+    return all(
+      `SELECT je.value AS name, COUNT(*) AS count
+       FROM titles t, json_each(t.genres) je
+       WHERE t.id IN (SELECT title_id FROM collections WHERE name IN (${animePlaceholders()}))
+       GROUP BY je.value ORDER BY count DESC, name COLLATE NOCASE ASC`,
+      ...ANIME_COLLECTION_KEYS,
     );
   }
   return all(

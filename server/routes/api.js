@@ -143,17 +143,34 @@ api.head('/proxy', proxyHandler);
 // Everything below gets an anonymous client cookie for watchlist/progress.
 api.use(clientId);
 
+const BROWSE_TYPES = new Set(['movie', 'series', 'anime']);
+function browseType(value) {
+  return BROWSE_TYPES.has(value) ? value : null;
+}
+
+// TMDB collections are only fetched when a viewer opens Movies, Series or Anime; Home reads the cache.
+async function ensureTypeCatalog(type) {
+  if (!type || !tmdbConfigured()) return;
+  try {
+    await catalog.refreshCollections({ type });
+  } catch (err) {
+    console.error(`[catalog] ${type} sync failed: ${err.message}`);
+  }
+}
+
 api.get('/home', async (_req, res) => {
   res.json(await catalog.getHome());
 });
 
-api.get('/genres', (req, res) => {
-  const type = req.query.type === 'movie' || req.query.type === 'series' ? req.query.type : null;
+api.get('/genres', async (req, res) => {
+  const type = browseType(req.query.type);
+  await ensureTypeCatalog(type);
   res.json({ genres: catalog.listGenres(type) });
 });
 
-api.get('/titles', (req, res) => {
-  const type = req.query.type === 'movie' || req.query.type === 'series' ? req.query.type : null;
+api.get('/titles', async (req, res) => {
+  const type = browseType(req.query.type);
+  await ensureTypeCatalog(type);
   res.json(
     catalog.browse({
       type,

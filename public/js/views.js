@@ -465,9 +465,10 @@ export function homeView(el, ctx) {
 
     for (const row of home.rows || []) {
       if (!row.items?.length) continue;
+      const isAnimeRow = String(row.key || '').includes('anime');
       const allSeries = row.items.every((i) => i.type === 'series');
       const allMovies = row.items.every((i) => i.type === 'movie');
-      const seeAllHref = allSeries ? '/series' : allMovies ? '/movies' : null;
+      const seeAllHref = isAnimeRow ? '/anime' : allSeries ? '/series' : allMovies ? '/movies' : null;
       wrap.appendChild(rowSection(row.title, row.items, { seeAllHref }));
     }
 
@@ -628,10 +629,17 @@ const SORT_OPTIONS = [
 ];
 const SORT_KEYS = new Set(SORT_OPTIONS.map(([value]) => value));
 
+const BROWSE_SECTIONS = {
+  movie: { noun: 'Movies', basePath: '/movies', sub: 'Every film in the library, ready to play.' },
+  series: { noun: 'Series', basePath: '/series', sub: 'Every series in the library, season by season.' },
+  anime: { noun: 'Anime', basePath: '/anime', sub: 'Anime series and films from the library, ready to play.' },
+};
+
 export function browseView(el, ctx, params = {}) {
-  const type = params.type === 'series' ? 'series' : 'movie';
-  const noun = type === 'series' ? 'Series' : 'Movies';
-  const basePath = type === 'series' ? '/series' : '/movies';
+  const type = BROWSE_SECTIONS[params.type] ? params.type : 'movie';
+  const section = BROWSE_SECTIONS[type];
+  const noun = section.noun;
+  const basePath = section.basePath;
   const state = {
     genre: String(params.genre || '').trim(),
     sort: SORT_KEYS.has(params.sort) ? params.sort : 'popular',
@@ -662,13 +670,7 @@ export function browseView(el, ctx, params = {}) {
       'div',
       { class: 'page-head' },
       h('h1', { class: 'page-title' }, noun),
-      h(
-        'p',
-        { class: 'page-sub' },
-        type === 'series'
-          ? 'Every series in the library, season by season.'
-          : 'Every film in the library, ready to play.',
-      ),
+      h('p', { class: 'page-sub' }, section.sub),
     ),
     h(
       'div',
@@ -771,12 +773,23 @@ export function browseView(el, ctx, params = {}) {
       const cards = data.items.map((it) => cardEl(it));
       if (reset) {
         if (!cards.length) {
-          mountKids(
-            grid,
-            emptyEl('Nothing matches those filters', 'Try another genre, or clear the filter.', [
-              h('button', { class: 'btn btn-primary', type: 'button', onclick: () => selectGenre('') }, 'Show all'),
-            ]),
-          );
+          if (state.genre) {
+            mountKids(
+              grid,
+              emptyEl('Nothing matches those filters', 'Try another genre, or clear the filter.', [
+                h('button', { class: 'btn btn-primary', type: 'button', onclick: () => selectGenre('') }, 'Show all'),
+              ]),
+            );
+          } else {
+            mountKids(
+              grid,
+              emptyEl(
+                `No ${noun.toLowerCase()} yet`,
+                'This section fills up after its TMDB collections sync. Open Admin → Catalog → Sync, or check back once metadata is configured.',
+                [h('a', { class: 'btn btn-primary', href: '/', 'data-link': '' }, 'Go home')],
+              ),
+            );
+          }
         } else {
           mountKids(grid, cards);
         }

@@ -1,6 +1,6 @@
 import { config, tmdbConfigured } from './config.js';
 
-const API = 'https://api.themoviedb.org/3';
+const API = config.tmdbApiBase;
 
 export class TmdbError extends Error {
   constructor(status, message) {
@@ -153,6 +153,7 @@ export const tmdb = {
   trending: (type, window = 'week') => request(`/trending/${type}/${window}`).then((r) => r.results || []),
   popular: (type) => request(`/${type}/popular`).then((r) => r.results || []),
   topRated: (type) => request(`/${type}/top_rated`).then((r) => r.results || []),
+  discover: (type, params = {}) => request(`/discover/${type}`, params).then((r) => r.results || []),
   detail: (type, id) =>
     request(`/${type}/${id}`, { append_to_response: 'videos,external_ids' }),
   season: (id, seasonNumber) => request(`/tv/${id}/season/${seasonNumber}`),

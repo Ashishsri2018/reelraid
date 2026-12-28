@@ -14,9 +14,9 @@ Reelraid is a single Node process serving a static, no-build SPA and a JSON API.
 | `server/db.js` | SQLite open, schema, inline migrations. |
 | `server/routes/api.js` | Public API. |
 | `server/routes/admin.js` | Admin API (bearer token). |
-| `server/catalog.js` | Home rows, browse/search, title detail, source resolution, TMDB import, Stremio title resolution. |
+| `server/catalog.js` | Home rows, browse/search (movie/series/anime), title detail, source resolution, lazy per-section TMDB collection sync, TMDB import, Stremio title resolution. |
 | `server/providers.js` | Provider CRUD, seeded embeds (v1/v2/v3 batches), template rendering. |
-| `server/tmdb.js` | TMDB client (`find`, search, details, seasons). |
+| `server/tmdb.js` | TMDB client (`find`, search, trending/popular/top-rated, discover, details, seasons); base URL from `config.tmdbApiBase` (`TMDB_API_BASE`). |
 | `server/streamcheck.js` | Browser-playable gate for direct streams + WAF skip reasons. |
 | `server/waf.js` | Advisory embed WAF/framing probe and classification. |
 | `server/proxy.js` | Signed upstream proxy, SSRF guard, HLS rewriting, byte/tail caches. |
@@ -27,15 +27,22 @@ Reelraid is a single Node process serving a static, no-build SPA and a JSON API.
 
 | File | Responsibility |
 |---|---|
-| `public/js/app.js` | Router, topbar, settings entry, page lifecycle. |
+| `public/js/app.js` | Router (`/`, `/movies`, `/series`, `/anime`, `/search`, `/title/:slug`, `/watch/:slug`, `/list`, `/admin`), topbar/nav/footer, settings entry, page lifecycle. |
 | `public/js/api.js` | Fetch wrapper for `/api/*`. |
 | `public/js/ui.js` | DOM helper `h()`, icons, toasts, modals. |
-| `public/js/views.js` | Home, browse, search, title, list, watch views; watch-source reload persistence and pending Stremio restore. |
+| `public/js/views.js` | Home, browse (`BROWSE_SECTIONS`: movie/series/anime), search, title, list, watch views; watch-source reload persistence and pending Stremio restore. |
 | `public/js/player.js` | `<video>` + hls.js + embed iframe player, direct-playback consent gate and same-source proxy fallback, failover, stall watchdog, resume, Media Session, WAF overlays, subtitle/quality menus, visibility handling. |
 | `public/js/prefs.js` | `rr_prefs_v1` defaults/normalization/persistence and source ranking. |
 | `public/js/settings.js` | Settings modal: prefs, favorite providers, Stremio addons. |
 | `public/js/stremio.js` | Pure Stremio helpers: URL/manifest handling, catalog/stream fetches with bounded network retry, playable/resolvable filters, header sanitizing, source conversion, planning, link enrichment. |
 | `public/js/admin.js` | Admin panel. |
+
+## Catalog sections and lazy TMDB sync
+
+- **Sections:** `Movies` (`/movies`), `Series` (`/series`) and `Anime` (`/anime`) all render `browseView` with `type` = `movie|series|anime`. The SPA fetches only `/api/config` at boot; a section's `/api/titles?type=…` and `/api/genres?type=…` requests happen when the view mounts.
+- **Per-section sync:** `refreshCollections({ force, type })` in `server/catalog.js` syncs one section at a time. `GET /api/titles` and `GET /api/genres` call `ensureTypeCatalog(type)` first; `type` omitted syncs nothing. Freshness is tracked in `meta` under `collections_synced_at:<type>` with `COLLECTIONS_TTL_HOURS`; the legacy `collections_synced_at` marker covers only movie and series. In-flight syncs are deduped per type (`collectionSync` map), and sync failures are logged but browse still serves cached/demo rows. Admin `POST /api/admin/sync` calls `refreshCollections({ force: true })` across all three scopes; the admin overview reports the latest timestamp via `collectionsSyncedAt()`.
+- **Home cache-only:** `getHome()` never calls TMDB. It emits rows for whichever movie/series/anime collections already have rows, then the demo rows; a cold database shows demo rows only.
+- **Anime as a view:** `ANIME_COLLECTIONS` fills `trending_anime` (discover tv, Animation + Japanese language, popularity), `popular_anime_movies` (discover movie, same filters) and `top_anime` (discover tv, rating). Titles are upserted as ordinary `movie`/`series` rows so detail, seasons, providers and playback are unchanged. `browse({ type: 'anime' })` and `listGenres('anime')` filter titles by membership in those three collection names. Home rows whose key contains `anime` link their see-all button to `/anime`.
 
 ## Stremio addon flow
 

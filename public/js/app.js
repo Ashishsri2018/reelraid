@@ -24,6 +24,7 @@ const NAV = [
   { href: '/', label: 'Home' },
   { href: '/movies', label: 'Movies' },
   { href: '/series', label: 'Series' },
+  { href: '/anime', label: 'Anime' },
   { href: '/list', label: 'My List' },
 ];
 
@@ -52,6 +53,7 @@ function matchRoute(path) {
   if (path === '/' || path === '/index.html') return { view: homeView, params: {}, title: '' };
   if (path === '/movies') return { view: browseView, params: { type: 'movie' }, title: 'Movies' };
   if (path === '/series') return { view: browseView, params: { type: 'series' }, title: 'Series' };
+  if (path === '/anime') return { view: browseView, params: { type: 'anime' }, title: 'Anime' };
   if (path === '/search') return { view: searchView, params: {}, title: 'Search' };
   if (path === '/list') return { view: listView, params: {}, title: 'My List' };
   if (path === '/admin') return { view: adminView, params: {}, title: 'Admin' };
@@ -99,6 +101,7 @@ function syncNavActive(path) {
     if (key === '/') active = path === '/';
     else if (key === '/movies') active = path === '/movies';
     else if (key === '/series') active = path === '/series';
+    else if (key === '/anime') active = path === '/anime';
     else if (key === '/list') active = path === '/list';
     else if (key === '/admin') active = path === '/admin';
     link.classList.toggle('is-active', active);
@@ -274,6 +277,7 @@ function buildShell() {
         { class: 'footer-links' },
         h('a', { href: '/movies', 'data-link': '' }, 'Movies'),
         h('a', { href: '/series', 'data-link': '' }, 'Series'),
+        h('a', { href: '/anime', 'data-link': '' }, 'Anime'),
         h('a', { href: '/list', 'data-link': '' }, 'My List'),
         h('a', { href: '/admin', 'data-link': '' }, 'Admin'),
       ),
