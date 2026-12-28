@@ -1,0 +1,741 @@
+/**
+ * Stremio addon support for the browser: manifest validation, catalog/stream URL builders,
+ * playable-link filtering, source conversion and bounded fetches.
+ *
+ * No DOM access — imported by the SPA and directly by Node tests. All addon traffic happens
+ * from the viewer's browser with CORS `GET` requests; the server never fetches addons.
+ */
+
+export const STREMIO_TIMEOUT_DEFAULT = 60;
+export const STREMIO_TIMEOUT_MIN = 5;
+export const STREMIO_TIMEOUT_MAX = 180;
+export const STREMIO_MAX_ADDONS = 20;
+export const STREMIO_MAX_STREAMS_PER_ADDON = 100;
+export const STREMIO_MAX_STREAM_SCAN = 300;
+export const STREMIO_MAX_CATALOGS_PER_ADDON = 4;
+export const STREMIO_MAX_CATALOG_ROWS = 6;
+export const STREMIO_MAX_CATALOG_ITEMS = 20;
+export const STREMIO_STREAM_BODY_LIMIT = 2 * 1024 * 1024;
+export const STREMIO_CATALOG_BODY_LIMIT = 2 * 1024 * 1024;
+export const STREMIO_MANIFEST_BODY_LIMIT = 512 * 1024;
+export const STREMIO_CATALOG_TIMEOUT_MS = 15000;
+export const STREMIO_MANIFEST_TIMEOUT_MS = 15000;
+
+const MEDIA_EXTENSIONS = new Map([
+  ['.m3u8', 'hls'],
+  ['.mp4', 'mp4'],
+  ['.m4v', 'mp4'],
+  ['.webm', 'webm'],
+]);
+
+// Stream URLs without an extension are only accepted when the path names a manifest
+// (e.g. unified-streams `/proxy/manifest?t=...`), never for arbitrary opaque endpoints.
+const HLS_PATH_HINT = /\/(?:proxy\/manifest|manifest|master|playlist)$/i;
+const IMDB_ID_RE = /^tt\d{5,12}$/;
+const ZERO_WIDTH_RE = /[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/g;
+const CONTROL_RE = /[\u0000-\u001F\u007F]+/g;
+
+export class StremioFetchError extends Error {
+  constructor(message, code = 'error', extra = {}) {
+    super(message);
+    this.name = 'StremioFetchError';
+    this.code = code;
+    Object.assign(this, extra);
+  }
+}
+
+/* ---------------------------------- text ---------------------------------- */
+
+function stripNoise(text) {
+  return String(text ?? '').replace(ZERO_WIDTH_RE, '').replace(CONTROL_RE, ' ');
+}
+
+// Descriptions keep paragraph breaks; other control characters still collapse to spaces.
+function stripMultilineNoise(text) {
+  return String(text ?? '')
+    .replace(ZERO_WIDTH_RE, '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ' ')
+    .replace(/\t/g, ' ');
+}
+
+export function cleanText(value, max = 200) {
+  return stripNoise(value).replace(/\s+/g, ' ').trim().slice(0, max);
+}
+
+function cleanMultiline(value, max = 400) {
+  return stripMultilineNoise(value)
+    .split('\n')
+    .map((line) => line.replace(/ {2,}/g, ' ').trim())
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+    .slice(0, max);
+}
+
+function cleanStringList(value, { max = 40, maxLen = 80, lower = false } = {}) {
+  if (!Array.isArray(value)) return [];
+  const out = [];
+  for (const raw of value) {
+    if (typeof raw !== 'string') continue;
+    const item = cleanText(raw, maxLen);
+    if (!item) continue;
+    const key = lower ? item.toLowerCase() : item;
+    if (!out.includes(key)) out.push(key);
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
+/** FNV-1a 32-bit hash rendered as 8 lowercase hex characters. */
+export function fnv1a(text) {
+  const input = String(text ?? '');
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+/* ---------------------------------- URLs ---------------------------------- */
+
+function isLocalHostname(hostname) {
+  const h = String(hostname || '').toLowerCase();
+  return h === 'localhost' || h === '127.0.0.1' || h === '[::1]' || h === '::1';
+}
+
+function parseAllowedUrl(raw, { allowLocalHttp = true } = {}) {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  let url;
+  try {
+    url = new URL(raw.trim());
+  } catch {
+    return null;
+  }
+  if (url.username || url.password) return null;
+  if (url.protocol === 'https:') return url;
+  // Plain http only for loopback development; an https page blocks mixed content anyway.
+  if (allowLocalHttp && url.protocol === 'http:' && isLocalHostname(url.hostname)) return url;
+  return null;
+}
+
+/** Cleans a user-entered manifest URL; appends `/manifest.json` when the path omits it. */
+export function normalizeManifestUrl(input) {
+  const url = parseAllowedUrl(input);
+  if (!url) return '';
+  url.hash = '';
+  if (!/\/manifest\.json$/i.test(url.pathname)) {
+    url.pathname = `${url.pathname.replace(/\/+$/, '')}/manifest.json`;
+  }
+  return url.href;
+}
+
+/** Strips the trailing `/manifest.json` while keeping config path segments intact. */
+export function baseFromManifestUrl(manifestUrl) {
+  const url = parseAllowedUrl(manifestUrl);
+  if (!url) return '';
+  url.search = '';
+  url.hash = '';
+  url.pathname = url.pathname.replace(/\/manifest\.json$/i, '') || '/';
+  return url.href.replace(/\/+$/, '');
+}
+
+function httpsUrlOnly(raw) {
+  const url = parseAllowedUrl(raw, { allowLocalHttp: false });
+  return url ? url.href : '';
+}
+
+export function normalizeStremioTimeout(value) {
+  if (value === null || value === undefined || (typeof value === 'string' && value.trim() === '')) {
+    return STREMIO_TIMEOUT_DEFAULT;
+  }
+  const n = Number(value);
+  if (!Number.isFinite(n)) return STREMIO_TIMEOUT_DEFAULT;
+  const rounded = Math.round(n);
+  return Math.min(STREMIO_TIMEOUT_MAX, Math.max(STREMIO_TIMEOUT_MIN, rounded));
+}
+
+/* ---------------------------------- manifests ---------------------------------- */
+
+function normalizeResources(raw) {
+  const entries = [];
+  const list = Array.isArray(raw) ? raw : [];
+  for (const item of list) {
+    if (typeof item === 'string') {
+      const name = cleanText(item, 40).toLowerCase();
+      if (name && !entries.some((e) => e.name === name)) entries.push({ name, types: null, idPrefixes: null });
+    } else if (item && typeof item === 'object') {
+      const name = cleanText(item.name, 40).toLowerCase();
+      if (!name) continue;
+      const types = Array.isArray(item.types) ? cleanStringList(item.types, { max: 20, maxLen: 40, lower: true }) : null;
+      const idPrefixes = Array.isArray(item.idPrefixes) ? cleanStringList(item.idPrefixes, { max: 40, maxLen: 40 }) : null;
+      const existing = entries.find((e) => e.name === name);
+      if (existing) {
+        if (types) existing.types = types;
+        if (idPrefixes) existing.idPrefixes = idPrefixes;
+      } else {
+        entries.push({ name, types, idPrefixes });
+      }
+    }
+  }
+  return entries;
+}
+
+function normalizeCatalogs(raw, types) {
+  const out = [];
+  for (const cat of Array.isArray(raw) ? raw : []) {
+    if (!cat || typeof cat !== 'object') continue;
+    const type = cleanText(cat.type, 20).toLowerCase();
+    if (type !== 'movie' && type !== 'series') continue;
+    if (!types.includes(type)) continue;
+    const id = cleanText(cat.id, 120);
+    if (!id) continue;
+    const extra = Array.isArray(cat.extra) ? cat.extra : [];
+    const requiredExtra = extra.some((e) => e && typeof e === 'object' && e.isRequired === true);
+    out.push({
+      type,
+      id,
+      name: cleanText(cat.name, 80) || id,
+      requiredExtra,
+    });
+    if (out.length >= 50) break;
+  }
+  return out;
+}
+
+/** Validates and normalizes a raw addon manifest into the shape stored in prefs. */
+export function normalizeManifest(raw, manifestUrl) {
+  const url = normalizeManifestUrl(manifestUrl);
+  if (!url) throw new StremioFetchError('Enter a valid https:// addon manifest URL.', 'bad_url');
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new StremioFetchError('Addon manifest is not a JSON object.', 'bad_manifest');
+  }
+  const id = cleanText(raw.id, 120);
+  const name = cleanText(raw.name, 80);
+  if (!id || !name) {
+    throw new StremioFetchError('Not a Stremio addon manifest (missing id or name).', 'bad_manifest');
+  }
+  const types = cleanStringList(raw.types, { max: 20, maxLen: 40, lower: true });
+  const resourceEntries = normalizeResources(raw.resources);
+  const resources = resourceEntries.map((e) => e.name);
+  const manifestPrefixes = cleanStringList(raw.idPrefixes, { max: 40, maxLen: 40 });
+  const streamEntry = resourceEntries.find((e) => e.name === 'stream') || null;
+  const streamTypes = streamEntry?.types ?? types;
+  const streamIdPrefixes = streamEntry?.idPrefixes ?? manifestPrefixes;
+  const base = baseFromManifestUrl(url);
+  return {
+    url,
+    base,
+    id,
+    name,
+    version: cleanText(raw.version, 40),
+    description: cleanMultiline(raw.description, 400),
+    logo: httpsUrlOnly(raw.logo),
+    types,
+    resources,
+    stream: { types: [...streamTypes], idPrefixes: [...streamIdPrefixes] },
+    catalogs: normalizeCatalogs(raw.catalogs, types),
+    enabled: false,
+  };
+}
+
+/** Repairs addons loaded from localStorage field by field; drops unusable entries. */
+export function cleanStoredAddons(value) {
+  if (!Array.isArray(value)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue;
+    const url = normalizeManifestUrl(item.url);
+    if (!url || seen.has(url)) continue;
+    const id = cleanText(item.id, 120);
+    const name = cleanText(item.name, 80);
+    if (!id || !name) continue;
+    const types = cleanStringList(item.types, { max: 20, maxLen: 40, lower: true });
+    const resources = cleanStringList(item.resources, { max: 20, maxLen: 40, lower: true });
+    const streamRaw = item.stream && typeof item.stream === 'object' ? item.stream : {};
+    const streamTypesRaw = Array.isArray(streamRaw.types) ? streamRaw.types : types;
+    const streamTypes = cleanStringList(streamTypesRaw, { max: 20, maxLen: 40, lower: true });
+    const streamIdPrefixes = cleanStringList(streamRaw.idPrefixes, { max: 40, maxLen: 40 });
+    const catalogs = [];
+    for (const cat of Array.isArray(item.catalogs) ? item.catalogs : []) {
+      if (!cat || typeof cat !== 'object') continue;
+      const type = cat.type === 'movie' || cat.type === 'series' ? cat.type : '';
+      const cid = cleanText(cat.id, 120);
+      if (!type || !cid) continue;
+      catalogs.push({
+        type,
+        id: cid,
+        name: cleanText(cat.name, 80) || cid,
+        requiredExtra: cat.requiredExtra === true,
+      });
+      if (catalogs.length >= 50) break;
+    }
+    out.push({
+      url,
+      base: baseFromManifestUrl(url),
+      id,
+      name,
+      version: cleanText(item.version, 40),
+      description: cleanMultiline(item.description, 400),
+      logo: httpsUrlOnly(item.logo),
+      types,
+      resources,
+      stream: { types: streamTypes, idPrefixes: streamIdPrefixes },
+      catalogs,
+      enabled: item.enabled === true,
+    });
+    seen.add(url);
+    if (out.length >= STREMIO_MAX_ADDONS) break;
+  }
+  return out;
+}
+
+/**
+ * Addons that may actually be used: the master switch must be on and each addon must be
+ * explicitly enabled. New and previously stored addons default to disabled.
+ */
+export function activeStremioAddons(value, masterEnabled = false) {
+  if (masterEnabled !== true) return [];
+  return cleanStoredAddons(value).filter((addon) => addon.enabled === true);
+}
+
+/* ---------------------------------- matching ---------------------------------- */
+
+/** Favorite-compatible provider id (`[a-z0-9][a-z0-9._-]{0,63}`) derived from the addon base URL. */
+export function stremioProviderId(addon) {
+  const raw = typeof addon === 'string' ? addon : addon?.base || addon?.url || '';
+  const text = String(raw || '').trim().replace(/\/+$/, '').toLowerCase();
+  return `stremio-${fnv1a(text)}`;
+}
+
+function idPrefixesMatch(idPrefixes, baseId) {
+  if (!Array.isArray(idPrefixes) || idPrefixes.length === 0) return true;
+  return idPrefixes.some((prefix) => typeof prefix === 'string' && prefix && baseId.startsWith(prefix));
+}
+
+export function addonSupportsStream(addon, type, baseId) {
+  if (!addon || typeof addon !== 'object') return false;
+  const resources = Array.isArray(addon.resources) ? addon.resources : [];
+  if (!resources.includes('stream')) return false;
+  const stream = addon.stream && typeof addon.stream === 'object' ? addon.stream : {};
+  const types = Array.isArray(stream.types) ? stream.types : Array.isArray(addon.types) ? addon.types : [];
+  if (!types.includes(type)) return false;
+  return idPrefixesMatch(stream.idPrefixes, baseId);
+}
+
+/**
+ * Picks the stream id to request (IMDb `tt...` preferred over `tmdb:<id>`) and the addons
+ * that can answer for the title type and id prefix.
+ */
+export function planStremioStreams(addons, { type, imdbId = '', tmdbId = null, season = null, episode = null } = {}) {
+  const list = cleanStoredAddons(addons);
+  if (!list.length) return null;
+  if (type !== 'movie' && type !== 'series') return null;
+  const isSeries = type === 'series';
+  if (isSeries) {
+    const s = Number(season);
+    const e = Number(episode);
+    if (!Number.isInteger(s) || !Number.isInteger(e) || s < 0 || e < 1) return null;
+  }
+  const imdb = IMDB_ID_RE.test(String(imdbId || '').trim()) ? String(imdbId).trim() : '';
+  const tm = Number(tmdbId);
+  const tmdb = Number.isInteger(tm) && tm > 0 ? tm : null;
+  const candidates = [];
+  if (imdb) candidates.push(imdb);
+  if (tmdb) candidates.push(`tmdb:${tmdb}`);
+  if (!candidates.length) return null;
+
+  let chosen = '';
+  let eligible = [];
+  for (const baseId of candidates) {
+    const matched = list.filter((addon) => addonSupportsStream(addon, type, baseId));
+    if (matched.length) {
+      chosen = baseId;
+      eligible = matched;
+      break;
+    }
+  }
+  if (!chosen) return null;
+  return {
+    type,
+    baseId: chosen,
+    id: isSeries ? `${chosen}:${Number(season)}:${Number(episode)}` : chosen,
+    addons: eligible,
+  };
+}
+
+export function streamUrl(base, type, id) {
+  const root = String(base || '').replace(/\/+$/, '');
+  // Keep ':' separators readable for Stremio ids like `tmdb:550` and `tt0944947:1:1`.
+  const idPath = String(id || '')
+    .split(':')
+    .map((part) => encodeURIComponent(part))
+    .join(':');
+  return `${root}/stream/${encodeURIComponent(type)}/${idPath}.json`;
+}
+
+export function catalogUrl(base, type, catalogId) {
+  const root = String(base || '').replace(/\/+$/, '');
+  return `${root}/catalog/${encodeURIComponent(type)}/${encodeURIComponent(catalogId)}.json`;
+}
+
+/* ------------------------------ playable filtering ------------------------------ */
+
+/** Classifies a stream URL as browser-playable HLS/MP4/WebM, or null when unsupported. */
+export function classifyMediaUrl(raw) {
+  const url = parseAllowedUrl(typeof raw === 'string' ? raw : '', { allowLocalHttp: true });
+  if (!url) return null;
+  const path = url.pathname.toLowerCase();
+  const segment = path.slice(path.lastIndexOf('/') + 1);
+  const dot = segment.lastIndexOf('.');
+  if (dot >= 0) {
+    const kind = MEDIA_EXTENSIONS.get(segment.slice(dot));
+    return kind ? { url: url.href, kind } : null;
+  }
+  if (HLS_PATH_HINT.test(path)) return { url: url.href, kind: 'hls' };
+  return null;
+}
+
+export function detectQuality(text) {
+  const s = String(text || '');
+  const match = s.match(/\b(2160p|1440p|1080p|720p|576p|480p|360p|240p)\b/i);
+  if (match) return match[1].toLowerCase();
+  if (/\b(?:4k|uhd)\b/i.test(s)) return '2160p';
+  return 'Auto';
+}
+
+function streamLabel(stream) {
+  const name = cleanText(stream?.name, 80);
+  const title = cleanText(stream?.title, 90);
+  const description = cleanText(stream?.description, 100);
+  let secondary = title || description;
+  if (secondary && name && secondary.toLowerCase() === name.toLowerCase()) secondary = '';
+  if (secondary && !name) return secondary.slice(0, 110);
+  if (secondary && name && primaryIncludes(name, secondary)) return name;
+  return [name, secondary].filter(Boolean).join(' — ').slice(0, 110) || 'Stream';
+}
+
+function primaryIncludes(primary, secondary) {
+  return primary.toLowerCase().includes(secondary.toLowerCase());
+}
+
+/**
+ * Converts one Stremio stream into a Reelraid direct source, or null when the link is not
+ * browser-playable. Torrents (`infoHash`), external links, YouTube ids, MKV/MPD and non-HTTPS
+ * URLs are rejected. `behaviorHints.notWebReady` is ignored on purpose: proxy HLS links are
+ * still playable and `proxyHeaders` cannot be applied to browser media requests.
+ */
+export function sourceFromStream(stream, addon) {
+  if (!stream || typeof stream !== 'object' || Array.isArray(stream)) return null;
+  if (!addon || typeof addon !== 'object') return null;
+  if (typeof stream.url !== 'string' || !stream.url.trim()) return null;
+  const media = classifyMediaUrl(stream.url);
+  if (!media) return null;
+  const providerId = stremioProviderId(addon);
+  const providerName = cleanText(addon.name, 80) || 'Stremio addon';
+  const quality = detectQuality([stream.name, stream.title, stream.description].map((v) => cleanText(v, 200)).join(' '));
+  return {
+    id: `stremio:${providerId.slice('stremio-'.length)}:${fnv1a(media.url)}`,
+    providerId,
+    providerName,
+    mode: 'direct',
+    kind: media.kind,
+    label: streamLabel(stream),
+    quality,
+    language: '',
+    subtitleLanguages: [],
+    url: media.url,
+    origin: 'stremio',
+  };
+}
+
+/** Converts a stream payload, deduplicating URLs against `seenUrls` and within the addon. */
+export function extractPlayableSources(payload, addon, options = {}) {
+  const streams = Array.isArray(payload?.streams) ? payload.streams : [];
+  const seen = options.seenUrls instanceof Set ? options.seenUrls : new Set();
+  const maxStreams = Number.isInteger(options.maxStreams) ? options.maxStreams : STREMIO_MAX_STREAMS_PER_ADDON;
+  const maxScan = Number.isInteger(options.maxScan) ? options.maxScan : STREMIO_MAX_STREAM_SCAN;
+  const sources = [];
+  let scanned = 0;
+  let rejected = 0;
+  for (const stream of streams) {
+    if (sources.length >= maxStreams || scanned >= maxScan) break;
+    scanned += 1;
+    const source = sourceFromStream(stream, addon);
+    if (!source || seen.has(source.url)) {
+      rejected += 1;
+      continue;
+    }
+    seen.add(source.url);
+    sources.push(source);
+  }
+  return { sources, scanned, rejected, truncated: streams.length > scanned };
+}
+
+/* ---------------------------------- fetching ---------------------------------- */
+
+/** AbortSignal that follows every input signal (AbortSignal.any with a manual fallback). */
+export function anySignal(signals) {
+  const list = (Array.isArray(signals) ? signals : [signals]).filter(Boolean);
+  if (list.length === 0) return undefined;
+  if (list.length === 1) return list[0];
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.any === 'function') return AbortSignal.any(list);
+  const controller = new AbortController();
+  const cleanups = [];
+  const abortFrom = (source) => {
+    for (const off of cleanups) off();
+    if (!controller.signal.aborted) controller.abort(source?.reason);
+  };
+  for (const source of list) {
+    if (source.aborted) {
+      abortFrom(source);
+      return controller.signal;
+    }
+    const onAbort = () => abortFrom(source);
+    source.addEventListener('abort', onAbort, { once: true });
+    cleanups.push(() => source.removeEventListener('abort', onAbort));
+  }
+  return controller.signal;
+}
+
+/** Reads a fetch Response body up to `maxBytes` and parses it as JSON. */
+export async function readJsonCapped(res, maxBytes = STREMIO_STREAM_BODY_LIMIT) {
+  const declaredHeader = res?.headers?.get?.('content-length');
+  const declared = declaredHeader !== null && declaredHeader !== undefined ? Number(declaredHeader) : NaN;
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    try {
+      await res.body?.cancel?.();
+    } catch {
+      /* body already closed or locked */
+    }
+    throw new StremioFetchError('Addon response is too large.', 'too_large');
+  }
+
+  let text = '';
+  let total = 0;
+  const body = res?.body;
+  if (body && typeof body.getReader === 'function') {
+    const reader = body.getReader();
+    const decoder = new TextDecoder();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const chunk = value instanceof Uint8Array ? value : new TextEncoder().encode(String(value));
+        total += chunk.byteLength;
+        if (total > maxBytes) {
+          try {
+            await reader.cancel();
+          } catch {
+            /* stream already closed */
+          }
+          throw new StremioFetchError('Addon response is too large.', 'too_large');
+        }
+        text += decoder.decode(chunk, { stream: true });
+      }
+      text += decoder.decode();
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        /* lock already released */
+      }
+    }
+  } else {
+    text = typeof res?.text === 'function' ? await res.text() : '';
+    if (new TextEncoder().encode(text).byteLength > maxBytes) {
+      throw new StremioFetchError('Addon response is too large.', 'too_large');
+    }
+  }
+
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new StremioFetchError('Addon did not return valid JSON.', 'bad_json');
+  }
+}
+
+async function fetchAddonJson(url, { signal, timeoutMs = 0, maxBytes = STREMIO_STREAM_BODY_LIMIT, fetchImpl } = {}) {
+  const doFetch = fetchImpl || globalThis.fetch;
+  if (typeof doFetch !== 'function') throw new StremioFetchError('Fetch is not available in this browser.', 'network');
+  const signals = [];
+  if (signal) signals.push(signal);
+  if (timeoutMs > 0 && typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    signals.push(AbortSignal.timeout(timeoutMs));
+  }
+  const combined = anySignal(signals);
+  let res;
+  try {
+    res = await doFetch(url, {
+      method: 'GET',
+      mode: 'cors',
+      credentials: 'omit',
+      cache: 'no-store',
+      redirect: 'follow',
+      signal: combined,
+    });
+  } catch (err) {
+    if (signal?.aborted) {
+      if (signal.reason === 'stremio-timeout') {
+        throw new StremioFetchError('Timed out waiting for the addon.', 'timeout');
+      }
+      throw new StremioFetchError('Request cancelled.', 'aborted', { aborted: true });
+    }
+    if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+      throw new StremioFetchError('Addon request timed out.', 'timeout');
+    }
+    throw new StremioFetchError('Could not reach the addon — offline, CORS-blocked, or unreachable.', 'network');
+  }
+  if (!res || !res.ok) {
+    try {
+      await res?.body?.cancel?.();
+    } catch {
+      /* body already consumed */
+    }
+    throw new StremioFetchError(`Addon answered HTTP ${res?.status ?? 'error'}.`, 'http');
+  }
+  return readJsonCapped(res, maxBytes);
+}
+
+/** Fetches and validates an addon manifest from its URL. */
+export async function fetchManifest(inputUrl, { signal, fetchImpl, timeoutMs = STREMIO_MANIFEST_TIMEOUT_MS } = {}) {
+  const url = normalizeManifestUrl(inputUrl);
+  if (!url) throw new StremioFetchError('Enter a valid https:// addon manifest URL.', 'bad_url');
+  const raw = await fetchAddonJson(url, { signal, timeoutMs, maxBytes: STREMIO_MANIFEST_BODY_LIMIT, fetchImpl });
+  return normalizeManifest(raw, url);
+}
+
+/**
+ * Fetches one source addon's streams in the viewer's browser. Never throws for network,
+ * HTTP, size, JSON or abort failures — returns `{ ok: false, error, code, aborted }`.
+ */
+export async function fetchStreamsFromAddon(addon, { type, id, signal, fetchImpl, maxBytes, maxStreams, seenUrls } = {}) {
+  if (!addon || typeof addon !== 'object' || !addon.base) {
+    return { ok: false, error: 'Addon is missing a base URL.', code: 'bad_addon' };
+  }
+  const url = streamUrl(addon.base, type, id);
+  try {
+    const payload = await fetchAddonJson(url, {
+      signal,
+      timeoutMs: 0,
+      maxBytes: maxBytes ?? STREMIO_STREAM_BODY_LIMIT,
+      fetchImpl,
+    });
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return { ok: false, error: 'Addon returned an unexpected payload.', code: 'bad_payload' };
+    }
+    if (payload.streams !== undefined && !Array.isArray(payload.streams)) {
+      return { ok: false, error: 'Addon returned an unexpected payload.', code: 'bad_payload' };
+    }
+    const extracted = extractPlayableSources(payload, addon, { seenUrls, maxStreams });
+    return { ok: true, addonId: addon.id, addonName: addon.name, ...extracted };
+  } catch (err) {
+    if (signal?.aborted && signal.reason === 'stremio-timeout') {
+      return { ok: false, aborted: false, error: 'Timed out waiting for the addon.', code: 'timeout' };
+    }
+    if (err?.aborted || err?.code === 'aborted' || signal?.aborted) {
+      return { ok: false, aborted: true, error: 'Cancelled.', code: 'aborted' };
+    }
+    return {
+      ok: false,
+      error: err?.message || 'Addon request failed.',
+      code: err?.code || 'error',
+      aborted: false,
+    };
+  }
+}
+
+/* ---------------------------------- catalogs ---------------------------------- */
+
+/** Normalizes one catalog meta into a card-ready item that can be resolved server-side. */
+export function catalogMeta(raw, fallbackType = 'movie') {
+  if (!raw || typeof raw !== 'object') return null;
+  const type = raw.type === 'series' || raw.type === 'movie' ? raw.type : fallbackType === 'series' ? 'series' : 'movie';
+  const id = cleanText(raw.id, 120);
+  const name = cleanText(raw.name || raw.title, 140);
+  if (!name) return null;
+  const imdbId = IMDB_ID_RE.test(id) ? id : IMDB_ID_RE.test(String(raw.imdb_id || '')) ? String(raw.imdb_id) : '';
+  let tmdbId = null;
+  const fromId = /^tmdb:(\d+)$/.exec(id);
+  if (fromId) tmdbId = Number(fromId[1]);
+  else {
+    const candidate = Number(raw.moviedb_id ?? raw.tmdb_id ?? NaN);
+    if (Number.isInteger(candidate) && candidate > 0) tmdbId = candidate;
+  }
+  if (!id && !imdbId && !tmdbId) return null;
+  const yearMatch = /\b((?:19|20)\d{2})\b/.exec(String(raw.releaseInfo ?? raw.release_info ?? raw.year ?? ''));
+  const year = yearMatch ? Number(yearMatch[1]) : null;
+  const poster = httpsUrlOnly(raw.poster) || `/api/art/poster/${encodeURIComponent(name)}.svg`;
+  const ratingRaw = Number(raw.imdbRating ?? raw.rating);
+  const rating = Number.isFinite(ratingRaw) && ratingRaw > 0 ? ratingRaw : 0;
+  return {
+    key: `${type}:${id || imdbId || `tmdb:${tmdbId}`}`,
+    id,
+    type,
+    title: name,
+    name,
+    year,
+    poster,
+    rating,
+    imdbId,
+    tmdbId,
+  };
+}
+
+/** Fetches one catalog page (no required extra params) with a bounded timeout and body cap. */
+export async function fetchCatalogPage(addon, catalog, { signal, fetchImpl, timeoutMs = STREMIO_CATALOG_TIMEOUT_MS, maxBytes } = {}) {
+  if (!addon || typeof addon !== 'object' || !addon.base || !catalog?.id) {
+    return { ok: false, error: 'Catalog is missing an addon or id.', code: 'bad_catalog' };
+  }
+  try {
+    const url = catalogUrl(addon.base, catalog.type, catalog.id);
+    const payload = await fetchAddonJson(url, {
+      signal,
+      timeoutMs,
+      maxBytes: maxBytes ?? STREMIO_CATALOG_BODY_LIMIT,
+      fetchImpl,
+    });
+    const metas = Array.isArray(payload?.metas) ? payload.metas : [];
+    const items = [];
+    const seen = new Set();
+    for (const raw of metas) {
+      if (items.length >= STREMIO_MAX_CATALOG_ITEMS) break;
+      const item = catalogMeta(raw, catalog.type);
+      if (!item || seen.has(item.key)) continue;
+      seen.add(item.key);
+      items.push(item);
+    }
+    return { ok: true, items };
+  } catch (err) {
+    return {
+      ok: false,
+      aborted: Boolean(err?.aborted || err?.code === 'aborted'),
+      error: err?.message || 'Catalog request failed.',
+      code: err?.code || 'error',
+    };
+  }
+}
+
+/** Picks the home-page catalog rows: no required extra params, capped per addon and overall. */
+export function selectStremioCatalogs(addons, { maxPerAddon = STREMIO_MAX_CATALOGS_PER_ADDON, maxRows = STREMIO_MAX_CATALOG_ROWS } = {}) {
+  const rows = [];
+  for (const addon of cleanStoredAddons(addons)) {
+    if (!addon.catalogs.length) continue;
+    let used = 0;
+    for (const catalog of addon.catalogs) {
+      if (used >= maxPerAddon || rows.length >= maxRows) break;
+      if (catalog.requiredExtra) continue;
+      const typeLabel = catalog.type === 'series' ? 'Series' : 'Movies';
+      rows.push({
+        addon,
+        catalog,
+        title: `${addon.name} · ${catalog.name} · ${typeLabel}`,
+      });
+      used += 1;
+    }
+    if (rows.length >= maxRows) break;
+  }
+  return rows;
+}

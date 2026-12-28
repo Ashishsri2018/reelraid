@@ -30,6 +30,25 @@ api.get('/providers', (_req, res) => {
   res.json({ providers: listPublicProviders() });
 });
 
+// Resolves a Stremio catalog item to a local title slug (local hit, then TMDB when configured).
+// Stremio addon manifests/streams are fetched by the browser, never here.
+api.post('/stremio/resolve', async (req, res) => {
+  const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+  const type = body.type;
+  if (type !== 'movie' && type !== 'series') {
+    throw new ApiError(400, 'bad_request', 'type must be movie or series.');
+  }
+  const imdbId = typeof body.imdbId === 'string' ? body.imdbId.trim() : '';
+  const tmdbId = body.tmdbId;
+  if (tmdbId !== undefined && tmdbId !== null && tmdbId !== '' && toInt(tmdbId, null) === null) {
+    throw new ApiError(400, 'bad_request', 'tmdbId must be a positive integer.');
+  }
+  if (!imdbId && (tmdbId === undefined || tmdbId === null || tmdbId === '')) {
+    throw new ApiError(400, 'bad_request', 'Provide imdbId or tmdbId.');
+  }
+  res.json(await catalog.resolveStremioTitle({ type, imdbId, tmdbId }));
+});
+
 // Generated poster/backdrop art for titles without an image, and for the bundled demo catalog.
 api.get('/art/:kind/:file', (req, res) => {
   const { kind } = req.params;

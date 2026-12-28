@@ -814,6 +814,7 @@ export function createPlayer({
       iframe.classList.remove('hidden');
       embedTools.classList.remove('hidden');
       root.classList.add('is-embed');
+      root.dataset.state = 'embed';
       bannerDismissedFor = -1;
       suppressedProbes.delete(currentSource.id);
       setLoading(true, 'Loading embed…');
@@ -1340,6 +1341,134 @@ export function createPlayer({
   return {
     selectSource,
     retryAll,
+    /**
+     * Appends sources that arrived after the player was created (e.g. Stremio addons).
+     * Existing playback is untouched; if nothing is playing yet or every source failed,
+     * the first added source is loaded immediately.
+     */
+    addSources(extra) {
+      if (destroyed) return 0;
+      const list = Array.isArray(extra) ? extra : [];
+      const seenIds = new Set(sources.map((s) => s?.id).filter(Boolean));
+      const seenUrls = new Set(sources.map((s) => s?.url).filter(Boolean));
+      const added = [];
+      for (const src of list) {
+        if (!src || typeof src !== 'object' || !src.url) continue;
+        if ((src.id && seenIds.has(src.id)) || seenUrls.has(src.url)) continue;
+        if (src.id) seenIds.add(src.id);
+        seenUrls.add(src.url);
+        sources.push(src);
+        added.push(src);
+      }
+      if (!added.length) return 0;
+      const firstNew = sources.length - added.length;
+      const failedState = root.classList.contains('is-failed');
+      const idle = currentIndex < 0 || !currentSource || root.dataset.state === 'idle';
+      if (failedState && failNextIndex < 0) {
+        failNextIndex = firstNew;
+        tryNextFailed();
+      } else if (idle && !failedState) {
+        loadSource(firstNew);
+      }
+      return added.length;
+    },
+    /**
+     * Removes sources matching the predicate (e.g. a Stremio addon switched off in Settings).
+     * If the active source is removed, playback moves to an untried remaining source, or goes idle
+     * when none are left. Returns the number of sources removed.
+     */
+    removeSources(predicate) {
+      if (destroyed || typeof predicate !== 'function') return 0;
+      const remove = new Set();
+      for (let i = 0; i < sources.length; i++) {
+        if (predicate(sources[i], i)) remove.add(i);
+      }
+      if (!remove.size) return 0;
+
+      const wasCurrent = currentIndex >= 0 && remove.has(currentIndex);
+      const firstRemoved = Math.min(...remove);
+      const oldPreferred = preferredStart;
+      const oldFailNext = failNextIndex;
+      const remaining = [];
+      const indexMap = new Map();
+      for (let i = 0; i < sources.length; i++) {
+        if (remove.has(i)) continue;
+        indexMap.set(i, remaining.length);
+        remaining.push(sources[i]);
+      }
+      sources.length = 0;
+      sources.push(...remaining);
+
+      const remappedFailed = new Set();
+      for (const i of failed) {
+        if (indexMap.has(i)) remappedFailed.add(indexMap.get(i));
+      }
+      failed.clear();
+      for (const i of remappedFailed) failed.add(i);
+
+      if (currentIndex >= 0) {
+        if (wasCurrent) {
+          currentIndex = -1;
+          currentSource = null;
+        } else {
+          currentIndex = indexMap.get(currentIndex);
+          currentSource = sources[currentIndex];
+        }
+      }
+
+      if (remove.has(oldPreferred)) preferredStart = Math.min(firstRemoved, Math.max(0, sources.length - 1));
+      else if (indexMap.has(oldPreferred)) preferredStart = indexMap.get(oldPreferred);
+      else preferredStart = Math.min(firstRemoved, Math.max(0, sources.length - 1));
+
+      if (oldFailNext >= 0) {
+        if (indexMap.has(oldFailNext)) {
+          failNextIndex = indexMap.get(oldFailNext);
+        } else {
+          failNextIndex = -1;
+          for (let i = 0; i < sources.length; i++) {
+            if (!failed.has(i)) {
+              failNextIndex = i;
+              break;
+            }
+          }
+        }
+      }
+
+      if (wasCurrent) {
+        if (!sources.length) {
+          teardownMedia({ keepResume: false });
+          mode = 'video';
+          currentIndex = -1;
+          currentSource = null;
+          video.classList.add('hidden');
+          if (typeof onSourceChange === 'function') onSourceChange(-1, null);
+          return remove.size;
+        }
+        let next = sources.findIndex((_, i) => !failed.has(i));
+        if (next < 0) next = Math.min(firstRemoved, sources.length - 1);
+        hideWafOverlay();
+        hideWafBanner();
+        failOverlay.classList.add('hidden');
+        root.classList.remove('is-failed');
+        loadSource(next, { auto: true });
+        return remove.size;
+      }
+
+      if (wafNextBtn) wafNextBtn.classList.toggle('hidden', sources.length < 2);
+      if (root.classList.contains('is-failed')) {
+        failNextBtn.classList.toggle('hidden', failNextIndex < 0);
+        failNextBtn.classList.toggle('btn-primary', failNextIndex >= 0);
+        failNextBtn.classList.toggle('btn-ghost', failNextIndex < 0);
+        if (failNextIndex < 0) failText.textContent = 'None of the sources would play here.';
+        failDetails.replaceChildren(
+          ...[...failed].map((i) => {
+            const s = sources[i];
+            return h('div', { class: 'fail-row' }, h('strong', null, s?.providerName || 'Source'), ` · ${s?.label || ''}`);
+          }),
+        );
+      }
+      return remove.size;
+    },
     /** Merges server-side WAF/framing probe results by source id (called after ?embedProbe=1 answers). */
     updateEmbedProbes(probes) {
       if (destroyed || !probes || typeof probes !== 'object') return;

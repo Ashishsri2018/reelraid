@@ -45,6 +45,9 @@ test('defaults and normalization keep valid fields and repair invalid ones per f
     preferredResolution: 'auto',
     favoriteProviders: [],
     autoSwitchOnFail: true,
+    stremioEnabled: false,
+    stremioAddons: [],
+    stremioTimeoutSec: 60,
   });
   assert.ok(Object.isFrozen(DEFAULT_PREFS));
 
@@ -61,6 +64,9 @@ test('defaults and normalization keep valid fields and repair invalid ones per f
     preferredResolution: '720p',
     favoriteProviders: ['demo', 'vidfast'],
     autoSwitchOnFail: false,
+    stremioEnabled: false,
+    stremioAddons: [],
+    stremioTimeoutSec: 60,
   });
 
   // Garbage in every field falls back to each field's own default.
@@ -71,6 +77,46 @@ test('defaults and normalization keep valid fields and repair invalid ones per f
   assert.equal(normalizePrefs({ streamLanguage: 'pt-br' }).streamLanguage, 'pt-br');
   assert.equal(normalizePrefs({ subtitleLanguage: 'zh' }).subtitleLanguage, 'zh');
   assert.equal(normalizePrefs({ autoSwitchOnFail: false }).autoSwitchOnFail, false);
+});
+
+test('Stremio prefs keep only usable addons and clamp the source timeout', () => {
+  const rawAddon = {
+    url: 'https://addon.example/config/manifest.json',
+    base: 'https://addon.example/config',
+    id: 'com.example.addon',
+    name: 'Example Addon',
+    version: '1.2.3',
+    description: 'line one\n\n\n\nline two',
+    logo: 'https://addon.example/logo.png',
+    types: ['movie', 'series', 'bogus'],
+    resources: ['catalog', 'stream'],
+    stream: { types: ['movie', 'series'], idPrefixes: ['tt', 'tmdb:'] },
+    catalogs: [
+      { type: 'movie', id: 'top', name: 'Top Movies', requiredExtra: false },
+      { type: 'series', id: 'trending', name: 'Trending', requiredExtra: true },
+      { type: 'tv', id: 'bad', name: 'Bad' },
+    ],
+  };
+  const cleaned = normalizePrefs({
+    stremioAddons: [rawAddon, { url: 'http://insecure.example/manifest.json', id: 'x', name: 'X' }, rawAddon, 'junk'],
+    stremioTimeoutSec: 999,
+  });
+  assert.equal(cleaned.stremioTimeoutSec, 180);
+  assert.equal(cleaned.stremioAddons.length, 1);
+  assert.equal(cleaned.stremioAddons[0].url, 'https://addon.example/config/manifest.json');
+  assert.equal(cleaned.stremioAddons[0].base, 'https://addon.example/config');
+  assert.equal(cleaned.stremioAddons[0].stream.idPrefixes[0], 'tt');
+  assert.deepEqual(cleaned.stremioAddons[0].catalogs.map((c) => c.id), ['top', 'trending']);
+  assert.equal(cleaned.stremioAddons[0].catalogs[1].requiredExtra, true);
+  assert.equal(cleaned.stremioAddons[0].enabled, false);
+  assert.equal(cleaned.stremioEnabled, false);
+  assert.equal(normalizePrefs({ stremioEnabled: true }).stremioEnabled, true);
+  assert.equal(normalizePrefs({ stremioEnabled: 'yes' }).stremioEnabled, false);
+  assert.equal(normalizePrefs({ stremioAddons: [{ ...rawAddon, enabled: true }] }).stremioAddons[0].enabled, true);
+  assert.equal(normalizePrefs({ stremioAddons: [{ ...rawAddon, enabled: 'true' }] }).stremioAddons[0].enabled, false);
+  assert.equal(normalizePrefs({ stremioTimeoutSec: -5 }).stremioTimeoutSec, 5);
+  assert.equal(normalizePrefs({ stremioTimeoutSec: 'abc' }).stremioTimeoutSec, 60);
+  assert.equal(normalizePrefs({ stremioTimeoutSec: 72.6 }).stremioTimeoutSec, 73);
 });
 
 test('storage round-trips normalized prefs and survives missing, corrupt or partial data', () => {
@@ -91,6 +137,9 @@ test('storage round-trips normalized prefs and survives missing, corrupt or part
     preferredResolution: 'auto',
     favoriteProviders: [],
     autoSwitchOnFail: false,
+    stremioEnabled: false,
+    stremioAddons: [],
+    stremioTimeoutSec: 60,
   });
 
   const written = writePrefs({ streamLanguage: 'ES', favoriteProviders: ['vidfast', 'vidfast', 'nope id'] }, storage);

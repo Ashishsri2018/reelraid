@@ -13,9 +13,10 @@ const CSP = [
   "script-src 'self'",
   "worker-src 'self' blob:",
   "style-src 'self' 'unsafe-inline'",
-  "img-src 'self' data: https://image.tmdb.org",
-  "media-src 'self' blob:",
-  "connect-src 'self'",
+  // Stremio addons run in the browser: posters, streams and JSON fetches come from addon hosts.
+  "img-src 'self' data: https:",
+  "media-src 'self' blob: https:",
+  "connect-src 'self' https:",
   'frame-src https:',
   "font-src 'self'",
   "object-src 'none'",

@@ -3,6 +3,12 @@
  * Pure normalization/sorting helpers are exported for tests; browser-only bits are guarded.
  */
 
+import {
+  STREMIO_TIMEOUT_DEFAULT,
+  cleanStoredAddons,
+  normalizeStremioTimeout,
+} from './stremio.js';
+
 export const PREFS_KEY = 'rr_prefs_v1';
 
 export const DEFAULT_PREFS = Object.freeze({
@@ -11,6 +17,9 @@ export const DEFAULT_PREFS = Object.freeze({
   preferredResolution: 'auto',
   favoriteProviders: Object.freeze([]),
   autoSwitchOnFail: true,
+  stremioEnabled: false,
+  stremioAddons: Object.freeze([]),
+  stremioTimeoutSec: STREMIO_TIMEOUT_DEFAULT,
 });
 
 export const LANGUAGE_OPTIONS = Object.freeze([
@@ -101,6 +110,9 @@ export function normalizePrefs(raw) {
     preferredResolution: cleanResolution(src.preferredResolution) || DEFAULT_PREFS.preferredResolution,
     favoriteProviders: cleanFavorites(src.favoriteProviders),
     autoSwitchOnFail: typeof src.autoSwitchOnFail === 'boolean' ? src.autoSwitchOnFail : DEFAULT_PREFS.autoSwitchOnFail,
+    stremioEnabled: src.stremioEnabled === true,
+    stremioAddons: cleanStoredAddons(src.stremioAddons),
+    stremioTimeoutSec: normalizeStremioTimeout(src.stremioTimeoutSec),
   };
 }
 

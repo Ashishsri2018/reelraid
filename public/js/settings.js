@@ -9,6 +9,15 @@ import {
   savePrefs,
   toggleFavoriteProvider,
 } from './prefs.js';
+import {
+  STREMIO_TIMEOUT_DEFAULT,
+  STREMIO_TIMEOUT_MAX,
+  STREMIO_TIMEOUT_MIN,
+  fetchManifest,
+  normalizeManifestUrl,
+  normalizeStremioTimeout,
+  stremioProviderId,
+} from './stremio.js';
 
 function languageOptions(current, { includeOff = false, anyLabel }) {
   const options = [h('option', { value: 'any', selected: current === 'any' }, anyLabel)];
@@ -43,10 +52,29 @@ function providerMeta(p) {
   return parts.join(' · ');
 }
 
-/** Global settings dialog: playback preferences, auto-failover and favorite providers. */
+function addonHostLabel(addon) {
+  try {
+    return new URL(addon.base || addon.url).host;
+  } catch {
+    return addon.base || addon.url || '';
+  }
+}
+
+function addonMeta(addon) {
+  const labels = [];
+  if (addon.resources?.includes('stream')) labels.push('sources');
+  if (addon.catalogs?.length) labels.push(`${addon.catalogs.length} catalog${addon.catalogs.length === 1 ? '' : 's'}`);
+  if (addon.version) labels.push(`v${addon.version}`);
+  const head = addonHostLabel(addon);
+  return labels.length ? `${head} · ${labels.join(' · ')}` : head;
+}
+
+/** Global settings dialog: playback preferences, auto-failover, favorites and Stremio addons. */
 export function openSettingsModal() {
   const saved = loadPrefs();
   let favorites = new Set(saved.favoriteProviders);
+  let addons = saved.stremioAddons.map((a) => ({ ...a }));
+  let pendingAdd = null;
   let providers = null;
   let closed = false;
 
@@ -124,6 +152,190 @@ export function openSettingsModal() {
     providerHost.replaceChildren(...rows);
   }
 
+  /* ------------------------------ Stremio addons ------------------------------ */
+
+  const stremioMasterInput = h('input', {
+    class: 'switch',
+    type: 'checkbox',
+    name: 'stremioEnabled',
+    role: 'switch',
+    checked: saved.stremioEnabled === true,
+    'aria-label': 'Enable Stremio addons',
+  });
+  const addonUrlInput = h('input', {
+    class: 'input',
+    type: 'text',
+    name: 'stremioAddonUrl',
+    placeholder: 'https://addon.example/manifest.json',
+    autocomplete: 'off',
+    spellcheck: 'false',
+    inputmode: 'url',
+    'aria-label': 'Stremio addon manifest URL',
+  });
+  const addBtn = h('button', { class: 'btn btn-ghost btn-sm settings-addon-add', type: 'submit' }, 'Add');
+  const addonStatus = h('p', { class: 'settings-addon-status', role: 'status', hidden: true });
+  const addonHost = h('div', { class: 'settings-addons' });
+  const timeoutInput = h('input', {
+    class: 'input settings-timeout-input',
+    type: 'number',
+    name: 'stremioTimeoutSec',
+    min: String(STREMIO_TIMEOUT_MIN),
+    max: String(STREMIO_TIMEOUT_MAX),
+    step: '5',
+    value: String(saved.stremioTimeoutSec),
+    inputmode: 'numeric',
+    'aria-label': 'Stremio source timeout in seconds',
+  });
+
+  function setAddonStatus(text, kind = 'hint') {
+    addonStatus.hidden = !text;
+    addonStatus.textContent = text || '';
+    addonStatus.classList.toggle('is-error', kind === 'error');
+    addonStatus.classList.toggle('is-ok', kind === 'ok');
+  }
+
+  function renderAddons() {
+    if (closed) return;
+    if (!addons.length) {
+      addonHost.replaceChildren(
+        h(
+          'p',
+          { class: 'form-hint settings-providers-note' },
+          'No Stremio addons configured yet. Add one by manifest URL — new addons start disabled.',
+        ),
+      );
+      return;
+    }
+    const rows = addons.map((addon, index) => {
+      const pid = stremioProviderId(addon);
+      const isFav = favorites.has(pid);
+      const isEnabled = addon.enabled === true;
+      const starBtn = h(
+        'button',
+        {
+          class: `star-btn settings-addon-star ${isFav ? 'is-fav' : ''}`,
+          type: 'button',
+          'aria-pressed': isFav ? 'true' : 'false',
+          'aria-label': `${isFav ? 'Remove' : 'Add'} ${addon.name} ${isFav ? 'from' : 'to'} favorites`,
+          title: isFav ? 'Favorite — loads first' : 'Mark as favorite',
+        },
+        icon('star', 16),
+      );
+      starBtn.addEventListener('click', () => {
+        favorites = new Set(toggleFavoriteProvider(pid, { favoriteProviders: [...favorites] }));
+        renderAddons();
+      });
+      const flag = h('span', { class: 'settings-addon-flag' }, isEnabled ? 'Enabled' : 'Disabled');
+      const enableBtn = h('input', {
+        class: 'switch settings-addon-switch',
+        type: 'checkbox',
+        role: 'switch',
+        checked: isEnabled,
+        'aria-label': `${isEnabled ? 'Disable' : 'Enable'} ${addon.name}`,
+        title: isEnabled ? 'Enabled — click to disable' : 'Disabled — click to enable',
+      });
+      const removeBtn = h(
+        'button',
+        {
+          class: 'icon-btn settings-addon-remove',
+          type: 'button',
+          'aria-label': `Remove ${addon.name}`,
+          title: 'Remove addon',
+        },
+        icon('close', 16),
+      );
+      removeBtn.addEventListener('click', () => {
+        addons = addons.filter((_, i) => i !== index);
+        renderAddons();
+      });
+      const row = h(
+        'div',
+        { class: `settings-addon ${isFav ? 'is-fav' : ''} ${isEnabled ? 'is-enabled' : ''}` },
+        starBtn,
+        h(
+          'div',
+          { class: 'settings-addon-info' },
+          h(
+            'span',
+            { class: 'settings-addon-title' },
+            h('span', { class: 'settings-addon-name' }, addon.name),
+            flag,
+          ),
+          h('span', { class: 'settings-addon-meta' }, addonMeta(addon)),
+        ),
+        enableBtn,
+        removeBtn,
+      );
+      enableBtn.addEventListener('change', () => {
+        addon.enabled = enableBtn.checked;
+        row.classList.toggle('is-enabled', addon.enabled);
+        flag.textContent = addon.enabled ? 'Enabled' : 'Disabled';
+        enableBtn.setAttribute('aria-label', `${addon.enabled ? 'Disable' : 'Enable'} ${addon.name}`);
+        enableBtn.title = addon.enabled ? 'Enabled — click to disable' : 'Disabled — click to enable';
+      });
+      return row;
+    });
+    addonHost.replaceChildren(...rows);
+  }
+
+  async function addAddon() {
+    if (closed) return;
+    const raw = addonUrlInput.value.trim();
+    if (!raw) {
+      setAddonStatus('Paste an addon manifest URL first.', 'error');
+      addonUrlInput.focus();
+      return;
+    }
+    const normalized = normalizeManifestUrl(raw);
+    if (!normalized) {
+      setAddonStatus('Enter a valid https:// addon manifest URL.', 'error');
+      addonUrlInput.focus();
+      return;
+    }
+    if (addons.some((a) => a.url === normalized)) {
+      setAddonStatus('That addon is already configured.', 'error');
+      return;
+    }
+    if (pendingAdd) pendingAdd.abort();
+    const ac = new AbortController();
+    pendingAdd = ac;
+    addBtn.disabled = true;
+    addBtn.textContent = 'Checking…';
+    setAddonStatus('Loading manifest…', 'hint');
+    try {
+      const manifest = await fetchManifest(normalized, { signal: ac.signal });
+      if (closed || ac.signal.aborted || pendingAdd !== ac) return;
+      if (addons.some((a) => a.url === manifest.url)) {
+        setAddonStatus('That addon is already configured.', 'error');
+        return;
+      }
+      addons.push({ ...manifest, enabled: false });
+      addonUrlInput.value = '';
+      setAddonStatus(`Added ${manifest.name} — disabled by default.`, 'ok');
+      renderAddons();
+    } catch (err) {
+      if (closed || ac.signal.aborted || pendingAdd !== ac) return;
+      setAddonStatus(err?.message || 'Could not load that manifest.', 'error');
+    } finally {
+      if (pendingAdd === ac) {
+        pendingAdd = null;
+        addBtn.disabled = false;
+        addBtn.textContent = 'Add';
+      }
+    }
+  }
+
+  const addonForm = h(
+    'form',
+    { class: 'settings-addon-form' },
+    addonUrlInput,
+    addBtn,
+  );
+  addonForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    addAddon();
+  });
+
   const field = (labelText, control, hintText) =>
     h(
       'label',
@@ -174,6 +386,39 @@ export function openSettingsModal() {
       ),
       providerHost,
     ),
+    h(
+      'div',
+      { class: 'settings-section settings-stremio' },
+      h('h3', { class: 'settings-section-title' }, 'Stremio addons'),
+      h(
+        'p',
+        { class: 'form-hint' },
+        'Add Stremio catalog and source addons by manifest URL. Manifests and streams are fetched by this browser, never the server. Playable source links are listed with the other sources under the video.',
+      ),
+      h(
+        'label',
+        { class: 'checkbox-row settings-stremio-master' },
+        stremioMasterInput,
+        h(
+          'span',
+          null,
+          'Enable Stremio addons',
+          h(
+            'span',
+            { class: 'form-hint settings-inline-hint' },
+            'Off by default. Catalogs and source addons stay inactive until this is on and the individual addon is enabled below.',
+          ),
+        ),
+      ),
+      addonForm,
+      addonStatus,
+      addonHost,
+      field(
+        'Source timeout (seconds)',
+        timeoutInput,
+        'How long to wait for source addons before giving up. 5–180 seconds; 60 is the default.',
+      ),
+    ),
   );
 
   const resetBtn = h(
@@ -200,6 +445,9 @@ export function openSettingsModal() {
               preferredResolution: resolutionSelect.value,
               favoriteProviders: [...favorites],
               autoSwitchOnFail: autoSwitchInput.checked,
+              stremioEnabled: stremioMasterInput.checked,
+              stremioAddons: addons,
+              stremioTimeoutSec: normalizeStremioTimeout(timeoutInput.value),
             });
             modal.close();
             toast('Settings saved.', 'ok');
@@ -210,6 +458,10 @@ export function openSettingsModal() {
     ],
     onClose: () => {
       closed = true;
+      if (pendingAdd) {
+        pendingAdd.abort();
+        pendingAdd = null;
+      }
     },
   });
 
@@ -219,9 +471,22 @@ export function openSettingsModal() {
     resolutionSelect.value = DEFAULT_PREFS.preferredResolution;
     autoSwitchInput.checked = DEFAULT_PREFS.autoSwitchOnFail;
     favorites = new Set(DEFAULT_PREFS.favoriteProviders);
+    stremioMasterInput.checked = DEFAULT_PREFS.stremioEnabled;
+    addons = [];
+    if (pendingAdd) {
+      pendingAdd.abort();
+      pendingAdd = null;
+    }
+    addBtn.disabled = false;
+    addBtn.textContent = 'Add';
+    addonUrlInput.value = '';
+    setAddonStatus('', 'hint');
+    timeoutInput.value = String(STREMIO_TIMEOUT_DEFAULT);
+    renderAddons();
     renderProviders();
   });
 
+  renderAddons();
   renderProviders();
   api
     .providers()

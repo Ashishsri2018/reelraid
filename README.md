@@ -2,7 +2,7 @@
 
 A self-hosted movie & series streaming site: browse, search, title pages with seasons and episodes, a player that handles MP4 and HLS, a per-browser watchlist, continue-watching progress, problem reports, and a token-protected admin panel.
 
-Every stream the site lists is meant to actually play in a browser. The bundled demo library works immediately with no API keys and no external configuration; add a TMDB key for live metadata, and add your own direct or embed providers from the admin panel.
+Every stream the site lists is meant to actually play in a browser. The bundled demo library works immediately with no API keys and no external configuration; add a TMDB key for live metadata, and add your own direct or embed providers from the admin panel. Viewers can also connect their own Stremio addons from the Settings dialog; those catalogs and source links are fetched by the browser and are off by default.
 
 ## Requirements
 
@@ -32,7 +32,8 @@ npm test        # run the test suite (node:test, isolated temp DATA_DIR per suit
 
 - **Catalog**: movies and series only. Home page with a billboard, rows (Continue Watching, TMDB collections when configured, the demo library always), browse with type/genre/sort/search filters, pagination, detail pages with seasons/episodes, similar titles, generated SVG poster/backdrop art for titles without images.
 - **Player**: one `<video>` element for progressive MP4/WebM and HLS. HLS is played natively on Safari/iOS and through the locally served `hls.js` everywhere else. Source dropdown ordered by viewer preferences, favorite-provider star, quality/source/language badges, resume prompt, "Start over", next-episode for series, explicit error overlay when nothing plays, automatic failover to the next untried direct source (toggleable), HLS subtitle-track selection, single-click play/pause, double-click fullscreen, and OS media controls (MediaSession metadata, play/pause/seek/prev/next handlers, position state for direct sources).
-- **Viewer settings**: header **Settings** dialog persisted in `localStorage` (`rr_prefs_v1`) — stream language, subtitle language, preferred resolution, favorite providers, and auto-switch on failure. Sources are stable-ranked favorites first, then language, resolution and subtitle matches; unmatched preferences keep server order and show fallback notes on the watch page. Favorites load first and are saved with the rest of the preferences.
+- **Viewer settings**: header **Settings** dialog persisted in `localStorage` (`rr_prefs_v1`) — stream language, subtitle language, preferred resolution, favorite providers, auto-switch on failure, and Stremio addons. Sources are stable-ranked favorites first, then language, resolution and subtitle matches; unmatched preferences keep server order and show fallback notes on the watch page. Favorites load first and are saved with the rest of the preferences.
+- **Stremio addons (per browser, off by default)**: add Stremio addons by manifest URL in Settings for extra home catalogs and playable source links. A master switch plus a per-addon switch control everything; both default off and new addons start disabled. Manifests, catalogs and streams are fetched directly from the browser with plain CORS `GET` requests — the server never fetches addon URLs. Only HTTPS HLS/MP4/WebM links are listed; torrents, external links and non-playable containers are ignored. Link fetches run in parallel with a configurable source timeout (5–180 s, default 60 s), append sources incrementally under the player, and merge with the existing direct/embed sources and ranking.
 - **Embed tools**: embed sources get **New tab**, **Reload** and **Captcha?** controls under the player, plus a help overlay that explains whether a provider allows framing and how to solve a verification check.
 - **My List**: watchlist and progress are tied to an anonymous `HttpOnly` cookie (`rr_cid`), not accounts.
 - **Reports**: visitors can flag a title/episode/source from the player; admins see and resolve them.
@@ -185,7 +186,10 @@ Preferences are per-browser and stored under `localStorage['rr_prefs_v1']` by `p
   "subtitleLanguage": "any",
   "preferredResolution": "auto",
   "favoriteProviders": [],
-  "autoSwitchOnFail": true
+  "autoSwitchOnFail": true,
+  "stremioEnabled": false,
+  "stremioAddons": [],
+  "stremioTimeoutSec": 60
 }
 ```
 
@@ -194,6 +198,46 @@ Preferences are per-browser and stored under `localStorage['rr_prefs_v1']` by `p
 - **Subtitles**: `any` keeps the source default; `off` disables HLS subtitle tracks; a language code selects the first matching track exposed by hls.js at `MANIFEST_PARSED` (exact, base language, or base-prefix match). Native HLS playback and embedded players use their own subtitle UI.
 - **Failover**: direct MP4/HLS sources track failures per source. With `autoSwitchOnFail` on (default), the player automatically tries the next untried source and shows a toast. With it off, the fail overlay appears with **Try next source** while untried sources remain and **Try again** once exhausted. **Try again** clears the failed set and retries the preferred starting source. Embeds load in cross-origin iframes and cannot be monitored for playback failure, so failover applies only to direct sources.
 - **Player controls**: controls stay visible while paused and idle after 4 seconds only during active playback; moving the pointer or pressing a key brings them back, and leaving the player hides them only while playing. Single click/tap on the video toggles play/pause after the 180 ms double-click window; double click toggles fullscreen.
+
+## Stremio addons
+
+The viewer-facing Stremio support lives in `public/js/stremio.js`, `public/js/settings.js` and `public/js/views.js`. Addon traffic happens entirely in the viewer's browser; `POST /api/stremio/resolve` only maps a catalog item id to a local title slug (and imports from TMDB when configured).
+
+### Settings and persistence
+
+- **`stremioEnabled`** — master switch, default `false`. When off, no addon URL is fetched and no Stremio rows or sources are shown, even for stored addons marked enabled. The home page shows `Stremio addons are off. Turn them on in Settings to show their catalogs.` when addons are configured.
+- **`stremioAddons`** — array of normalized addon records (max 20, deduped by manifest URL), each with `url`, `base`, `id`, `name`, `version`, `description`, `logo`, `types`, `resources`, `stream: { types, idPrefixes }`, normalized `catalogs`, and `enabled` (default `false`). Adding a manifest validates it in the browser with `fetchManifest()` and always stores `enabled: false` with the status `Added <name> — disabled by default.` Older stored addons with no `enabled` field are treated as disabled. The add form accepts an `https://` manifest URL (with or without `/manifest.json`); HTTP and non-URLs are rejected before any request.
+- **`stremioTimeoutSec`** — per-view source-fetch deadline, integer `5`–`180`, default `60`; out-of-range input is clamped on save and during normalization.
+- **Per-addon controls** — every configured row has a favorite star, an Enabled/Disabled flag, a switch and a remove button. Starring an addon saves its stable provider id (`stremio-<fnv8>`) in `favoriteProviders`, so its sources load first like any other favorite provider.
+
+### Protocol and browser fetches
+
+- Manifest URL base: the URL with any trailing `/manifest.json` removed, preserving config path segments (e.g. `https://addon.example/cfg/manifest.json` → `https://addon.example/cfg`).
+- Stream URL: `GET {base}/stream/{movie|series}/{id}.json`. Movie ids try IMDb `tt…` first, then `tmdb:<id>`; series ids use `{baseId}:{season}:{episode}`. An addon is eligible when its manifest declares the `stream` resource for the type and its `idPrefixes` (if present) match the id prefix.
+- Catalog URL: `GET {base}/catalog/{type}/{catalogId}.json`. Only catalogs without a required extra render on home; catalogs with `extra` entries marked `isRequired` are skipped (up to 4 catalogs per addon, 6 rows total, 20 items per row, 15 s catalog timeout).
+- Requests use plain CORS `GET` with `credentials: 'omit'`, `cache: 'no-store'`, no custom headers and a shared deadline `AbortController`. Bodies are capped (512 KiB manifest, 2 MiB catalog/stream); excessive or malformed JSON fails the addon fetch. Stream fetches run in parallel, appending sources as each addon answers. Caps: 100 streams scanned per addon, 300 total, URLs deduped.
+- **Playable filter** (`classifyMediaUrl`): only HTTPS links are listed (plain `http://` is accepted only for `localhost`/`127.0.0.1` test fixtures). `.m3u8` and manifest-like extensionless paths (`/proxy/manifest`, `/manifest`, `/master`, `/playlist`, or URLs containing manifest hints) are treated as `hls`; `.mp4`, `.m4v`, `.webm` are progressive `video`. Everything else — `.mkv`, `.mpd`, other extensions, `infoHash`-only torrents, `externalUrl`-only links, `ytId`-only links, non-HTTPS — is dropped. `behaviorHints.notWebReady` is ignored and `proxyHeaders` is never applied. Quality is inferred from the URL/name text (`2160p`/`4k`/`uhd`, `1440p`, `1080p`, `720p`, `576p`, `480p`, `360p`, `240p`), falling back to `Auto`.
+- **Source shape**: `{ id: 'stremio:<addonhash8>:<urlhash8>', providerId: 'stremio-<fnv8>', providerName: <addon name>, mode: 'direct', kind: 'hls'|'video', label, quality, language: '', subtitleLanguages: [], url, origin: 'stremio' }`. Stremio sources are direct links played by the existing `<video>`/hls.js player and count toward failover, Media Session, favorite ordering and quality/language ranking. They bypass Reelraid's server-side `/api/proxy`.
+
+### Home rows and title resolution
+
+- Home renders Stremio catalog rows only for active addons (`activeStremioAddons` — the master switch must be on and each addon enabled). Rows are titled `<addon name> · <catalog name> · Movies|Series`.
+- Clicking a catalog card posts its ids to `POST /api/stremio/resolve`: local lookup by `tmdb:<type>:<id>` or `titles.imdb_id`, then the cached `stremio_imdb:<type>:<imdbId>` / `stremio_tmdb:<type>:<id>` meta rows, then a TMDB `find` + import when TMDB is configured. The response is `{ slug, title: <card> }`; the SPA caches slugs in memory and navigates to `/title/<slug>`. Missing ids show a note and stay on home.
+- Home re-renders when preferences change: toggling the master switch or an addon updates rows and notes live. The notes are `Stremio addons are off…` (master off), `No Stremio addons are enabled…` (master on, none enabled) and `Enabled Stremio addons have no home catalogs.`
+
+### Watch page behavior
+
+- Active addons are planned per watch page. With no local sources, a `Searching Stremio addons…` panel names the addon count and timeout while each addon reports `Searching…`, `N playable links`, `No playable links`, `Timed out`, `Failed` or `Cancelled` in the Stremio status list. Sources append into the source picker and player as they arrive; when all addons fail or time out without playable links, the normal no-source panel returns with a Stremio-specific message.
+- If local sources already exist, the player starts normally and Stremio links are merged in afterward without interrupting playback (the player calls `addSources()`). The active source is untouched unless the viewer had nothing loaded.
+- Toggling or removing an addon while a watch page is open takes effect immediately: pending requests for inactive addons are aborted, their status rows are removed, their sources are pruned from the picker and from the player via `player.removeSources()`, and `stremioSeenUrls` is cleared. If the active source was a removed Stremio link, playback moves to an untried remaining source; if no sources remain, the player is destroyed and the no-source panel returns. Re-enabling an addon starts a fresh fetch and recreates the player.
+
+### Server resolve endpoint
+
+`POST /api/stremio/resolve` accepts `{ "type": "movie"|"series", "imdbId"?: "tt…", "tmdbId"?: <positive int> }` (at least one id). Validation: `400 bad_request` for bad type/id; `503 tmdb_unavailable` when no local/cache hit exists and TMDB is not configured; `404 not_found` when TMDB has no matching entry; `502 tmdb_error` for TMDB failures. Resolved IMDb/TMDB ids are remembered in the `meta` table as `stremio_imdb:<type>:<imdbId>` / `stremio_tmdb:<type>:<id>` → slug so repeat clicks skip the lookup. The server never fetches an addon URL.
+
+### CSP changes
+
+To let the browser fetch addon manifests/catalogs/streams and play their links directly, `server/app.js` now sends `img-src 'self' data: https:` (addon/catalog artwork), `media-src 'self' blob: https:` (direct Stremio HLS/MP4/WebM), and `connect-src 'self' https:` (addon fetches). Scripts remain self-only with no `unsafe-eval`, frames remain `https:`, and `frame-ancestors 'self'` is unchanged.
 
 ## Signed proxy (`server/proxy.js`)
 
@@ -237,6 +281,7 @@ Public (`/api`):
 | `GET /list` | Watchlist + continue watching for this cookie |
 | `POST /progress`, `DELETE /progress/:id` | Save/remove progress |
 | `POST /reports` | Report a title/episode/provider |
+| `POST /stremio/resolve` | Map a Stremio catalog item's IMDb/TMDB id to a local title slug (`{ type, imdbId?, tmdbId? }` → `{ slug, title }`), importing from TMDB when configured |
 
 Admin (`/api/admin`, bearer token): `POST /auth`, `GET /overview`, `GET|POST /providers`, `DELETE /providers/:id`, `POST /providers/test`, `POST /providers/:id/test`, `GET /reports?resolved=0|1`, `POST /reports/:id/resolve`, `POST /sync`, `GET /tmdb/search?q=`, `POST /import`.
 
@@ -246,7 +291,7 @@ Errors are JSON: `{ "error": { "code": "...", "message": "..." } }`. Request bod
 
 `/` home · `/movies` · `/series` · `/search?q=` · `/title/:slug` · `/watch/:slug?season=&episode=` · `/list` · `/admin`
 
-The front end is a no-build vanilla JS SPA (`public/js/{app,api,ui,views,player,admin,prefs,settings}.js`). `hls.js` is served from `/vendor/hls.min.js` out of `node_modules`. CSP is strict: scripts only from self, media from self/blob, frames from https, images from self/data/image.tmdb.org. Because `script-src` has no `unsafe-eval`, tests interacting with the site must not rely on string-eval waits.
+The front end is a no-build vanilla JS SPA (`public/js/{app,api,ui,views,player,admin,prefs,settings,stremio}.js`). `hls.js` is served from `/vendor/hls.min.js` out of `node_modules`. CSP is strict for scripts and frames: scripts only from self (no `unsafe-eval`), frames from `https:`, `frame-ancestors 'self'`; media allows self/blob/https, images self/data/https, and connect-src self/https so browser-side Stremio fetches and direct streams work. Because `script-src` has no `unsafe-eval`, tests interacting with the site must not rely on string-eval waits.
 
 ## Tests
 
@@ -254,13 +299,14 @@ The front end is a no-build vanilla JS SPA (`public/js/{app,api,ui,views,player,
 npm test
 ```
 
-Node's built-in test runner (`node:test`) with seven suites:
+Node's built-in test runner (`node:test`) with eight suites (84 tests):
 
 - `tests/proxy.test.mjs` — SSRF address classification, URL rejection, token sign/verify/tamper/expiry, HLS manifest rewriting, MP4 Range/HEAD passthrough, redirect handling, HLS master→variant→key/init/segment chain, bad manifests, segment cache GET/HEAD hits and Range bypass, byte-budget eviction, 2 MiB entry cap, zero-budget disable, MP4 tail prefetch/hit/backoff. Uses a public IP literal and a stubbed `fetch`; no external network.
-- `tests/api.test.mjs` — spawns the real server with a temp `DATA_DIR` and TMDB disabled: headers/CSP/SPA fallback/assets, art, home, browse, search, detail/seasons, sources (decode and verify signed tokens, source language metadata), `/api/providers`, watchlist isolation, progress, reports, validation.
+- `tests/api.test.mjs` — spawns the real server with a temp `DATA_DIR` and TMDB disabled: headers/CSP/SPA fallback/assets, art, home, browse, search, detail/seasons, sources (decode and verify signed tokens, source language metadata), `/api/providers`, watchlist isolation, progress, reports, validation, and `POST /api/stremio/resolve` (local IMDb/TMDB hit, meta cache, validation, 503/404 paths).
 - `tests/admin.test.mjs` — admin auth on every route, overview counters and memory snapshot, provider validation, draft template testing (embed + direct against a local HTML server), provider CRUD with language metadata and validation, seeded provider list/order, built-in provider rules, disabling the demo provider, reports, TMDB-not-configured errors.
 - `tests/providers.test.mjs` — seeded embed resolution: priority order, movie URLs, series season/episode substitution (including 2Embed's `embedtv/&s=&e=` form, AutoEmbed's `/tv/tmdb/{tmdb}-{s}-{e}`, MultiEmbed's query form, VidPrime's `/tv/{tmdb}/{season}/{episode}` and AnyEmbed's `/embed/tmdb-tv-{tmdb}-{season}-{episode}` forms), delete/disable stickiness across re-seeding, per-batch v2 and v3 seeding (deleted earlier rows stay gone, colliding admin ids win), custom provider ordering, language/subtitle metadata persistence and public provider projection, demo direct sources.
-- `tests/prefs.test.mjs` — preference defaults/normalization, localStorage read/write/corrupt-data recovery, favorite toggling, scoring/stable sorting, fallback notes, language labels, `savePrefs` persistence and `rr:prefs-changed` event.
+- `tests/prefs.test.mjs` — preference defaults/normalization (including `stremioEnabled`, per-addon `enabled`, `stremioTimeoutSec`), localStorage read/write/corrupt-data recovery, favorite toggling, scoring/stable sorting, fallback notes, language labels, `savePrefs` persistence and `rr:prefs-changed` event.
+- `tests/stremio.test.mjs` — manifest URL/base normalization, manifest parsing and catalog filtering, stored-addon cleanup, `activeStremioAddons`, provider id hashing, stream eligibility/planning/URLs, playable-link classification and quality detection, source conversion/deduping/caps, `anySignal`, capped JSON reads, `fetchManifest`/`fetchStreamsFromAddon`/`fetchCatalogPage` error modes and timeout behavior.
 - `tests/memory.test.mjs` — `/proc/meminfo` and cgroup memory parser edge cases plus a live `getMemoryStats()` consistency check.
 - `tests/waf.test.mjs` — `X-Frame-Options` / CSP `frame-ancestors` classification, WAF/captcha page detection (Cloudflare challenge/block, Sucuri, Turnstile, reCAPTCHA), `probeEmbed()` browser headers, provider header forwarding, 64 KB body cap, timeout, cache hit/expiry, `annotateEmbedSources()` embeds-only behavior, and direct-stream/manifest WAF skip messages.
 

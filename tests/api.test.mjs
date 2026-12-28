@@ -1,9 +1,30 @@
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { startTestServer, Session } from './helpers.mjs';
 
 let srv;
+
+function insertStremioRow({ id, tmdbId = null, imdbId = null, type = 'movie', slug, title, meta = null }) {
+  const db = new DatabaseSync(path.join(srv.dataDir, 'reelraid.db'));
+  try {
+    db.prepare(
+      `INSERT INTO titles (id, tmdb_id, imdb_id, type, slug, title, original_title, overview, genres, source, added_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', 'tmdb', ?)`,
+    ).run(id, tmdbId, imdbId, type, slug, title, title, `${title} overview`, Date.now());
+    if (meta) {
+      db.prepare('INSERT OR REPLACE INTO meta (key, value, updated_at) VALUES (?, ?, ?)').run(
+        meta.key,
+        meta.value,
+        Date.now(),
+      );
+    }
+  } finally {
+    db.close();
+  }
+}
 
 before(async () => {
   srv = await startTestServer();
@@ -55,6 +76,10 @@ test('health, config, security headers and SPA shell', async () => {
   assert.ok(csp.includes("object-src 'none'"));
   assert.ok(csp.includes("frame-ancestors 'self'"));
   assert.ok(csp.includes("base-uri 'none'"));
+  // Stremio addons load images and media from addon hosts and are fetched by the browser.
+  assert.ok(csp.includes("img-src 'self' data: https:"));
+  assert.ok(csp.includes("media-src 'self' blob: https:"));
+  assert.ok(csp.includes("connect-src 'self' https:"));
   assert.equal(home.headers.get('x-content-type-options'), 'nosniff');
   assert.equal(home.headers.get('x-frame-options'), 'SAMEORIGIN');
   assert.equal(home.headers.get('referrer-policy'), 'strict-origin-when-cross-origin');
@@ -642,6 +667,79 @@ test('reports accept movie and series feedback and validate the payload', async 
   });
   assert.equal(tooLarge.status, 413);
   assert.equal(tooLarge.json.error.code, 'too_large');
+});
+
+test('Stremio resolve maps catalog ids to local titles and validates input', async () => {
+  const s = new Session(srv.base);
+  insertStremioRow({
+    id: 'tmdb:movie:987654',
+    tmdbId: 987654,
+    imdbId: 'tt9876543',
+    type: 'movie',
+    slug: 'stremio-local-987654',
+    title: 'Stremio Local Movie',
+  });
+  insertStremioRow({
+    id: 'tmdb:series:987655',
+    tmdbId: 987655,
+    imdbId: 'tt9876553',
+    type: 'series',
+    slug: 'stremio-local-series-987655',
+    title: 'Stremio Local Series',
+  });
+  insertStremioRow({
+    id: 'tmdb:movie:987656',
+    tmdbId: 987656,
+    type: 'movie',
+    slug: 'stremio-cache-987656',
+    title: 'Stremio Cached Movie',
+    meta: { key: 'stremio_imdb:movie:tt9876569', value: 'stremio-cache-987656' },
+  });
+
+  const byImdb = await s.post('/api/stremio/resolve', { type: 'movie', imdbId: 'TT9876543' });
+  assert.equal(byImdb.status, 200);
+  assert.equal(byImdb.json.slug, 'stremio-local-987654');
+  assert.equal(byImdb.json.title.title, 'Stremio Local Movie');
+  assert.equal(byImdb.json.title.type, 'movie');
+
+  const byTmdb = await s.post('/api/stremio/resolve', { type: 'series', tmdbId: 987655 });
+  assert.equal(byTmdb.status, 200);
+  assert.equal(byTmdb.json.slug, 'stremio-local-series-987655');
+  assert.equal(byTmdb.json.title.type, 'series');
+
+  // An id hit wins before needing TMDB; the type still excludes mismatched rows.
+  const imdbPreferred = await s.post('/api/stremio/resolve', { type: 'movie', imdbId: 'tt9876543', tmdbId: 1 });
+  assert.equal(imdbPreferred.status, 200);
+  assert.equal(imdbPreferred.json.slug, 'stremio-local-987654');
+
+  const cached = await s.post('/api/stremio/resolve', { type: 'movie', imdbId: 'tt9876569' });
+  assert.equal(cached.status, 200);
+  assert.equal(cached.json.slug, 'stremio-cache-987656');
+
+  // Without TMDB configured, an unmatched or type-mismatched id cannot be imported.
+  for (const body of [
+    { type: 'movie', imdbId: 'tt9876553' },
+    { type: 'movie', tmdbId: 987655 },
+    { type: 'series', tmdbId: 999999 },
+  ]) {
+    const res = await s.post('/api/stremio/resolve', body);
+    assert.equal(res.status, 503, JSON.stringify(body));
+    assert.equal(res.json.error.code, 'tmdb_unavailable', JSON.stringify(body));
+  }
+
+  for (const body of [
+    {},
+    { type: 'tv', imdbId: 'tt9876543' },
+    { type: 'movie' },
+    { type: 'movie', imdbId: 'bad' },
+    { type: 'movie', tmdbId: 'abc' },
+    { type: 'movie', tmdbId: 0 },
+    { type: 'movie', tmdbId: -5 },
+  ]) {
+    const res = await s.post('/api/stremio/resolve', body);
+    assert.equal(res.status, 400, JSON.stringify(body));
+    assert.equal(res.json.error.code, 'bad_request', JSON.stringify(body));
+  }
 });
 
 test('proxy route is mounted on the public API and rejects unsigned requests', async () => {

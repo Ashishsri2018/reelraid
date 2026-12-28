@@ -152,4 +152,7 @@ export const tmdb = {
   detail: (type, id) =>
     request(`/${type}/${id}`, { append_to_response: 'videos,external_ids' }),
   season: (id, seasonNumber) => request(`/tv/${id}/season/${seasonNumber}`),
+  /** Resolves an IMDb id (`tt...`) to TMDB movie/tv results. */
+  find: (imdbId) =>
+    request(`/find/${encodeURIComponent(imdbId)}`, { external_source: 'imdb_id' }),
 };

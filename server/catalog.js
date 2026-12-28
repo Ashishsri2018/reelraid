@@ -1,7 +1,7 @@
 import { config, tmdbConfigured } from './config.js';
 import { all, get, run, transaction, getMeta, setMeta } from './db.js';
 import { ApiError, slugify, parseJson, clamp, toInt } from './util.js';
-import { tmdb, mapTmdb, mapTmdbSeason } from './tmdb.js';
+import { tmdb, mapTmdb, mapTmdbSeason, TmdbError } from './tmdb.js';
 import { DEMO_TITLES } from './demo.js';
 
 const COLLECTIONS = [
@@ -870,6 +870,73 @@ export async function importTmdb(type, tmdbId) {
   const row = upsertTitle(mapped);
   const fresh = await ensureDetail(row, { force: true });
   return getTitleDetail(fresh.slug);
+}
+
+function stremioTitlePayload(row) {
+  return { slug: row.slug, title: serializeCard(row) };
+}
+
+/**
+ * Maps a Stremio catalog item id (IMDb `tt...` or `tmdb:<id>`) to a local title slug,
+ * importing from TMDB on a miss. Only imports metadata for the matching movie/series type.
+ */
+export async function resolveStremioTitle({ type, imdbId = '', tmdbId = null } = {}) {
+  if (type !== 'movie' && type !== 'series') throw new ApiError(400, 'bad_request', 'Type must be movie or series.');
+  const imdb = String(imdbId || '').trim().toLowerCase();
+  const tmdbNum = tmdbId === null || tmdbId === undefined || tmdbId === '' ? null : toInt(tmdbId, null);
+  if (imdb && !/^tt\d{5,12}$/.test(imdb)) throw new ApiError(400, 'bad_request', 'imdbId must look like tt1234567.');
+  if (tmdbNum !== null && tmdbNum <= 0) throw new ApiError(400, 'bad_request', 'tmdbId must be a positive integer.');
+  if (!imdb && tmdbNum === null) throw new ApiError(400, 'bad_request', 'Provide imdbId or tmdbId.');
+
+  let row = null;
+  if (tmdbNum !== null) {
+    row = get('SELECT * FROM titles WHERE id = ?', `tmdb:${type}:${tmdbNum}`);
+    if (row) return stremioTitlePayload(row);
+  }
+  if (imdb) {
+    row = get('SELECT * FROM titles WHERE imdb_id = ? AND type = ? LIMIT 1', imdb, type);
+    if (row) return stremioTitlePayload(row);
+    const cached = getMeta(`stremio_imdb:${type}:${imdb}`)?.value;
+    if (cached) {
+      row = getTitleRow(cached);
+      if (row) return stremioTitlePayload(row);
+    }
+  }
+  if (tmdbNum !== null) {
+    const cached = getMeta(`stremio_tmdb:${type}:${tmdbNum}`)?.value;
+    if (cached) {
+      row = getTitleRow(cached);
+      if (row) return stremioTitlePayload(row);
+    }
+  }
+
+  if (!tmdbConfigured()) {
+    throw new ApiError(503, 'tmdb_unavailable', 'TMDB is not configured, so that Stremio title cannot be matched locally.');
+  }
+
+  let resolvedId = tmdbNum;
+  try {
+    if (resolvedId === null && imdb) {
+      const found = await tmdb.find(imdb);
+      const results = type === 'series' ? found?.tv_results : found?.movie_results;
+      const hit = Array.isArray(results) ? results.find((r) => Number.isInteger(Number(r?.id)) && Number(r.id) > 0) : null;
+      if (!hit) throw new ApiError(404, 'not_found', 'That Stremio title has no matching TMDB entry.');
+      resolvedId = Number(hit.id);
+    }
+    const imported = await importTmdb(type, resolvedId);
+    row = getTitleRow(imported.id);
+    if (!row) throw new ApiError(502, 'tmdb_error', 'TMDB import did not produce a title.');
+  } catch (err) {
+    if (err instanceof TmdbError) {
+      if (err.status === 503) throw new ApiError(503, 'tmdb_unavailable', 'TMDB is not configured.');
+      if (err.status === 404) throw new ApiError(404, 'not_found', 'That Stremio title has no matching TMDB entry.');
+      throw new ApiError(502, 'tmdb_error', err.message || 'TMDB could not resolve that title.');
+    }
+    throw err;
+  }
+  if (imdb) setMeta(`stremio_imdb:${type}:${imdb}`, row.slug);
+  if (row.tmdb_id) setMeta(`stremio_tmdb:${type}:${row.tmdb_id}`, row.slug);
+  return stremioTitlePayload(row);
 }
 
 export async function adminTmdbSearch(q) {

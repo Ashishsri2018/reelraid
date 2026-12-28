@@ -27,8 +27,21 @@ import {
   watchTargetFor,
   progressLabel,
 } from './ui.js';
+import {
+  activeStremioAddons,
+  anySignal,
+  fetchCatalogPage,
+  fetchStreamsFromAddon,
+  normalizeStremioTimeout,
+  planStremioStreams,
+  selectStremioCatalogs,
+  stremioProviderId,
+} from './stremio.js';
 
 /* ---------------------------------- helpers ---------------------------------- */
+
+// Resolved Stremio catalog ids → local slug, kept for the SPA session to avoid repeat imports.
+const stremioResolveCache = new Map();
 
 function mountKids(el, ...kids) {
   const frag = document.createDocumentFragment();
@@ -316,6 +329,9 @@ export function homeView(el, ctx) {
   const ac = new AbortController();
   let disposed = false;
   let billboardCleanup = null;
+  let stremioReloadAc = null;
+  let stremioHomePrefsHandler = null;
+  let stremioSig = '';
   ctx.setSearchInput('');
   mountKids(el, loadingEl('Loading home…'));
 
@@ -398,14 +414,133 @@ export function homeView(el, ctx) {
       wrap.appendChild(rowSection(row.title, row.items, { seeAllHref }));
     }
 
+    const stremioHost = h('div', { class: 'stremio-rows' });
+    const stremioNote = h('p', { class: 'stremio-home-status hidden', role: 'status' });
+    wrap.appendChild(stremioHost);
+    wrap.appendChild(stremioNote);
+
     frag.appendChild(wrap);
     mountKids(el, frag);
     ctx.setTitle('');
+
+    function setStremioNote(text) {
+      stremioNote.textContent = text || '';
+      stremioNote.classList.toggle('hidden', !text);
+    }
+
+    function stremioHomeCard(item) {
+      const metaText = [item.year, item.type === 'series' ? 'Series' : 'Movie'].filter(Boolean).join(' · ');
+      const node = cardEl(item, { href: '#', metaText });
+      node.classList.add('card-stremio');
+      node.addEventListener('click', (e) => {
+        e.preventDefault();
+        openStremioItem(item, node);
+      });
+      return node;
+    }
+
+    async function openStremioItem(item, node) {
+      if (disposed || node.classList.contains('is-loading')) return;
+      const payload = { type: item.type };
+      if (item.imdbId) payload.imdbId = item.imdbId;
+      if (item.tmdbId) payload.tmdbId = item.tmdbId;
+      if (!payload.imdbId && !payload.tmdbId) {
+        setStremioNote(`“${item.title}” has no IMDb or TMDB id in the catalog, so it cannot be matched.`);
+        return;
+      }
+      const cacheKey = `${item.type}:${item.imdbId || ''}:${item.tmdbId ?? ''}`;
+      node.classList.add('is-loading');
+      node.setAttribute('aria-busy', 'true');
+      try {
+        let slug = stremioResolveCache.get(cacheKey);
+        if (!slug) {
+          const res = await api.resolveStremio(payload, ac.signal);
+          slug = res?.slug;
+          if (!slug) throw new Error('No matching title was found.');
+          stremioResolveCache.set(cacheKey, slug);
+        }
+        if (disposed) return;
+        ctx.navigate(`/title/${encodeURIComponent(slug)}`);
+      } catch (err) {
+        if (disposed || err?.name === 'AbortError') return;
+        node.classList.remove('is-loading');
+        node.removeAttribute('aria-busy');
+        setStremioNote(`Could not open “${item.title}”: ${err?.message || 'matching title failed'}`);
+      }
+    }
+
+    function stremioHomeSig(prefs) {
+      const addons = prefs.stremioAddons
+        .map((a) => `${a.enabled === true ? '1' : '0'}:${a.url}`)
+        .join('\n');
+      return `${prefs.stremioEnabled === true ? '1' : '0'}\n${addons}`;
+    }
+
+    function renderStremioHomeRows() {
+      if (disposed) return;
+      if (stremioReloadAc) stremioReloadAc.abort();
+      const reloadAc = new AbortController();
+      stremioReloadAc = reloadAc;
+      const prefs = loadPrefs();
+      stremioSig = stremioHomeSig(prefs);
+      stremioHost.replaceChildren();
+      setStremioNote('');
+      const activeAddons = activeStremioAddons(prefs.stremioAddons, prefs.stremioEnabled);
+      const rows = selectStremioCatalogs(activeAddons);
+      if (!rows.length) {
+        if (prefs.stremioAddons.length) {
+          if (!prefs.stremioEnabled) setStremioNote('Stremio addons are off. Turn them on in Settings to show their catalogs.');
+          else if (!activeAddons.length) setStremioNote('No Stremio addons are enabled. Turn one on in Settings to show its catalogs.');
+          else setStremioNote('Enabled Stremio addons have no home catalogs.');
+        }
+        return;
+      }
+      const signal = anySignal([ac.signal, reloadAc.signal]);
+      (async () => {
+        const results = await Promise.all(
+          rows.map(async (row) => ({
+            row,
+            res: await fetchCatalogPage(row.addon, row.catalog, { signal }),
+          })),
+        );
+        if (disposed || reloadAc.signal.aborted) return;
+        const sections = [];
+        const failures = [];
+        for (const { row, res } of results) {
+          if (res.ok) {
+            if (res.items.length) {
+              sections.push(rowSection(row.title, res.items, { renderItem: stremioHomeCard }));
+            }
+          } else if (!res.aborted) {
+            failures.push(`${row.addon.name}: ${res.error || 'catalog failed'}`);
+          }
+        }
+        stremioHost.replaceChildren(...sections);
+        if (failures.length) {
+          setStremioNote(`Some Stremio catalogs could not load — ${failures.slice(0, 3).join('; ')}`);
+        } else if (!sections.length) {
+          setStremioNote('Stremio addons returned no catalog items.');
+        }
+      })();
+    }
+
+    renderStremioHomeRows();
+    stremioHomePrefsHandler = () => {
+      if (disposed) return;
+      const nextSig = stremioHomeSig(loadPrefs());
+      if (nextSig !== stremioSig) renderStremioHomeRows();
+    };
+    window.addEventListener('rr:prefs-changed', stremioHomePrefsHandler);
   })();
 
   return () => {
     disposed = true;
     ac.abort();
+    if (stremioReloadAc) stremioReloadAc.abort();
+    if (stremioHomePrefsHandler) {
+      window.removeEventListener('rr:prefs-changed', stremioHomePrefsHandler);
+      stremioHomePrefsHandler = null;
+    }
     if (billboardCleanup) billboardCleanup();
   };
 }
@@ -1030,6 +1165,7 @@ export function watchView(el, ctx, params = {}) {
   let player = null;
   let reportHandler = null;
   let prefsHandler = null;
+  let stremioCleanup = null;
   ctx.setSearchInput('');
   mountKids(el, loadingEl('Preparing player…'));
 
@@ -1156,6 +1292,19 @@ export function watchView(el, ctx, params = {}) {
 
     const sources = sourcesError ? [] : sourceData.sources || [];
     const skipped = sourcesError ? [] : sourceData.skipped || [];
+    let prefs = loadPrefs();
+    const stremioArgs = {
+      type: isSeries ? 'series' : 'movie',
+      imdbId: detail.imdbId || '',
+      tmdbId: detail.tmdbId || null,
+      season: isSeries ? season : null,
+      episode: isSeries ? episode : null,
+    };
+    let stremioPlan = planStremioStreams(activeStremioAddons(prefs.stremioAddons, prefs.stremioEnabled), stremioArgs);
+    const stremioStatus = new Map(); // addon.url → { addon, state, count, error, timeoutSec }
+    const stremioStarted = new Set(); // addon.url already requested on this view
+    const stremioBatches = new Map(); // addon.url → { controller, timer }
+    const stremioSeenUrls = new Set(sources.map((s) => s.url).filter(Boolean));
 
     /* ------------------------------ prev / next episode ------------------------------ */
 
@@ -1298,14 +1447,29 @@ export function watchView(el, ctx, params = {}) {
 
     /* ------------------------------ no-source panel ------------------------------ */
 
-    function noSourcesPanel() {
-      const skippedList = skipped.length
+    function skippedListEl() {
+      return skipped.length
         ? h(
             'ul',
             { class: 'skipped-list' },
             skipped.map((s) => h('li', null, h('strong', null, s.providerId), ' — ', s.reason || 'not playable in a browser')),
           )
         : null;
+    }
+
+    function emptyActions() {
+      return h(
+        'div',
+        { class: 'empty-actions' },
+        h('a', { class: 'btn btn-primary', href: backHref, 'data-link': '' }, icon('arrowLeft', 18), 'Back to title'),
+        sourcesError
+          ? h('button', { class: 'btn btn-ghost', type: 'button', onclick: () => ctx.navigate(location.pathname + location.search) }, icon('refresh', 18), 'Try again')
+          : null,
+        h('button', { class: 'btn btn-ghost', type: 'button', onclick: openReport }, icon('alert', 18), 'Report a problem'),
+      );
+    }
+
+    function noSourcesPanel() {
       return h(
         'div',
         { class: 'no-sources' },
@@ -1318,22 +1482,32 @@ export function watchView(el, ctx, params = {}) {
             ? sourcesError.message || 'The source resolver did not answer.'
             : `Nothing currently in the catalog passes the browser-playability check for this ${isSeries ? 'episode' : 'film'}. A direct MP4/HLS provider added in the admin panel will show up here once it verifies.`,
         ),
-        skippedList,
-        h(
-          'div',
-          { class: 'empty-actions' },
-          h('a', { class: 'btn btn-primary', href: backHref, 'data-link': '' }, icon('arrowLeft', 18), 'Back to title'),
-          sourcesError
-            ? h('button', { class: 'btn btn-ghost', type: 'button', onclick: () => ctx.navigate(location.pathname + location.search) }, icon('refresh', 18), 'Try again')
-            : null,
-          h('button', { class: 'btn btn-ghost', type: 'button', onclick: openReport }, icon('alert', 18), 'Report a problem'),
-        ),
+        skippedListEl(),
+        emptyActions(),
+      );
+    }
+
+    let pendingPanelEl = null;
+    let pendingRefs = null;
+
+    function buildPendingPanel() {
+      const mark = h('div', { class: 'no-sources-mark stremio-pending-mark' }, icon('refresh', 30));
+      const title = h('h3', null, 'Searching Stremio addons…');
+      const text = h('p', null, '');
+      pendingRefs = { mark, title, text };
+      return h(
+        'div',
+        { class: 'no-sources stremio-pending' },
+        mark,
+        title,
+        text,
+        skippedListEl(),
+        emptyActions(),
       );
     }
 
     /* ------------------------------- sources block ------------------------------- */
 
-    let prefs = loadPrefs();
     let orderedSources = sortSources(sources, prefs);
     const rawIndexOf = (sourceId) => sources.findIndex((s) => s.id === sourceId);
 
@@ -1352,6 +1526,31 @@ export function watchView(el, ctx, params = {}) {
       sourceMeta,
       prefNote,
     );
+    const stremioStatusHost = h('div', { class: 'stremio-status hidden', role: 'status', 'aria-live': 'polite' });
+    const sourcesHint = h('span', { class: 'form-hint hidden' });
+
+    function paintSourcesHint() {
+      if (!sources.length) {
+        sourcesHint.textContent = '';
+        sourcesHint.classList.add('hidden');
+        return;
+      }
+      const hasEmbed = sources.some((s) => s.mode === 'embed');
+      const hasDirect = sources.some((s) => s.mode === 'direct');
+      const hasStremio = sources.some((s) => s.origin === 'stremio');
+      let text;
+      if (hasEmbed) {
+        text = hasDirect
+          ? 'Direct sources passed the playability check; embeds load in your browser. Captcha checks can be solved in-frame or in a new tab. Favorites load first.'
+          : 'Embeds load in your browser from third-party providers. Captcha checks can be solved in-frame or in a new tab. Favorites load first.';
+      } else if (hasStremio) {
+        text = 'Direct sources and browser-fetched Stremio links passed the playability check. Favorites load first.';
+      } else {
+        text = 'Every direct source passed the browser-playability check. Favorites load first.';
+      }
+      sourcesHint.textContent = text;
+      sourcesHint.classList.remove('hidden');
+    }
 
     function sourceOptionText(s, favorite) {
       const label = String(s.label || '');
@@ -1426,7 +1625,9 @@ export function watchView(el, ctx, params = {}) {
         ),
       );
       if (active) sourceSelect.value = active.id;
+      sourcePicker.classList.toggle('hidden', orderedSources.length === 0);
       paintSourceMeta();
+      paintSourcesHint();
     }
 
     sourceSelect.addEventListener('change', () => {
@@ -1444,6 +1645,294 @@ export function watchView(el, ctx, params = {}) {
     });
 
     rebuildSourceOptions();
+
+    /* ------------------------------- Stremio addons ------------------------------- */
+
+    function statusLineText(entry) {
+      switch (entry.state) {
+        case 'pending':
+          return `Searching… up to ${entry.timeoutSec}s`;
+        case 'ok':
+          return `${entry.count} playable link${entry.count === 1 ? '' : 's'}`;
+        case 'empty':
+          return 'No playable links';
+        case 'timeout':
+          return `Timed out after ${entry.timeoutSec}s`;
+        case 'cancelled':
+          return 'Cancelled';
+        case 'error':
+        default:
+          return entry.error || 'Could not load addon';
+      }
+    }
+
+    function renderStremioStatus() {
+      const entries = [...stremioStatus.values()];
+      stremioStatusHost.classList.toggle('hidden', entries.length === 0);
+      if (!entries.length) {
+        stremioStatusHost.replaceChildren();
+        return;
+      }
+      stremioStatusHost.replaceChildren(
+        h('div', { class: 'stremio-status-title' }, 'Stremio addons'),
+        ...entries.map((entry) =>
+          h(
+            'div',
+            { class: `stremio-status-row is-${entry.state}` },
+            h('span', { class: 'stremio-status-dot', 'aria-hidden': 'true' }),
+            h('span', { class: 'stremio-status-name' }, entry.addon.name || 'Stremio addon'),
+            h('span', { class: 'stremio-status-text' }, statusLineText(entry)),
+          ),
+        ),
+      );
+    }
+
+    function paintPendingPanel() {
+      if (!pendingRefs) return;
+      const entries = [...stremioStatus.values()];
+      const pending = entries.filter((e) => e.state === 'pending');
+      if (pending.length) {
+        const total = stremioPlan ? stremioPlan.addons.length : pending.length;
+        const wait = Math.max(...pending.map((e) => e.timeoutSec));
+        pendingRefs.title.textContent = 'Searching Stremio addons…';
+        pendingRefs.text.textContent = `Checking ${total} addon${total === 1 ? '' : 's'} for a browser-playable HLS, MP4 or WebM link. Waiting up to ${wait}s.`;
+        pendingRefs.mark.classList.remove('is-done');
+        pendingRefs.mark.replaceChildren(icon('refresh', 30));
+        return;
+      }
+      pendingRefs.title.textContent = 'No playable sources found';
+      const failed = entries.filter((e) => e.state === 'error' || e.state === 'timeout');
+      let detail =
+        entries.length && entries.every((e) => e.state === 'empty')
+          ? 'The Stremio addons answered, but none listed a browser-playable HLS, MP4 or WebM link for this title.'
+          : failed.length
+            ? 'The Stremio addons were checked, but none returned a browser-playable HLS, MP4 or WebM link. Per-addon details are listed under Sources.'
+            : 'No Stremio addon returned a browser-playable HLS, MP4 or WebM link for this title.';
+      if (sourcesError) detail = `${sourcesError.message || 'The source resolver did not answer.'} ${detail}`;
+      pendingRefs.text.textContent = detail;
+      pendingRefs.mark.classList.add('is-done');
+      pendingRefs.mark.replaceChildren(icon('alert', 30));
+    }
+
+    function applyStremioSources(fresh) {
+      const accepted = [];
+      for (const src of Array.isArray(fresh) ? fresh : []) {
+        if (!src || !src.url) continue;
+        if (stremioSeenUrls.has(src.url)) continue;
+        if (sources.some((s) => s.id === src.id || s.url === src.url)) continue;
+        stremioSeenUrls.add(src.url);
+        accepted.push(src);
+      }
+      if (!accepted.length) return;
+      for (const src of accepted) sources.push(src);
+      rebuildSourceOptions();
+      if (player) {
+        if (stage.firstElementChild !== playerMount) stage.replaceChildren(playerMount);
+        player.addSources(accepted);
+      } else {
+        ensurePlayer();
+      }
+    }
+
+    function startStremioFor(plan) {
+      if (!plan || disposed) {
+        renderStremioStatus();
+        paintPendingPanel();
+        return;
+      }
+      const timeoutSec = normalizeStremioTimeout(prefs.stremioTimeoutSec);
+      for (const addon of plan.addons) {
+        const key = addon.url;
+        if (stremioStarted.has(key)) continue;
+        stremioStarted.add(key);
+        stremioStatus.set(key, { addon, state: 'pending', count: 0, error: '', timeoutSec });
+        const controller = new AbortController();
+        const timer = setTimeout(() => {
+          if (!controller.signal.aborted) controller.abort('stremio-timeout');
+        }, timeoutSec * 1000);
+        stremioBatches.set(key, { controller, timer });
+        (async () => {
+          const res = await fetchStreamsFromAddon(addon, {
+            type: plan.type,
+            id: plan.id,
+            signal: controller.signal,
+            // Copy so the addon's own dedupe doesn't consume entries before the shared set sees them.
+            seenUrls: new Set(stremioSeenUrls),
+          });
+          clearTimeout(timer);
+          const batch = stremioBatches.get(key);
+          if (batch && batch.controller === controller) stremioBatches.delete(key);
+          if (disposed) return;
+          const entry = stremioStatus.get(key);
+          if (!entry || entry.addon !== addon) return;
+          if (res.ok) {
+            entry.count = Array.isArray(res.sources) ? res.sources.length : 0;
+            entry.state = entry.count ? 'ok' : 'empty';
+            if (entry.count) applyStremioSources(res.sources);
+          } else if (
+            (controller.signal.aborted && controller.signal.reason === 'stremio-timeout') ||
+            res.code === 'timeout'
+          ) {
+            entry.state = 'timeout';
+          } else if (res.aborted || res.code === 'aborted' || controller.signal.aborted) {
+            entry.state = 'cancelled';
+          } else {
+            entry.state = 'error';
+            entry.error = res.error || 'Addon request failed.';
+          }
+          renderStremioStatus();
+          paintPendingPanel();
+        })();
+      }
+      renderStremioStatus();
+      paintPendingPanel();
+    }
+
+    function syncStremioPlan() {
+      if (disposed) return;
+      prefs = loadPrefs();
+      const nextPlan = planStremioStreams(activeStremioAddons(prefs.stremioAddons, prefs.stremioEnabled), stremioArgs);
+      const keep = new Set(nextPlan ? nextPlan.addons.map((a) => a.url) : []);
+      const activeProviderIds = new Set(nextPlan ? nextPlan.addons.map((a) => stremioProviderId(a)) : []);
+      for (const [key, batch] of [...stremioBatches]) {
+        if (keep.has(key)) continue;
+        clearTimeout(batch.timer);
+        batch.controller.abort('stremio-removed');
+        stremioBatches.delete(key);
+      }
+      for (const key of [...stremioStatus.keys()]) {
+        if (!keep.has(key)) stremioStatus.delete(key);
+      }
+      for (const key of [...stremioStarted]) {
+        if (!keep.has(key)) stremioStarted.delete(key);
+      }
+
+      // Disabled or removed addons drop their links from the picker and the player right away.
+      let pruned = 0;
+      for (let i = sources.length - 1; i >= 0; i--) {
+        const src = sources[i];
+        if (src?.origin !== 'stremio' || activeProviderIds.has(src.providerId)) continue;
+        sources.splice(i, 1);
+        if (src.url) stremioSeenUrls.delete(src.url);
+        pruned += 1;
+      }
+      if (pruned) {
+        if (player && sources.length) {
+          player.removeSources((s) => s?.origin === 'stremio' && !activeProviderIds.has(s.providerId));
+          const st = player.getState();
+          activeSourceIndex = st?.source ? sources.indexOf(st.source) : -1;
+        } else if (player) {
+          try {
+            player.destroy();
+          } catch {
+            /* already gone */
+          }
+          player = null;
+          activeSourceIndex = -1;
+        } else {
+          activeSourceIndex = -1;
+        }
+      }
+
+      stremioPlan = nextPlan;
+      if (nextPlan) startStremioFor(nextPlan);
+      else renderStremioStatus();
+      showEmptyStage();
+    }
+
+    function showEmptyStage() {
+      if (disposed || player || sources.length) return;
+      if (stremioPlan && stremioPlan.addons.length) {
+        if (!pendingPanelEl) pendingPanelEl = buildPendingPanel();
+        if (stage.firstElementChild !== pendingPanelEl) stage.replaceChildren(pendingPanelEl);
+        paintPendingPanel();
+      } else if (!stage.querySelector('.no-sources:not(.stremio-pending)')) {
+        stage.replaceChildren(noSourcesPanel());
+      }
+    }
+
+    function ensurePlayer() {
+      if (player || disposed || !sources.length) return player;
+      if (stage.firstElementChild !== playerMount) stage.replaceChildren(playerMount);
+      try {
+        prefs = loadPrefs();
+        orderedSources = sortSources(sources, prefs);
+        const initialRawIndex = rawIndexOf(orderedSources[0]?.id);
+        const mediaArtwork = [];
+        if (detail.backdrop && !/\.svg(\?|$)/i.test(detail.backdrop)) {
+          mediaArtwork.push({ src: detail.backdrop, sizes: '1280x720', type: 'image/jpeg' });
+        }
+        if (detail.poster && !/\.svg(\?|$)/i.test(detail.poster)) {
+          mediaArtwork.push({ src: detail.poster, sizes: '342x513', type: 'image/jpeg' });
+        }
+        player = createPlayer({
+          mount: playerMount,
+          sources: sources.slice(),
+          startIndex: initialRawIndex,
+          poster: detail.backdrop || '',
+          startAt,
+          next: nextEp
+            ? {
+                label: `${epCode(nextEp.season, nextEp.episode)}${nextEp.name ? ` · ${nextEp.name}` : ''}`,
+                onPlay: () => ctx.navigate(watchHref(detail, nextEp.season, nextEp.episode)),
+              }
+            : null,
+          prev: prevEp
+            ? {
+                label: `${epCode(prevEp.season, prevEp.episode)}${prevEp.name ? ` · ${prevEp.name}` : ''}`,
+                onPlay: () => ctx.navigate(watchHref(detail, prevEp.season, prevEp.episode)),
+              }
+            : null,
+          media: {
+            title: isSeries ? `${epCode(season, episode)}: ${epName}` : detail.title,
+            artist: isSeries ? detail.title : detail.year ? `${detail.year}` : '',
+            album: 'Reelraid',
+            artwork: mediaArtwork,
+          },
+          onProgress: (position, duration, meta) => {
+            if (!Number.isFinite(duration) || duration <= 0) return;
+            if (!Number.isFinite(position) || position < 0) return;
+            const payload = {
+              titleId: detail.id,
+              season: isSeries ? season : 0,
+              episode: isSeries ? episode : 0,
+              position: Math.round(position * 100) / 100,
+              duration: Math.round(duration * 100) / 100,
+            };
+            if (meta?.final) sendProgressBeacon(payload);
+            else api.saveProgress(payload).catch(() => {});
+          },
+          onSourceChange: (idx) => {
+            activeSourceIndex = idx;
+            paintSourceMeta();
+          },
+        });
+      } catch (err) {
+        console.error('[watch] player failed to start', err);
+        mountKids(
+          playerMount,
+          h(
+            'div',
+            { class: 'no-sources' },
+            h('h3', null, 'Player failed to start'),
+            h('p', null, err?.message || 'Unknown player error.'),
+          ),
+        );
+      }
+      return player;
+    }
+
+    stremioCleanup = () => {
+      for (const batch of stremioBatches.values()) {
+        clearTimeout(batch.timer);
+        try {
+          batch.controller.abort('stremio-disposed');
+        } catch {
+          /* already aborted */
+        }
+      }
+      stremioBatches.clear();
+    };
 
     const aboutBits = [];
     if (detail.year) aboutBits.push(String(detail.year));
@@ -1471,23 +1960,9 @@ export function watchView(el, ctx, params = {}) {
       h(
         'div',
         { class: 'watch-sources' },
-        h(
-          'div',
-          { class: 'watch-sources-head' },
-          h('h3', null, 'Sources'),
-          sources.length
-            ? h(
-                'span',
-                { class: 'form-hint' },
-                sources.some((s) => s.mode === 'embed')
-                  ? sources.some((s) => s.mode === 'direct')
-                    ? 'Direct sources passed the playability check; embeds load in your browser. Captcha checks can be solved in-frame or in a new tab. Favorites load first.'
-                    : 'Embeds load in your browser from third-party providers. Captcha checks can be solved in-frame or in a new tab. Favorites load first.'
-                  : 'Every direct source passed the browser-playability check. Favorites load first.',
-              )
-            : null,
-        ),
-        sources.length ? sourcePicker : null,
+        h('div', { class: 'watch-sources-head' }, h('h3', null, 'Sources'), sourcesHint),
+        sourcePicker,
+        stremioStatusHost,
       ),
       isSeries && currentEpisode
         ? h(
@@ -1499,7 +1974,8 @@ export function watchView(el, ctx, params = {}) {
         : null,
     );
 
-    const stage = h('div', { class: 'watch-stage' }, sources.length ? playerMount : noSourcesPanel());
+    const stage = h('div', { class: 'watch-stage' });
+    if (sources.length) stage.appendChild(playerMount);
 
     const layout = h(
       'div',
@@ -1560,71 +2036,9 @@ export function watchView(el, ctx, params = {}) {
 
     /* ---------------------------------- player ---------------------------------- */
 
-    if (sources.length) {
-      try {
-        const initialRawIndex = rawIndexOf(orderedSources[0]?.id);
-        const mediaArtwork = [];
-        if (detail.backdrop && !/\.svg(\?|$)/i.test(detail.backdrop)) {
-          mediaArtwork.push({ src: detail.backdrop, sizes: '1280x720', type: 'image/jpeg' });
-        }
-        if (detail.poster && !/\.svg(\?|$)/i.test(detail.poster)) {
-          mediaArtwork.push({ src: detail.poster, sizes: '342x513', type: 'image/jpeg' });
-        }
-        player = createPlayer({
-          mount: playerMount,
-          sources,
-          startIndex: initialRawIndex,
-          poster: detail.backdrop || '',
-          startAt,
-          next: nextEp
-            ? {
-                label: `${epCode(nextEp.season, nextEp.episode)}${nextEp.name ? ` · ${nextEp.name}` : ''}`,
-                onPlay: () => ctx.navigate(watchHref(detail, nextEp.season, nextEp.episode)),
-              }
-            : null,
-          prev: prevEp
-            ? {
-                label: `${epCode(prevEp.season, prevEp.episode)}${prevEp.name ? ` · ${prevEp.name}` : ''}`,
-                onPlay: () => ctx.navigate(watchHref(detail, prevEp.season, prevEp.episode)),
-              }
-            : null,
-          media: {
-            title: isSeries ? `${epCode(season, episode)}: ${epName}` : detail.title,
-            artist: isSeries ? detail.title : detail.year ? `${detail.year}` : '',
-            album: 'Reelraid',
-            artwork: mediaArtwork,
-          },
-          onProgress: (position, duration, meta) => {
-            if (!Number.isFinite(duration) || duration <= 0) return;
-            if (!Number.isFinite(position) || position < 0) return;
-            const payload = {
-              titleId: detail.id,
-              season: isSeries ? season : 0,
-              episode: isSeries ? episode : 0,
-              position: Math.round(position * 100) / 100,
-              duration: Math.round(duration * 100) / 100,
-            };
-            if (meta?.final) sendProgressBeacon(payload);
-            else api.saveProgress(payload).catch(() => {});
-          },
-          onSourceChange: (idx) => {
-            activeSourceIndex = idx;
-            paintSourceMeta();
-          },
-        });
-      } catch (err) {
-        console.error('[watch] player failed to start', err);
-        mountKids(
-          playerMount,
-          h(
-            'div',
-            { class: 'no-sources' },
-            h('h3', null, 'Player failed to start'),
-            h('p', null, err?.message || 'Unknown player error.'),
-          ),
-        );
-      }
-    }
+    if (sources.length) ensurePlayer();
+    startStremioFor(stremioPlan);
+    if (!sources.length) showEmptyStage();
 
     // Embed WAF/framing hints load lazily so the player never waits on the probe round-trip.
     if (sources.some((s) => s.mode === 'embed')) {
@@ -1654,6 +2068,8 @@ export function watchView(el, ctx, params = {}) {
 
     prefsHandler = () => {
       const activeBefore = sources[activeSourceIndex] || null;
+      prefs = loadPrefs();
+      syncStremioPlan();
       rebuildSourceOptions();
       const newTop = orderedSources[0];
       if (player && newTop && (!activeBefore || activeBefore.id !== newTop.id)) {
@@ -1684,6 +2100,10 @@ export function watchView(el, ctx, params = {}) {
     if (prefsHandler) {
       window.removeEventListener('rr:prefs-changed', prefsHandler);
       prefsHandler = null;
+    }
+    if (stremioCleanup) {
+      stremioCleanup();
+      stremioCleanup = null;
     }
     if (player) {
       try {

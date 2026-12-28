@@ -1,0 +1,84 @@
+# Architecture
+
+## Overview
+
+Reelraid is a single Node process serving a static, no-build SPA and a JSON API. SQLite (`node:sqlite`) stores the catalog, providers, watchlist, progress, reports and caches. The client plays direct streams from providers through a signed same-origin proxy, or embeds third-party players in iframes.
+
+## Server
+
+| File | Responsibility |
+|---|---|
+| `server/index.js` | Boot, listen, keep long streaming responses alive. |
+| `server/app.js` | Express wiring, security headers/CSP, cookie id, static `public/` + `/vendor/hls.min.js`, routes, SPA fallback, error handler. |
+| `server/config.js` | `.env` loading, paths, generated secrets/token, feature flags. |
+| `server/db.js` | SQLite open, schema, inline migrations. |
+| `server/routes/api.js` | Public API. |
+| `server/routes/admin.js` | Admin API (bearer token). |
+| `server/catalog.js` | Home rows, browse/search, title detail, source resolution, TMDB import, Stremio title resolution. |
+| `server/providers.js` | Provider CRUD, seeded embeds (v1/v2/v3 batches), template rendering. |
+| `server/tmdb.js` | TMDB client (`find`, search, details, seasons). |
+| `server/streamcheck.js` | Browser-playable gate for direct streams + WAF skip reasons. |
+| `server/waf.js` | Advisory embed WAF/framing probe and classification. |
+| `server/proxy.js` | Signed upstream proxy, SSRF guard, HLS rewriting, byte/tail caches. |
+| `server/memory.js` | cgroup/host memory snapshot for admin overview. |
+
+## Front end
+
+| File | Responsibility |
+|---|---|
+| `public/js/app.js` | Router, topbar, settings entry, page lifecycle. |
+| `public/js/api.js` | Fetch wrapper for `/api/*`. |
+| `public/js/ui.js` | DOM helper `h()`, icons, toasts, modals. |
+| `public/js/views.js` | Home, browse, search, title, list, watch views. |
+| `public/js/player.js` | `<video>` + hls.js + embed iframe player, failover, resume, Media Session, WAF overlays. |
+| `public/js/prefs.js` | `rr_prefs_v1` defaults/normalization/persistence and source ranking. |
+| `public/js/settings.js` | Settings modal: prefs, favorite providers, Stremio addons. |
+| `public/js/stremio.js` | Pure Stremio helpers: URL/manifest handling, catalog/stream fetches, playable filter, source conversion, planning. |
+| `public/js/admin.js` | Admin panel. |
+
+## Stremio addon flow
+
+### Settings and activation
+
+1. The Settings modal stores `stremioEnabled` (master, default off), `stremioAddons` (max 20) and `stremioTimeoutSec` (5–180, default 60) in `rr_prefs_v1`.
+2. Adding an addon validates the URL as `https://`, fetches the manifest in the browser (`fetchManifest`), normalizes it (`normalizeManifest`, `enabled: false`) and appends it disabled. Duplicate manifest URLs are rejected.
+3. The per-addon switch edits `enabled` in the draft list and persists on Save. `cleanStoredAddons` preserves only strict boolean `true`; legacy/malformed values become `false`.
+4. `activeStremioAddons(value, masterEnabled)` is the single activation gate: returns `[]` unless `masterEnabled === true`, then only addons with `enabled === true`. Home rows and watch planning both call it. Saving prefs dispatches `rr:prefs-changed`.
+
+### Home catalogs
+
+- `selectStremioCatalogs(activeAddons)` collects catalogs without required extras, max 4 per addon and 6 rows total.
+- Each row fetches `{base}/catalog/{type}/{catalogId}.json` with a 15 s timeout and 2 MiB body cap, maps up to 20 unique metas (`catalogMeta`), and renders cards with title, year, type and optional poster.
+- Clicking a card calls `openStremioItem`: items without `imdbId`/`tmdbId` show a note; otherwise `api.resolveStremio` posts to `/api/stremio/resolve`, the resulting slug is cached in `stremioResolveCache`, and the router navigates to `/title/<slug>`.
+- The home view recomputes a signature (`master flag + every stored addon url/enabled`) on prefs changes and re-renders rows or explanatory notes when it changes. Pending catalog fetches are aborted on re-render and on view disposal.
+
+### Watch-page sources
+
+- `planStremioStreams(activeAddons, { type, imdbId, tmdbId, season, episode })` picks a base id per addon (IMDb `tt…` first if allowed, else `tmdb:<id>`), appends `:season:episode` for series, filters by manifest stream resource/type/idPrefixes, and builds `{ addon, requestUrl }` entries.
+- `startStremioFor(plan)` launches one `fetchStreamsFromAddon` per addon in parallel. Each gets its own timer (`stremioTimeoutSec`) that aborts its controller with reason `stremio-timeout`; all fetches share a signal with view teardown.
+- Results are capped (100 streams scanned/addon, 300 total), filtered by `classifyMediaUrl` (HTTPS HLS/MP4/WebM only), deduped against local + previously seen URLs (`stremioSeenUrls`), converted by `sourceFromStream` and appended incrementally to `sources` + the player (`player.addSources`), preserving current playback.
+- `renderStremioStatus` paints one row per active addon (`pending`, `ok`, `empty`, `timeout`, `error`, `cancelled`). When there are no local sources, a pending panel lists the addon count/timeout until the first playable link arrives or all addons settle without one.
+- `syncStremioPlan()` runs on `rr:prefs-changed` and on `pageshow`: recomputes `activeStremioAddons`, aborts pending batches and deletes status/started entries for inactive addons, prunes their sources from `sources` and `stremioSeenUrls`, and calls `player.removeSources(predicate)` when any were removed. If the player ends with no sources it is destroyed and the stage shows the regular no-source panel; if an active addon returns, `startStremioFor` fetches again and `ensurePlayer` recreates the player.
+- `player.removeSources(predicate)` remaps indices for `sources`, `failed`, `preferredStart` and `failNextIndex`. If the current source is removed it loads the next untried remaining source, or tears down media when none remain.
+
+### Server resolve
+
+`POST /api/stremio/resolve` (`server/routes/api.js` → `resolveStremioTitle` in `server/catalog.js`):
+
+1. Validate `type` (`movie|series`), `imdbId` (`tt` + 5–12 digits) and/or positive integer `tmdbId`.
+2. Local hit: `titles.id = tmdb:<type>:<id>`, then `titles.imdb_id = ? AND type = ?`.
+3. Meta cache hit: `stremio_imdb:<type>:<imdb>` / `stremio_tmdb:<type>:<id>` → slug.
+4. If TMDB is not configured → `503 tmdb_unavailable`.
+5. Otherwise `tmdb.find(imdbId)` (for IMDb-only) → pick matching movie/tv result → `importTmdb(type, tmdbId)`, store both meta mappings, return `{ slug, title: serializeCard(row) }`.
+6. Other failures map to `404 not_found` (no TMDB match) or `502 tmdb_error`.
+
+No server code fetches addon manifests, catalogs or streams.
+
+### CSP
+
+`server/app.js` sends `connect-src 'self' https:`, `media-src 'self' blob: https:` and `img-src 'self' data: https:` so browser-side addon requests and direct HTTPS playback work. `script-src 'self'` (no `unsafe-eval`), `frame-src https:` and `frame-ancestors 'self'` are unchanged.
+
+## Existing player contracts touched
+
+- `addSources(extra)` appends to `sources`, and if no source is loaded yet or the player is failed, loads the first added source; otherwise leaves the active source/iframe alone. Embed loading sets `root.dataset.state = 'embed'` so an active embed is never mistaken for idle.
+- `removeSources(predicate)` keeps player state consistent after adding/removing Stremio sources.

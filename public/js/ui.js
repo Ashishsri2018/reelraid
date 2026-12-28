@@ -252,12 +252,16 @@ export function openModal({ title, body, footer, wide = false, onClose }) {
 
 /* ------------------------------- shared builders ------------------------------ */
 
-export function cardEl(item, { href = null, progress = null, onRemove = null, removeLabel = 'Remove', note = '' } = {}) {
+export function cardEl(
+  item,
+  { href = null, progress = null, onRemove = null, removeLabel = 'Remove', note = '', metaText = null } = {},
+) {
   const link = href || titleHref(item);
   const metaParts = [];
   if (item.year) metaParts.push(item.year);
   if (item.type === 'series') metaParts.push(`${item.seasonsCount || 1} season${(item.seasonsCount || 1) === 1 ? '' : 's'}`);
   else if (item.runtime) metaParts.push(fmtRuntime(item.runtime));
+  const metaLine = typeof metaText === 'string' ? metaText : metaParts.join(' · ');
 
   const anchor = h(
     'a',
@@ -280,7 +284,7 @@ export function cardEl(item, { href = null, progress = null, onRemove = null, re
       'div',
       { class: 'card-body' },
       h('div', { class: 'card-title' }, item.title),
-      h('div', { class: 'card-meta' }, metaParts.join(' · ')),
+      h('div', { class: 'card-meta' }, metaLine),
       note ? h('div', { class: 'card-note' }, note) : null,
     ),
   );

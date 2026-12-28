@@ -82,6 +82,8 @@ export const api = {
     request(`/api/titles/${encodeURIComponent(slug)}/season/${season}`, { signal }),
   sources: (slug, params, signal) =>
     request(`/api/titles/${encodeURIComponent(slug)}/sources${qs(params)}`, { signal }),
+  resolveStremio: (payload, signal) =>
+    request('/api/stremio/resolve', { method: 'POST', body: payload, signal }),
   toggleWatchlist: (id) => request(`/api/watchlist/${encodeURIComponent(id)}`, { method: 'POST' }),
   list: (signal) => request('/api/list', { signal }),
   saveProgress: (payload) => request('/api/progress', { method: 'POST', body: payload }),
