@@ -164,6 +164,8 @@ function parseContentRange(header) {
   return m ? { start: Number(m[1]), end: Number(m[2]), total: Number(m[3]) } : null;
 }
 
+// No Access-Control-Allow-Origin on token-gated media: playback is same-origin
+// <video>/hls.js; a leaked token must not become cross-origin readable (L12).
 function sendCachedSegment(req, res, entry) {
   res.status(200);
   res.set({
@@ -171,7 +173,6 @@ function sendCachedSegment(req, res, entry) {
     'Content-Length': String(entry.buf.length),
     'Cache-Control': 'private, max-age=3600',
     'Accept-Ranges': 'bytes',
-    'Access-Control-Allow-Origin': '*',
   });
   if (req.method === 'HEAD') return res.end();
   return res.end(entry.buf);
@@ -424,6 +425,13 @@ function isLoopbackLiteral(hostname) {
 
 export async function fetchPublic(startUrl, { method = 'GET', headers = {}, signal, maxRedirects = 5 } = {}) {
   let current = startUrl;
+  let hopHeaders = { ...(headers || {}) };
+  let prevHost = '';
+  try {
+    prevHost = new URL(startUrl).hostname;
+  } catch {
+    /* validated per hop below */
+  }
   for (let hop = 0; hop <= maxRedirects; hop++) {
     let validated = null;
     let dispatcher;
@@ -439,9 +447,12 @@ export async function fetchPublic(startUrl, { method = 'GET', headers = {}, sign
       validated = await assertPublicUrl(current);
       dispatcher = await pinnedDispatcherFor(validated.addresses);
     }
+    // Hop-scoping (L11): Referer/Origin must not follow a redirect to a host
+    // on a different registrable domain.
+    if (prevHost && hop > 0) hopHeaders = headersForHost(hopHeaders, prevHost, probeHost);
     const res = await fetch(current, {
       method,
-      headers,
+      headers: hopHeaders,
       redirect: 'manual',
       signal,
       ...(dispatcher ? { dispatcher } : {}),
@@ -459,6 +470,7 @@ export async function fetchPublic(startUrl, { method = 'GET', headers = {}, sign
       err.code = 'too_many_redirects';
       throw err;
     }
+    prevHost = probeHost;
     current = new URL(location, current).href;
   }
   const err = new Error('Too many upstream redirects.');
@@ -528,13 +540,16 @@ const MULTI_LABEL_SUFFIXES = new Set([
 ]);
 
 /** Registrable-domain approximation: last 2 labels, or last 3 under a known multi-label suffix. */
-function registrableDomain(host) {
+export function registrableDomain(host) {
   const h = String(host || '').replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
   if (net.isIP(h)) return h;
   const parts = h.split('.').filter(Boolean);
   if (parts.length <= 2) return h;
   const last2 = parts.slice(-2).join('.');
-  if (MULTI_LABEL_SUFFIXES.has(last2) && parts.length > 3) return parts.slice(-3).join('.');
+  // A host that IS the registrable domain under a multi-label suffix
+  // (e.g. foo.github.io) must not collapse to the suffix itself, or every
+  // tenant under github.io / workers.dev / co.uk would sign for each other (H4).
+  if (MULTI_LABEL_SUFFIXES.has(last2)) return parts.length > 3 ? parts.slice(-3).join('.') : h;
   return last2;
 }
 
@@ -639,14 +654,29 @@ const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 export async function fetchUpstream(startUrl, { method, range, providerHeaders, clientSignal }) {
   let current = startUrl;
   const maxHops = 5;
+  let hopHeaders = { ...(providerHeaders || {}) };
+  let prevHost = '';
+  try {
+    prevHost = new URL(startUrl).hostname;
+  } catch {
+    /* validated per hop below */
+  }
 
   for (let hop = 0; hop <= maxHops; hop++) {
     const validated = await assertPublicUrl(current);
-    // Provider headers are forwarded on every hop: known-page resolution (e.g.
-    // PenguPlay -> R2) requires the page Referer at the final CDN hop, and the
-    // headers are allowlist-sanitized (no Authorization). Manifest-embedded
-    // cross-domain hops are scoped at signing time in rewriteNestedUri instead.
-    const hopHeaders = { ...(providerHeaders || {}) };
+    // Hop-scoping (L11): Referer/Origin are dropped when a redirect crosses
+    // to a host on a different registrable domain. Same-registrable hops keep
+    // them (CDN key/segment CDNs need the provider Referer), matching nested.
+    let nextHost = '';
+    try {
+      nextHost = new URL(current).hostname;
+    } catch {
+      /* validated above */
+    }
+    if (hop > 0 && prevHost && nextHost && registrableDomain(nextHost) !== registrableDomain(prevHost)) {
+      hopHeaders = headersForHost(hopHeaders, prevHost, nextHost);
+    }
+    prevHost = nextHost;
 
     const controller = new AbortController();
     let abortReason = 'client closed';
@@ -809,7 +839,6 @@ export async function proxyHandler(req, res) {
         'Content-Range': `bytes ${rangeStart}-${tail.end}/${tail.total}`,
         'Cache-Control': 'private, max-age=3600',
         'Accept-Ranges': 'bytes',
-        'Access-Control-Allow-Origin': '*',
       });
       if (req.method === 'HEAD') return res.end();
       return res.end(slice);
@@ -864,7 +893,6 @@ export async function proxyHandler(req, res) {
       res.set({
         'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
         'Cache-Control': 'private, max-age=10',
-        'Access-Control-Allow-Origin': '*',
       });
       return res.send(rewritten);
     }
@@ -876,7 +904,6 @@ export async function proxyHandler(req, res) {
       'Content-Type': contentType,
       'Cache-Control': 'private, max-age=3600',
       'Accept-Ranges': 'bytes',
-      'Access-Control-Allow-Origin': '*',
     };
     const contentLength = upstream.headers.get('content-length');
     const contentRange = upstream.headers.get('content-range');

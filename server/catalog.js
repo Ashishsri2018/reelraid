@@ -51,6 +51,7 @@ const collectionSync = new Map(); // media type -> Promise<result>
 const detailInFlight = new Map(); // titleId -> Promise<row>
 const seasonMisses = new Map(); // `${titleId}:${season}` -> last failed fetch ts
 const seasonInFlight = new Map(); // `${titleId}:${season}` -> Promise<episodes>
+const detailMisses = new Map(); // titleId -> last failed fetch ts (L3 negative cache)
 
 /* ------------------------------------------------------------------ */
 /* Rows, slugs, serialization                                          */
@@ -593,6 +594,10 @@ export async function ensureDetail(row, { force = false } = {}) {
   // refetch on every request waiting for data TMDB may never provide (L3).
   if (!stale && !missingRuntime && !missingSeasons) return row;
   if (!stale && row.detail_synced_at) return row;
+  // Negative cache: a detail fetch that just failed must not retry on every
+  // request until the TTL boundary (L3 residue).
+  const missedAt = detailMisses.get(row.id);
+  if (!force && missedAt && Date.now() - missedAt < config.detailTtlMs) return row;
   const inFlightKey = row.id;
   if (!force && detailInFlight.has(inFlightKey)) return detailInFlight.get(inFlightKey);
   const job = ensureDetailInner(row, { force });
@@ -637,6 +642,7 @@ async function ensureDetailInner(row, { force = false } = {}) {
     return get('SELECT * FROM titles WHERE id = ?', updated.id);
   } catch (err) {
     console.error(`[tmdb] detail ${row.id}: ${err.message}`);
+    detailMisses.set(row.id, Date.now());
     return row;
   }
 }
@@ -689,7 +695,9 @@ async function ensureSeasonInner(titleRow, season, { force = false } = {}) {
         mapped.season.name,
         mapped.season.overview,
         mapped.season.air_date,
-        mapped.episodes.length,
+        // Count only episodes that will actually be inserted (episode > 0);
+        // mapTmdbSeason already computes this (L15).
+        mapped.season.episode_count,
         mapped.season.poster_path,
         Date.now(),
       );
@@ -924,8 +932,11 @@ export function saveProgress(cid, input) {
   if (isSeries && (season === null || episode === null || season < 0 || episode < 1 || season > 500 || episode > 10000)) {
     throw new ApiError(400, 'bad_request', 'Season and episode are required for a series.');
   }
-  const position = typeof input.position === 'number' || typeof input.position === 'string' ? Number(input.position) : NaN;
-  const duration = typeof input.duration === 'number' || typeof input.duration === 'string' ? Number(input.duration) : NaN;
+  // Reject empty/whitespace strings: Number('') === 0 would otherwise pass (L6).
+  const strictNumber = (v) =>
+    typeof v === 'number' ? v : typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN;
+  const position = strictNumber(input.position);
+  const duration = strictNumber(input.duration);
   if (!Number.isFinite(position) || position < 0 || !Number.isFinite(duration) || duration < 0) {
     throw new ApiError(400, 'bad_request', 'Position and duration must be non-negative numbers.');
   }
@@ -1014,8 +1025,32 @@ export async function importTmdb(type, tmdbId) {
   const mapped = mapTmdb(raw, type);
   if (!mapped) throw new ApiError(502, 'tmdb_error', 'TMDB returned an unexpected payload.');
   const row = upsertTitle(mapped);
-  const fresh = await ensureDetail(row, { force: true });
-  return getTitleDetail(fresh.slug);
+  // Stamp the detail sync that this fetch just performed; force-refetching
+  // here would burn a second TMDB call per import (M1).
+  run('UPDATE titles SET detail_synced_at = ? WHERE id = ?', Date.now(), row.id);
+  if (type === 'series' && Array.isArray(raw?.seasons)) {
+    for (const s of raw.seasons) {
+      if (!Number.isInteger(Number(s?.season_number))) continue;
+      run(
+        `INSERT INTO seasons (title_id, season, name, overview, air_date, episode_count, poster_path, synced_at)
+         VALUES (?,?,?,?,?,?,?,0)
+         ON CONFLICT(title_id, season) DO UPDATE SET
+           name = excluded.name,
+           overview = CASE WHEN excluded.overview != '' THEN excluded.overview ELSE seasons.overview END,
+           air_date = COALESCE(excluded.air_date, seasons.air_date),
+           episode_count = CASE WHEN excluded.episode_count > 0 THEN excluded.episode_count ELSE seasons.episode_count END,
+           poster_path = COALESCE(excluded.poster_path, seasons.poster_path)`,
+        row.id,
+        Number(s.season_number),
+        s.name || `Season ${s.season_number}`,
+        s.overview || '',
+        s.air_date || null,
+        Number(s.episode_count) || 0,
+        s.poster_path || null,
+      );
+    }
+  }
+  return getTitleDetail(row.slug);
 }
 
 function stremioTitlePayload(row) {

@@ -287,6 +287,24 @@ test('rewriteManifest signs same-site URIs and leaves private, cross-site and da
   ]);
 });
 
+test('rewriteManifest does not sign across same-suffix tenants (H4)', () => {
+  const manifest = ['#EXTM3U', '#EXTINF:4.0,', 'SEG', '#EXT-X-ENDLIST'].join('\n');
+  const cases = [
+    ['https://example.co.uk/master.m3u8', 'https://evil.co.uk/seg.ts', false],
+    ['https://foo.github.io/master.m3u8', 'https://bar.github.io/seg.ts', false],
+    ['https://foo.workers.dev/master.m3u8', 'https://bar.workers.dev/seg.ts', false],
+    ['https://cdn.example.co.uk/master.m3u8', 'https://evil.co.uk/seg.ts', false],
+    ['https://example.co.uk/master.m3u8', 'https://cdn.example.co.uk/seg.ts', true],
+    ['https://foo.github.io/master.m3u8', 'https://cdn.foo.github.io/seg.ts', true],
+    ['https://cdn.example.com/master.m3u8', 'https://other.example.com/seg.ts', true],
+    ['https://example.com/master.m3u8', 'https://evil.net/seg.ts', false],
+  ];
+  for (const [base, seg, signed] of cases) {
+    const out = rewriteManifest(manifest.replace('SEG', seg), base, {});
+    assert.equal(out.includes('/api/proxy?t='), signed, `${base} -> ${seg}`);
+  }
+});
+
 test('rewriteManifest crossHost signs public off-site URIs, propagates the flag and keeps guards', () => {
   const base = 'https://demo.unified-streaming.com/stream/master.m3u8';
   const manifest = [
@@ -402,7 +420,7 @@ test('proxy streams progressive video, passes Range/HEAD through, and forwards a
     assert.equal(ranged.headers.get('content-range'), 'bytes 0-9/100');
     assert.equal(ranged.headers.get('accept-ranges'), 'bytes');
     assert.equal(ranged.headers.get('cache-control'), 'private, max-age=3600'); // token-gated bodies must not be publicly cached
-    assert.equal(ranged.headers.get('access-control-allow-origin'), '*');
+    assert.equal(ranged.headers.get('access-control-allow-origin'), null); // no cross-origin read of token-gated media (L12)
     assert.deepEqual([...ranged.buf], [...body]);
     assert.equal(calls[0].method, 'GET');
     assert.equal(calls[0].redirect, 'manual');
@@ -657,7 +675,7 @@ test('proxy rewrites an HLS master playlist and streams followed variant, key, i
     assert.equal(top.status, 200);
     assert.match(top.headers.get('content-type'), /^application\/vnd\.apple\.mpegurl/);
     assert.equal(top.headers.get('cache-control'), 'private, max-age=10');
-    assert.equal(top.headers.get('access-control-allow-origin'), '*');
+    assert.equal(top.headers.get('access-control-allow-origin'), null);
     const topLines = top.text.split('\n');
     assert.equal(topLines[2], '#EXT-X-STREAM-INF:BANDWIDTH=1280000,RESOLUTION=1280x720');
     assert.ok(topLines[3].startsWith('/api/proxy?t='));
@@ -684,7 +702,7 @@ test('proxy rewrites an HLS master playlist and streams followed variant, key, i
     const seg = await realFetch(`${baseUrl}${vLines[6]}`);
     assert.equal(seg.status, 200);
     assert.equal(seg.headers.get('content-type'), 'video/mp2t');
-    assert.equal(seg.headers.get('access-control-allow-origin'), '*');
+    assert.equal(seg.headers.get('access-control-allow-origin'), null);
     assert.equal(await seg.text(), 'SEGMENT-BYTES');
     assert.equal(calls[2].url, `http://${PUBLIC_IP}/hls/720p/seg-000.ts`);
     assert.equal(calls[2].headers.Referer, 'https://ref.example.com/');

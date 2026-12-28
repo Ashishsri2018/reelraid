@@ -46,8 +46,12 @@ export function clear(el) {
 /** Defence-in-depth (L28): only http(s)/relative/blob URLs may reach media sinks. */
 export function isSafeMediaUrl(raw) {
   if (typeof raw !== 'string' || !raw) return false;
-  if (/^javascript:/i.test(raw) || /^data:/i.test(raw) || /^vbscript:/i.test(raw)) return false;
-  if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) return /^(https?|blob):/i.test(raw);
+  // Browsers strip leading C0 controls/space and embedded tab/newline when
+  // parsing URLs, so normalize the same way before scheme checks (L28):
+  // ' java script:' / 'java\tscript:' must not slip past as "relative".
+  const cleaned = raw.replace(/[\u0000-\u0020\u007f]+/g, '');
+  if (/^(javascript|data|vbscript|livescript|mocha):/i.test(cleaned)) return false;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(cleaned)) return /^(https?|blob):/i.test(cleaned);
   return true; // relative or protocol-relative
 }
 

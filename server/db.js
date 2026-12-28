@@ -177,10 +177,21 @@ export function transaction(fn) {
   db.exec('BEGIN IMMEDIATE');
   try {
     const result = fn();
+    if (result && typeof result.then === 'function') {
+      // Async fn: statements already ran before the first await would COMMIT
+      // below. Roll back what ran, then refuse loudly (L16b).
+      result.catch(() => {});
+      try { db.exec('ROLLBACK'); } catch { /* already rolled back */ }
+      throw new Error('transaction() fn must not be async');
+    }
     db.exec('COMMIT');
     return result;
   } catch (err) {
-    db.exec('ROLLBACK');
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      /* connection may already have rolled back */
+    }
     throw err;
   } finally {
     inTransaction = false;

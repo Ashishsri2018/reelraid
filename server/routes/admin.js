@@ -23,6 +23,11 @@ const authAttempts = new Map(); // ip -> { failures, blockedUntil }
 function authBackoffMs(ip) {
   const entry = authAttempts.get(ip);
   if (!entry) return 0;
+  // Expire stale entries so a quiet IP's failure count does not linger forever (L5).
+  if (Date.now() - entry.firstAt > AUTH_WINDOW_MS) {
+    authAttempts.delete(ip);
+    return 0;
+  }
   if (entry.blockedUntil && Date.now() < entry.blockedUntil) {
     return Math.max(0, entry.blockedUntil - Date.now());
   }

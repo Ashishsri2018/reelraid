@@ -118,7 +118,20 @@ function isLocalHostname(hostname) {
 }
 
 function isPrivateIpLiteral(hostname) {
-  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  const h = String(hostname || '').toLowerCase().trim().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  // Unspecified + loopback, incl. IPv4-mapped forms the URL parser normalizes
+  // (e.g. [::ffff:127.0.0.1] arrives as ::ffff:7f00:1).
+  if (h === '::' || h === '::1' || h === '0:0:0:0:0:0:0:1' || h === '::ffff:7f00:1') return true;
+  const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(h);
+  if (mapped) {
+    // Treat the embedded IPv4 as the real host.
+    const hi = parseInt(mapped[1], 16);
+    const lo = parseInt(mapped[2], 16);
+    return isPrivateIpLiteral(`${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`);
+  }
+  // Unique-local / link-local prefixes need a ':' after the prefix, so plain
+  // DNS names like fcdn.example.com are not false-positives (L29).
+  if (/^(fc|fd|fe8|fe9|fea|feb)[0-9a-f]{0,3}:/.test(h)) return true;
   const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
   if (v4) {
     const [a, b] = [Number(v4[1]), Number(v4[2])];
@@ -129,8 +142,18 @@ function isPrivateIpLiteral(hostname) {
     if (a === 100 && b >= 64 && b <= 127) return true;
     return false;
   }
-  if (h === '::1' || h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe8') || h.startsWith('fe9') || h.startsWith('fea') || h.startsWith('feb')) return true;
   return false;
+}
+
+function isBlockedHostLiteral(hostname) {
+  const h = String(hostname || '').toLowerCase().trim().replace(/\.+$/, '');
+  return (
+    h === 'localhost' ||
+    h.endsWith('.localhost') ||
+    h.endsWith('.local') ||
+    h.endsWith('.internal') ||
+    isPrivateIpLiteral(h)
+  );
 }
 
 function parseAllowedUrl(raw, { allowLocalHttp = true } = {}) {
@@ -143,11 +166,10 @@ function parseAllowedUrl(raw, { allowLocalHttp = true } = {}) {
   }
   if (url.username || url.password) return null;
   if (url.protocol === 'https:') {
-    // Refuse private/loopback/link-local HTTPS targets (L29); hostname resolution
-    // is still the browser's business (CORS/PNA), but literal LAN targets are never addons.
-    const host = url.hostname.toLowerCase();
-    if (host.endsWith('.local') || host.endsWith('.internal')) return null;
-    if (isPrivateIpLiteral(host)) return null;
+    // Refuse private/loopback/link-local HTTPS targets (L29), incl. localhost
+    // and bare-hostname forms; hostname resolution is still the browser's
+    // business (CORS/PNA), but literal LAN targets are never addons.
+    if (isBlockedHostLiteral(url.hostname)) return null;
     return url;
   }
   // Plain http only for loopback development; an https page blocks mixed content anyway.
@@ -640,6 +662,9 @@ export async function readJsonCapped(res, maxBytes = STREMIO_STREAM_BODY_LIMIT) 
       }
     }
   } else {
+    // Legacy/fake responses without getReader: res.text() buffers the whole
+    // body before any size check is possible. The declared-length pre-check
+    // above is the only guard here (L40); streaming responses never hit this.
     text = typeof res?.text === 'function' ? await res.text() : '';
     if (new TextEncoder().encode(text).byteLength > maxBytes) {
       throw new StremioFetchError('Addon response is too large.', 'too_large');

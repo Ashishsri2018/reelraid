@@ -106,6 +106,17 @@ test('manifest URLs normalize, preserve config paths, and only allow https or lo
   assert.equal(baseFromManifestUrl('https://addon.example/manifest.json'), 'https://addon.example');
   assert.equal(baseFromManifestUrl('http://127.0.0.1:7000/cfg/manifest.json'), 'http://127.0.0.1:7000/cfg');
   assert.equal(baseFromManifestUrl('http://addon.example/manifest.json'), '');
+
+  // Private/loopback HTTPS literals are refused (L29); ordinary DNS names
+  // starting with fc/fd are not false-positives.
+  assert.equal(normalizeManifestUrl('https://localhost:8443/manifest.json'), '');
+  assert.equal(normalizeManifestUrl('https://foo.localhost/manifest.json'), '');
+  assert.equal(normalizeManifestUrl('https://[::ffff:127.0.0.1]/manifest.json'), '');
+  assert.equal(normalizeManifestUrl('https://[::]/manifest.json'), '');
+  assert.equal(normalizeManifestUrl('https://192.168.1.1/manifest.json'), '');
+  assert.equal(normalizeManifestUrl('https://[fd00::1]/manifest.json'), '');
+  assert.equal(normalizeManifestUrl('https://fcdn.example.com/manifest.json'), 'https://fcdn.example.com/manifest.json');
+  assert.equal(classifyMediaUrl('https://localhost/v.mp4'), null);
 });
 
 test('timeout normalization defaults to 60s and clamps to 5–180', () => {

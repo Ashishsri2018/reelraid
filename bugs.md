@@ -2,6 +2,22 @@
 
 Date: 2026-12-28 · Commit reviewed: `39c404f` · Node v22.23.4
 
+> **Re-audit 2026-12-28 (branch `battery-savings`).** Every finding below was
+> re-verified against current HEAD. Fixed since the original review:
+> H1, H2, H3, M2–M8, L1, L2, L4, L9, L10, L13, L16a, L16c, L17–L23, L25, L27,
+> L30, L31, L33–L39. Fixed in this pass: H4 residual (same-suffix tenants),
+> L29 (localhost/mapped-IPv6 + `fc*` false positives), L28 residue
+> (`isSafeMediaUrl` whitespace bypass), M1 duplicate detail fetch, L11
+> redirect-hop header scoping, L12 (ACAO removed), L15 TMDB null derefs,
+> L3 detail negative cache, L5 auth-window expiry, L6 empty-string position,
+> L7 empty secret/token file crash, L16b async-transaction guard, L16d CSP
+> split, L14 `verified: container-only` label, L24 signal threading,
+> L26 subtitle index fallback. Remaining by design/accepted risk:
+> L8 legacy bare-UUID cookie migration, L32 32-bit provider-id hashes
+> (case-preserving now), L40 legacy `res.text()` fallback (streaming path
+> bounded), M1 rate-limit-only mitigation (no eviction/negative cache for
+> search/resolve misses). Suite: 126/126.
+
 ## Scope and method
 
 All server, frontend, Stremio, proxy, and test files were reviewed:

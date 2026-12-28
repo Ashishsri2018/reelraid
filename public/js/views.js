@@ -700,6 +700,7 @@ export function browseView(el, ctx, params = {}) {
   let disposed = false;
   let reqSeq = 0;
   let currentAc = null;
+  const genresAc = new AbortController();
   let genreData = [];
 
   ctx.setSearchInput('');
@@ -873,7 +874,7 @@ export function browseView(el, ctx, params = {}) {
   });
 
   (async () => {
-    const [genresRes] = await Promise.allSettled([api.genres(type), load(true)]);
+    const [genresRes] = await Promise.allSettled([api.genres(type, genresAc.signal), load(true)]);
     if (disposed) return;
     genreData = genresRes.status === 'fulfilled' ? genresRes.value.genres || [] : [];
     renderChips();
@@ -881,6 +882,7 @@ export function browseView(el, ctx, params = {}) {
 
   return () => {
     disposed = true;
+    genresAc.abort();
     if (currentAc) currentAc.abort();
   };
 }
@@ -1268,7 +1270,7 @@ function buildSeriesSection(detail, isDisposed) {
       }
       mountKids(listHost, loadingEl('Loading episodes…'));
       try {
-        const res = await api.season(detail.slug, n);
+        const res = await api.season(detail.slug, n, ac.signal);
         if (isDisposed() || seq !== loadSeq) return;
         episodes = res.episodes || [];
         renderEpisodes();

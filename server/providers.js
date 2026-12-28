@@ -626,7 +626,8 @@ export async function resolveSources(row, { season = null, episode = null } = {}
         return `/api/proxy?t=${signProxyToken(url, safeHeaders)}`;
       })(),
       ...(Object.keys(sanitizeUpstreamHeaders(p.headers)).length === 0 ? { directUrl: url } : {}),
-      verified: 'checked',
+      // Honest label (L14): container-only when ffprobe was unavailable.
+      verified: String(check.detail || '').includes('ffprobe not installed') ? 'container-only' : 'checked',
     });
   }
 

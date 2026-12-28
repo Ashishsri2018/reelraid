@@ -48,6 +48,12 @@ test('directPlaybackUrl accepts only safe, separate direct URLs on direct source
   assert.equal(directPlaybackUrl(null), '');
   assert.equal(isSafeMediaUrl('https://cdn.example/a.mp4'), true);
   assert.equal(isSafeMediaUrl('vbscript:msgbox(1)'), false);
+  // Control/space-prefixed or tab-split schemes must not slip past as relative (L28).
+  assert.equal(isSafeMediaUrl(' javascript:alert(1)'), false);
+  assert.equal(isSafeMediaUrl('\tjavascript:alert(1)'), false);
+  assert.equal(isSafeMediaUrl('java\tscript:alert(1)'), false);
+  assert.equal(isSafeMediaUrl(' data:text/html,x'), false);
+  assert.equal(isSafeMediaUrl('blob:https://example.com/1'), true);
 });
 
 test('downloadFileTarget exposes only single-file direct sources and adds dl=1 to proxy URLs', () => {

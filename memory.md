@@ -181,3 +181,24 @@ Running log of changes shipped each session.
 - No versioned asset URLs (`?v=`) yet — the 7-day cache is bounded by redeploy; add `?v=<build>` if stale-cache reports appear.
 - Safari has no `navigator.connection`/`getBattery`, so saver caps no-op there (native HLS unaffected).
 - Embed iframes still run in hidden tabs (cross-origin, cannot be paused from the parent); `pauseWhenHidden` covers direct sources only.
+
+## 2026-12-28 — bugs.md re-audit + residual fixes (branch `battery-savings`)
+
+### What changed
+
+- **H4 residual**: `registrableDomain` no longer collapses a 3-label tenant (`foo.github.io`, `example.co.uk`) to its public suffix — cross-tenant nested HLS URIs stay unsigned; same-registrable signing unchanged.
+- **L11**: `fetchPublic`/`fetchUpstream` drop `Referer`/`Origin` on redirect hops crossing registrable domains (`headersForHost`); same-domain hops keep them.
+- **L12**: removed `Access-Control-Allow-Origin: *` from all four token-gated proxy responses (same-origin playback never needed it).
+- **L29**: `parseAllowedUrl` now refuses `localhost`/`*.localhost` HTTPS, `[::]`, and IPv4-mapped forms like `[::ffff:127.0.0.1]`; `fc*`/`fd*` DNS names (fcdn.example.com) no longer false-positive.
+- **L28 residue**: `isSafeMediaUrl` strips C0 controls/space before scheme checks — `' java\tscript:'` etc. now rejected.
+- **M1**: `importTmdb` no longer double-fetches detail (`ensureDetail({force:true})` removed; stamps `detail_synced_at` + seasons from the one fetch).
+- **L3 residue**: detail-failure negative cache (`detailMisses`) alongside the season one.
+- **L15**: TMDB list wrappers null-safe via `resultsList`; season `episode_count` stores the inserted-episode count.
+- **L7 residue**: pre-existing empty `secret.key`/`admin-token.txt` regenerated instead of crashing on `wx`.
+- **L5/L6/L16b/L16d/L14/L24/L26/L40(comment)**: auth-window expiry in `authBackoffMs`, empty-string position/duration rejected, `transaction()` rolls back + refuses async fns, CSP split on `;` only, `verified: 'container-only'` when ffprobe missing, genres/season fetches threaded with abort signals, subtitle index fallback dropped when a label was given but unmatched.
+- **Tests**: H4 tenant cases (`tests/proxy.test.mjs`), L29/L28 cases (`tests/stremio.test.mjs`, `tests/player.test.mjs`), Pengu hop-scoping + ACAO assertions updated. Suite 126/126.
+- **Docs**: `bugs.md` re-audit header.
+
+### Decisions / open follow-ups
+
+- Accepted residuals (documented in `bugs.md`): legacy bare-UUID `rr_cid` migration (L8), 32-bit provider-id hashes (L32, case-preserving now), legacy `res.text()` fallback (L40), search/resolve rate-limit-only mitigation without eviction (M1).

@@ -238,7 +238,10 @@ test('resolveStremioItem follows a Pengu redirect to direct media and caches by 
   assert.equal(calls.length, 2);
   assert.equal(calls[0].redirect, 'manual');
   assert.equal(calls[0].headers.Referer, 'https://pengu.uk/');
-  assert.equal(calls[1].headers.Referer, 'https://pengu.uk/');
+  // Hop-scoping (L11): the redirect crosses registrable domains
+  // (pengu.uk -> r2.cloudflarestorage.com), so Referer is dropped on hop 2.
+  assert.equal(calls[1].headers.Referer, undefined);
+  assert.equal(calls[1].headers['User-Agent'] !== undefined || calls[1].headers['user-agent'] !== undefined, true);
 
   // Same URL + headers hits the 60s resolution cache (tokens are re-signed per call).
   const cached = await resolveStremioItem(item);

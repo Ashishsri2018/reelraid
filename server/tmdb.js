@@ -145,15 +145,21 @@ export function mapTmdbSeason(raw, titleId, seasonNumber) {
   };
 }
 
+/** Safe results extraction: malformed/non-object payloads yield [] instead of throwing (L15). */
+function resultsList(r) {
+  if (!r || typeof r !== 'object' || !Array.isArray(r.results)) return [];
+  return r.results.filter((x) => x && typeof x === 'object');
+}
+
 export const tmdb = {
   searchMulti: (query, page = 1) =>
     request('/search/multi', { query, page, include_adult: 'false' }).then((r) =>
-      (r.results || []).filter((x) => x.media_type === 'movie' || x.media_type === 'tv'),
+      resultsList(r).filter((x) => x.media_type === 'movie' || x.media_type === 'tv'),
     ),
-  trending: (type, window = 'week') => request(`/trending/${type}/${window}`).then((r) => r.results || []),
-  popular: (type) => request(`/${type}/popular`).then((r) => r.results || []),
-  topRated: (type) => request(`/${type}/top_rated`).then((r) => r.results || []),
-  discover: (type, params = {}) => request(`/discover/${type}`, params).then((r) => r.results || []),
+  trending: (type, window = 'week') => request(`/trending/${type}/${window}`).then((r) => resultsList(r)),
+  popular: (type) => request(`/${type}/popular`).then((r) => resultsList(r)),
+  topRated: (type) => request(`/${type}/top_rated`).then((r) => resultsList(r)),
+  discover: (type, params = {}) => request(`/discover/${type}`, params).then((r) => resultsList(r)),
   detail: (type, id) =>
     request(`/${type}/${id}`, { append_to_response: 'videos,external_ids' }),
   season: (id, seasonNumber) => request(`/tv/${id}/season/${seasonNumber}`),

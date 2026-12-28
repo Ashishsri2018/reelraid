@@ -16,7 +16,9 @@ function loadDotEnv(file) {
     if (eq === -1) continue;
     const key = line.slice(0, eq).trim();
     let val = line.slice(eq + 1).trim();
-    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+    // Require length >= 2 so a lone '"' value does not slice to '' and
+    // silently enable the setting (empty = explicit disable in this app).
+    if (val.length >= 2 && ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))) {
       val = val.slice(1, -1);
     }
     if (!(key in process.env)) process.env[key] = val;
@@ -69,6 +71,14 @@ function loadOrCreate(fileName, bytes, envValue) {
   if (fs.existsSync(file)) {
     const existing = readExisting();
     if (existing) return { value: existing, source: 'file' };
+    // Pre-existing EMPTY file (e.g. `touch data/secret.key`): regenerate
+    // instead of crashing on the 'wx' EEXIST below (L7 residue). The file
+    // holds no secret yet, so overwriting it is safe.
+    try {
+      fs.rmSync(file, { force: true });
+    } catch {
+      /* fall through to the wx write, which will surface any real error */
+    }
   }
   const value = crypto.randomBytes(bytes).toString('hex');
   try {

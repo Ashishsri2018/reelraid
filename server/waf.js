@@ -70,19 +70,17 @@ function frameTokensAllowUs(tokens) {
 /** Returns a non-empty reason when CSP frame-ancestors stops Reelraid framing the page. */
 export function cspFrameAncestorBlock(csp) {
   if (!csp) return '';
-  // Multiple CSP headers are merged with commas; every policy must allow the ancestor.
-  for (const policy of String(csp).split(',')) {
-    const dirs = policy
-      .split(';')
-      .map((d) => d.trim())
-      .filter(Boolean);
-    for (const dir of dirs) {
-      if (!/^frame-ancestors(?:\s|$)/i.test(dir)) continue;
-      const tokens = dir.split(/\s+/).slice(1);
-      if (!tokens.length) continue; // empty source list is ignored by browsers
-      if (!frameTokensAllowUs(tokens)) {
-        return `CSP frame-ancestors ${tokens.slice(0, 3).join(' ')}${tokens.length > 3 ? ' …' : ''}`;
-      }
+  // Split on ';' (directive separator) only. Merged multi-header values are
+  // ambiguous over commas (a comma can also appear inside a source list), so
+  // classify conservatively: any frame-ancestors directive whose token list
+  // does not allow us is a block (L16d).
+  for (const dir of String(csp).split(';')) {
+    const trimmed = dir.trim();
+    if (!/^frame-ancestors(?:\s|$)/i.test(trimmed)) continue;
+    const tokens = trimmed.split(/\s+/).slice(1).map((tk) => tk.replace(/,$/, ''));
+    if (!tokens.length) continue; // empty source list is ignored by browsers
+    if (!frameTokensAllowUs(tokens)) {
+      return `CSP frame-ancestors ${tokens.slice(0, 3).join(' ')}${tokens.length > 3 ? ' …' : ''}`;
     }
   }
   return '';

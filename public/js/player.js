@@ -1384,6 +1384,9 @@ export function createPlayer({
       if (choice.label) {
         const byLabel = tracks.findIndex((t, i) => subtitleLabelFor(t, i) === choice.label);
         if (byLabel >= 0) return byLabel;
+        // Label was present but unmatched: the raw index points at a different
+        // track on this source — do not fall through to it (L26).
+        return -1;
       }
       if (Number.isInteger(choice.index) && choice.index >= 0 && choice.index < tracks.length) return choice.index;
       return -1;
