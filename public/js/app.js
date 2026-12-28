@@ -249,8 +249,15 @@ function buildShell() {
         settingsBtn,
         h(
           'a',
-          { class: 'nav-link nav-admin', href: '/admin', 'data-link': '', 'data-nav': '/admin', title: 'Admin' },
-          icon('settings', 18),
+          {
+            class: 'nav-link nav-admin',
+            href: '/admin',
+            'data-link': '',
+            'data-nav': '/admin',
+            title: 'Admin',
+            'aria-label': 'Admin',
+          },
+          icon('shield', 18),
           h('span', { class: 'nav-admin-label' }, 'Admin'),
         ),
       ),
