@@ -236,3 +236,23 @@ Running log of changes shipped each session.
 
 - Unhashed assets use conditional revalidation (`no-cache` + ETag) rather than a build version query; documented as an accepted tradeoff in `known-issues.md`.
 - Committed on `main`; no push/deploy requested.
+
+## 2026-12-28 — Fast return to home from `/title` with Cinemeta active (branch `main`)
+
+### What changed
+
+- **SWR cache module**: new `public/js/swr-cache.js` with pure `createSwrCache(freshMs)` and `createKeyedSwrCache(freshMs, { maxEntries })` (`peek` returns `{ value, sig, fresh }`; keyed cache tracks per-entry timestamps and LRU order). Safe under `node:test`.
+- **Home data SWR**: `homeView` in `public/js/views.js` caches the last `/api/home` + `/api/list` response for 15 s. Cached mounts paint `.home-default` and `.stremio-home` synchronously before any await (no loading skeleton); stale entries revalidate in the background, log failures while keeping cached content, and only repaint `.home-default` when the response signature changes. Removing Continue Watching progress updates the cached list. No-cache path keeps the existing prefetch, loading skeleton and error page.
+- **Stremio catalog SWR**: `stremioCatalogCache` (60 s fresh, 32-entry LRU) keys successful `fetchCatalogPage` results by `addon.base + catalog.type + catalog.id`. `renderStremioHomeRows` paints cached sections immediately, hides the default home in the same tick, and only fetches missing/stale rows (stale failures keep cached sections + warn; aborts leave cache; empty `ok` catalogs cached; failures never cached). Prefs signature changes still re-render, while cached pages survive addon toggles. First load with Stremio active shows a loading row instead of a blank page.
+- **AGENTS command note**: `npm test` line now names the command without fixed suite/time counts (per request).
+
+### Measurements / verification
+
+- `npm test`: 135/135 across 13 suites (~22.5 s) — added `tests/swr-cache.test.mjs` (4 tests: TTL boundaries, clamping/invalid TTL, keyed isolation/LRU, slot limits).
+- `npm run build`: shell 54,144 B minified CSS inline; 13 files emitted, 11 minified.
+- Local CDP audit with real `https://v3-cinemeta.strem.io/manifest.json` prefs (4 catalogs: movie/series `top` + `year`): initial load 80 cards / 4 rows in 1,264 ms with 4 catalog requests; SPA navigate to `/title/big-buck-bunny-2008` then click Home painted 80 cards / 4 rows in **25 ms**, no loading state, and **zero `/api/` or `/catalog/` requests**. Local audit server stopped.
+
+### Decisions / open follow-ups
+
+- Cache is SPA-memory only (cleared on tab reload); TTLs (15 s home, 60 s catalogs) trade freshness for instant back navigation. Documented in `known-issues.md`.
+- No push/deploy requested; commit on `main`.

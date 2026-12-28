@@ -51,6 +51,30 @@ import {
   selectStremioCatalogs,
   stremioProviderId,
 } from './stremio.js';
+import { createKeyedSwrCache, createSwrCache } from './swr-cache.js';
+
+/* Home data is identical across returns to `/`; cache the last response so
+ * navigating back from a title paints immediately instead of refetching
+ * `/api/home` + `/api/list` and rebuilding the whole page from a skeleton. */
+const HOME_CACHE_TTL_MS = 15_000;
+const homeDataCache = createSwrCache(HOME_CACHE_TTL_MS);
+
+function homeCacheSig(home, list) {
+  return `${JSON.stringify(home)}\n${JSON.stringify(list)}`;
+}
+
+/* Stremio catalogs are fetched with `cache: 'no-store'`, so a fresh browser
+ * cache never helps. Keep the last successful page per addon/catalog in SPA
+ * memory: return to home paints cached rows and only stale rows revalidate. */
+const STREMIO_CATALOG_CACHE_TTL_MS = 60_000;
+const STREMIO_CATALOG_CACHE_MAX = 32;
+const stremioCatalogCache = createKeyedSwrCache(STREMIO_CATALOG_CACHE_TTL_MS, {
+  maxEntries: STREMIO_CATALOG_CACHE_MAX,
+});
+
+function stremioCatalogKey(row) {
+  return `${row.addon.base}\n${row.catalog.type}\n${row.catalog.id}`;
+}
 
 /* ---------------------------------- helpers ---------------------------------- */
 
@@ -435,42 +459,108 @@ export function homeView(el, ctx) {
   const ac = new AbortController();
   const prefetch = ctx.homePrefetch || null;
   let disposed = false;
+  let rootBuilt = false;
+  let defaultHomeHost = null;
+  let stremioHost = null;
+  let stremioNote = null;
+  let stremioPage = null;
+  let stremioRowsActive = false;
   let billboardCleanup = null;
   let stremioReloadAc = null;
   let stremioHomePrefsHandler = null;
   let stremioSig = '';
+  let currentHomeSig = '';
   ctx.setSearchInput('');
-  mountKids(el, h('div', { class: 'home-loading' }, h('div', { class: 'billboard billboard-skeleton', 'aria-hidden': 'true' }), loadingEl('Loading home…')));
 
-  (async () => {
-    let home;
-    let list = { continue: [] };
-    try {
-      const [homeRes, listRes] = await Promise.all([
-        prefetch ? prefetch.home : api.home(ac.signal),
-        prefetch
-          ? prefetch.list
-          : api.list(ac.signal).catch((err) => {
-              if (err?.name !== 'AbortError') console.warn('[home] list fetch failed', err);
-              return { continue: [] };
-            }),
-      ]);
-      home = homeRes;
-      list = listRes;
-    } catch (err) {
-      if (disposed || err?.name === 'AbortError') return;
-      mountKids(el, errorEl('Could not load the home page', err.message, () => ctx.navigate('/')));
+  function syncStremioHomeVisibility() {
+    if (!defaultHomeHost || !stremioPage || !stremioNote) return;
+    const noteVisible = !stremioNote.classList.contains('hidden');
+    defaultHomeHost.classList.toggle('hidden', stremioRowsActive);
+    stremioPage.classList.toggle('hidden', !stremioRowsActive && !noteVisible);
+  }
+
+  function setStremioNote(text) {
+    if (!stremioNote) return;
+    stremioNote.textContent = text || '';
+    stremioNote.classList.toggle('hidden', !text);
+    syncStremioHomeVisibility();
+  }
+
+  function stremioHomeSig(prefs) {
+    const addons = prefs.stremioAddons
+      .map((a) => `${a.enabled === true ? '1' : '0'}:${a.url}`)
+      .join('\n');
+    return `${prefs.stremioEnabled === true ? '1' : '0'}\n${addons}`;
+  }
+
+  function stremioHomeCard(item) {
+    const metaText = [item.year, item.type === 'series' ? 'Series' : 'Movie'].filter(Boolean).join(' · ');
+    const node = cardEl(item, { href: '#', metaText });
+    node.classList.add('card-stremio');
+    node.addEventListener('click', (e) => {
+      e.preventDefault();
+      openStremioItem(item, node);
+    });
+    return node;
+  }
+
+  async function openStremioItem(item, node) {
+    if (disposed || node.classList.contains('is-loading')) return;
+    const payload = { type: item.type };
+    if (item.imdbId) payload.imdbId = item.imdbId;
+    if (item.tmdbId) payload.tmdbId = item.tmdbId;
+    if (!payload.imdbId && !payload.tmdbId) {
+      setStremioNote(`“${item.title}” has no IMDb or TMDB id in the catalog, so it cannot be matched.`);
       return;
     }
-    if (disposed) return;
+    const cacheKey = `${item.type}:${item.imdbId || ''}:${item.tmdbId ?? ''}`;
+    node.classList.add('is-loading');
+    node.setAttribute('aria-busy', 'true');
+    try {
+      let slug = stremioResolveCache.get(cacheKey);
+      if (!slug) {
+        const res = await api.resolveStremio(payload, ac.signal);
+        slug = res?.slug;
+        if (!slug) throw new Error('No matching title was found.');
+        stremioResolveCache.set(cacheKey, slug);
+      }
+      if (disposed) return;
+      ctx.navigate(`/title/${encodeURIComponent(slug)}`);
+    } catch (err) {
+      if (disposed || err?.name === 'AbortError') return;
+      node.classList.remove('is-loading');
+      node.removeAttribute('aria-busy');
+      setStremioNote(`Could not open “${item.title}”: ${err?.message || 'matching title failed'}`);
+    }
+  }
 
-    const frag = document.createDocumentFragment();
-    const defaultHomeHost = h('div', { class: 'home-default' });
+  function ensureRoot() {
+    if (rootBuilt) return;
+    rootBuilt = true;
+    defaultHomeHost = h('div', { class: 'home-default' });
+    stremioHost = h('div', { class: 'stremio-rows' });
+    stremioNote = h('p', { class: 'stremio-home-status hidden', role: 'status' });
+    stremioPage = h('div', { class: 'page home-page stremio-home hidden' }, stremioHost, stremioNote);
+    mountKids(el, defaultHomeHost, stremioPage);
+    ctx.setTitle('');
+    stremioHomePrefsHandler = () => {
+      if (disposed) return;
+      const nextSig = stremioHomeSig(loadPrefs());
+      if (nextSig !== stremioSig) renderStremioHomeRows();
+    };
+    window.addEventListener('rr:prefs-changed', stremioHomePrefsHandler);
+  }
 
+  function paintDefaultHome(home, list) {
+    if (billboardCleanup) {
+      billboardCleanup();
+      billboardCleanup = null;
+    }
+    const kids = [];
     if (home.billboard?.length) {
       const bb = buildBillboard(home.billboard);
       billboardCleanup = bb.cleanup;
-      defaultHomeHost.appendChild(bb.el);
+      kids.push(bb.el);
     }
 
     const wrap = h('div', { class: 'page home-page' });
@@ -507,6 +597,10 @@ export function homeView(el, ctx) {
                 continueNodes.delete(it.id);
                 toast(`Removed “${it.title}” from Continue Watching.`, 'ok');
                 if (section.querySelector('.row-track')?.children.length === 0) section.remove();
+                if (Array.isArray(list.continue)) {
+                  list.continue = list.continue.filter((entry) => entry.id !== it.id);
+                  homeDataCache.set({ home, list }, homeCacheSig(home, list));
+                }
               } catch (err) {
                 toast(err.message || 'Could not remove progress.', 'error');
               }
@@ -528,139 +622,176 @@ export function homeView(el, ctx) {
       wrap.appendChild(rowSection(row.title, row.items, { seeAllHref }));
     }
 
-    defaultHomeHost.appendChild(wrap);
-    frag.appendChild(defaultHomeHost);
+    kids.push(wrap);
+    mountKids(defaultHomeHost, kids);
+  }
 
-    const stremioHost = h('div', { class: 'stremio-rows' });
-    const stremioNote = h('p', { class: 'stremio-home-status hidden', role: 'status' });
-    const stremioPage = h('div', { class: 'page home-page stremio-home hidden' }, stremioHost, stremioNote);
-    frag.appendChild(stremioPage);
-    let stremioRowsActive = false;
-
-    function syncStremioHomeVisibility() {
-      const noteVisible = !stremioNote.classList.contains('hidden');
-      defaultHomeHost.classList.toggle('hidden', stremioRowsActive);
-      stremioPage.classList.toggle('hidden', !stremioRowsActive && !noteVisible);
-    }
-
-    mountKids(el, frag);
-    ctx.setTitle('');
-
-    function setStremioNote(text) {
-      stremioNote.textContent = text || '';
-      stremioNote.classList.toggle('hidden', !text);
+  function renderStremioHomeRows() {
+    if (disposed || !rootBuilt) return;
+    if (stremioReloadAc) stremioReloadAc.abort();
+    const reloadAc = new AbortController();
+    stremioReloadAc = reloadAc;
+    const prefs = loadPrefs();
+    stremioSig = stremioHomeSig(prefs);
+    stremioHost.replaceChildren();
+    stremioRowsActive = false;
+    setStremioNote('');
+    const activeAddons = activeStremioAddons(prefs.stremioAddons, prefs.stremioEnabled);
+    const rows = selectStremioCatalogs(activeAddons);
+    if (!rows.length) {
       syncStremioHomeVisibility();
-    }
-
-    function stremioHomeCard(item) {
-      const metaText = [item.year, item.type === 'series' ? 'Series' : 'Movie'].filter(Boolean).join(' · ');
-      const node = cardEl(item, { href: '#', metaText });
-      node.classList.add('card-stremio');
-      node.addEventListener('click', (e) => {
-        e.preventDefault();
-        openStremioItem(item, node);
-      });
-      return node;
-    }
-
-    async function openStremioItem(item, node) {
-      if (disposed || node.classList.contains('is-loading')) return;
-      const payload = { type: item.type };
-      if (item.imdbId) payload.imdbId = item.imdbId;
-      if (item.tmdbId) payload.tmdbId = item.tmdbId;
-      if (!payload.imdbId && !payload.tmdbId) {
-        setStremioNote(`“${item.title}” has no IMDb or TMDB id in the catalog, so it cannot be matched.`);
-        return;
+      if (prefs.stremioAddons.length) {
+        if (!prefs.stremioEnabled) setStremioNote('Stremio addons are off. Turn them on in Settings to show their catalogs.');
+        else if (!activeAddons.length) setStremioNote('No Stremio addons are enabled. Turn one on in Settings to show its catalogs.');
+        else setStremioNote('Enabled Stremio addons have no home catalogs.');
       }
-      const cacheKey = `${item.type}:${item.imdbId || ''}:${item.tmdbId ?? ''}`;
-      node.classList.add('is-loading');
-      node.setAttribute('aria-busy', 'true');
-      try {
-        let slug = stremioResolveCache.get(cacheKey);
-        if (!slug) {
-          const res = await api.resolveStremio(payload, ac.signal);
-          slug = res?.slug;
-          if (!slug) throw new Error('No matching title was found.');
-          stremioResolveCache.set(cacheKey, slug);
-        }
-        if (disposed) return;
-        ctx.navigate(`/title/${encodeURIComponent(slug)}`);
-      } catch (err) {
-        if (disposed || err?.name === 'AbortError') return;
-        node.classList.remove('is-loading');
-        node.removeAttribute('aria-busy');
-        setStremioNote(`Could not open “${item.title}”: ${err?.message || 'matching title failed'}`);
+      return;
+    }
+    // Active catalog addons take over the home page; the default home returns when they are off.
+    stremioRowsActive = true;
+    syncStremioHomeVisibility();
+    const signal = anySignal([ac.signal, reloadAc.signal]);
+    const now = Date.now();
+    const cachedResults = new Map();
+    const resultsByKey = new Map();
+    const fetchRows = [];
+    for (const row of rows) {
+      const key = stremioCatalogKey(row);
+      const hit = stremioCatalogCache.peek(key, now);
+      if (hit) {
+        cachedResults.set(key, hit.value);
+        resultsByKey.set(key, hit.value);
+        if (!hit.fresh) fetchRows.push(row);
+      } else {
+        fetchRows.push(row);
       }
     }
 
-    function stremioHomeSig(prefs) {
-      const addons = prefs.stremioAddons
-        .map((a) => `${a.enabled === true ? '1' : '0'}:${a.url}`)
-        .join('\n');
-      return `${prefs.stremioEnabled === true ? '1' : '0'}\n${addons}`;
-    }
-
-    function renderStremioHomeRows() {
-      if (disposed) return;
-      if (stremioReloadAc) stremioReloadAc.abort();
-      const reloadAc = new AbortController();
-      stremioReloadAc = reloadAc;
-      const prefs = loadPrefs();
-      stremioSig = stremioHomeSig(prefs);
-      stremioHost.replaceChildren();
-      stremioRowsActive = false;
-      setStremioNote('');
-      const activeAddons = activeStremioAddons(prefs.stremioAddons, prefs.stremioEnabled);
-      const rows = selectStremioCatalogs(activeAddons);
-      if (!rows.length) {
-        syncStremioHomeVisibility();
-        if (prefs.stremioAddons.length) {
-          if (!prefs.stremioEnabled) setStremioNote('Stremio addons are off. Turn them on in Settings to show their catalogs.');
-          else if (!activeAddons.length) setStremioNote('No Stremio addons are enabled. Turn one on in Settings to show its catalogs.');
-          else setStremioNote('Enabled Stremio addons have no home catalogs.');
-        }
-        return;
-      }
-      // Active catalog addons take over the home page; the default home returns when they are off.
-      stremioRowsActive = true;
-      syncStremioHomeVisibility();
-      const signal = anySignal([ac.signal, reloadAc.signal]);
-      (async () => {
-        const results = await Promise.all(
-          rows.map(async (row) => ({
-            row,
-            res: await fetchCatalogPage(row.addon, row.catalog, { signal }),
-          })),
-        );
-        if (disposed || reloadAc.signal.aborted) return;
-        const sections = [];
-        const failures = [];
-        for (const { row, res } of results) {
-          if (res.ok) {
-            if (res.items.length) {
-              sections.push(rowSection(row.title, res.items, { renderItem: stremioHomeCard }));
-            }
-          } else if (!res.aborted) {
-            failures.push(`${row.addon.name}: ${res.error || 'catalog failed'}`);
+    function buildStremioOutput() {
+      const sections = [];
+      const failures = [];
+      for (const row of rows) {
+        const res = resultsByKey.get(stremioCatalogKey(row));
+        if (!res) continue;
+        if (res.ok) {
+          if (res.items.length) {
+            sections.push(rowSection(row.title, res.items, { renderItem: stremioHomeCard }));
           }
+        } else if (!res.aborted) {
+          failures.push(`${row.addon.name}: ${res.error || 'catalog failed'}`);
         }
-        stremioHost.replaceChildren(...sections);
-        if (failures.length) {
-          setStremioNote(`Some Stremio catalogs could not load — ${failures.slice(0, 3).join('; ')}`);
-        } else if (!sections.length) {
-          setStremioNote('Stremio addons returned no catalog items.');
-        }
-      })();
+      }
+      return { sections, failures };
     }
 
+    function paintStremioOutput() {
+      const { sections, failures } = buildStremioOutput();
+      stremioHost.replaceChildren(...sections);
+      if (failures.length) {
+        setStremioNote(`Some Stremio catalogs could not load — ${failures.slice(0, 3).join('; ')}`);
+      } else if (!sections.length) {
+        setStremioNote('Stremio addons returned no catalog items.');
+      } else {
+        setStremioNote('');
+      }
+    }
+
+    if (!fetchRows.length) {
+      paintStremioOutput();
+      return;
+    }
+
+    const cachedOutput = buildStremioOutput();
+    if (cachedOutput.sections.length) {
+      stremioHost.replaceChildren(...cachedOutput.sections);
+      setStremioNote('');
+    } else {
+      stremioHost.replaceChildren(loadingEl('Loading Stremio catalogs…'));
+    }
+
+    (async () => {
+      const results = await Promise.all(
+        fetchRows.map(async (row) => ({
+          row,
+          key: stremioCatalogKey(row),
+          res: await fetchCatalogPage(row.addon, row.catalog, { signal }),
+        })),
+      );
+      if (disposed || reloadAc.signal.aborted) return;
+      for (const { row, key, res } of results) {
+        if (res.ok) {
+          stremioCatalogCache.set(key, res);
+          resultsByKey.set(key, res);
+        } else if (res.aborted) {
+          // View/prefs teardown owns aborts; a timeout on a cached row keeps the cached page.
+        } else if (cachedResults.has(key)) {
+          console.warn(`[stremio] catalog refresh failed for ${row.addon.name}`, res.error);
+        } else {
+          resultsByKey.set(key, res);
+        }
+      }
+      paintStremioOutput();
+    })();
+  }
+
+  function paintHome(home, list, sig) {
+    currentHomeSig = sig;
+    ensureRoot();
+    paintDefaultHome(home, list);
     renderStremioHomeRows();
-    stremioHomePrefsHandler = () => {
-      if (disposed) return;
-      const nextSig = stremioHomeSig(loadPrefs());
-      if (nextSig !== stremioSig) renderStremioHomeRows();
-    };
-    window.addEventListener('rr:prefs-changed', stremioHomePrefsHandler);
-  })();
+  }
+
+  async function refreshHome() {
+    let home;
+    let list = { continue: [] };
+    try {
+      const [homeRes, listRes] = await Promise.all([
+        prefetch ? prefetch.home : api.home(ac.signal),
+        prefetch
+          ? prefetch.list
+          : api.list(ac.signal).catch((err) => {
+              if (err?.name !== 'AbortError') console.warn('[home] list fetch failed', err);
+              return { continue: [] };
+            }),
+      ]);
+      home = homeRes;
+      list = listRes;
+    } catch (err) {
+      if (disposed || err?.name === 'AbortError') return;
+      if (!rootBuilt) {
+        mountKids(el, errorEl('Could not load the home page', err.message, () => ctx.navigate('/')));
+      } else {
+        console.warn('[home] background refresh failed', err);
+      }
+      return;
+    }
+    if (disposed) return;
+    const sig = homeCacheSig(home, list);
+    homeDataCache.set({ home, list }, sig);
+    if (!rootBuilt) {
+      paintHome(home, list, sig);
+    } else if (sig !== currentHomeSig) {
+      currentHomeSig = sig;
+      paintDefaultHome(home, list);
+    }
+  }
+
+  const cached = homeDataCache.peek();
+  if (cached) {
+    paintHome(cached.value.home, cached.value.list, cached.sig);
+    if (!cached.fresh) refreshHome();
+  } else {
+    mountKids(
+      el,
+      h(
+        'div',
+        { class: 'home-loading' },
+        h('div', { class: 'billboard billboard-skeleton', 'aria-hidden': 'true' }),
+        loadingEl('Loading home…'),
+      ),
+    );
+    refreshHome();
+  }
 
   return () => {
     disposed = true;
@@ -671,7 +802,10 @@ export function homeView(el, ctx) {
       window.removeEventListener('rr:prefs-changed', stremioHomePrefsHandler);
       stremioHomePrefsHandler = null;
     }
-    if (billboardCleanup) billboardCleanup();
+    if (billboardCleanup) {
+      billboardCleanup();
+      billboardCleanup = null;
+    }
   };
 }
 
