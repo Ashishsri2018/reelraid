@@ -353,11 +353,12 @@ export function homeView(el, ctx) {
     if (disposed) return;
 
     const frag = document.createDocumentFragment();
+    const defaultHomeHost = h('div', { class: 'home-default' });
 
     if (home.billboard?.length) {
       const bb = buildBillboard(home.billboard);
       billboardCleanup = bb.cleanup;
-      frag.appendChild(bb.el);
+      defaultHomeHost.appendChild(bb.el);
     }
 
     const wrap = h('div', { class: 'page home-page' });
@@ -414,18 +415,28 @@ export function homeView(el, ctx) {
       wrap.appendChild(rowSection(row.title, row.items, { seeAllHref }));
     }
 
+    defaultHomeHost.appendChild(wrap);
+    frag.appendChild(defaultHomeHost);
+
     const stremioHost = h('div', { class: 'stremio-rows' });
     const stremioNote = h('p', { class: 'stremio-home-status hidden', role: 'status' });
-    wrap.appendChild(stremioHost);
-    wrap.appendChild(stremioNote);
+    const stremioPage = h('div', { class: 'page home-page stremio-home hidden' }, stremioHost, stremioNote);
+    frag.appendChild(stremioPage);
+    let stremioRowsActive = false;
 
-    frag.appendChild(wrap);
+    function syncStremioHomeVisibility() {
+      const noteVisible = !stremioNote.classList.contains('hidden');
+      defaultHomeHost.classList.toggle('hidden', stremioRowsActive);
+      stremioPage.classList.toggle('hidden', !stremioRowsActive && !noteVisible);
+    }
+
     mountKids(el, frag);
     ctx.setTitle('');
 
     function setStremioNote(text) {
       stremioNote.textContent = text || '';
       stremioNote.classList.toggle('hidden', !text);
+      syncStremioHomeVisibility();
     }
 
     function stremioHomeCard(item) {
@@ -484,10 +495,12 @@ export function homeView(el, ctx) {
       const prefs = loadPrefs();
       stremioSig = stremioHomeSig(prefs);
       stremioHost.replaceChildren();
+      stremioRowsActive = false;
       setStremioNote('');
       const activeAddons = activeStremioAddons(prefs.stremioAddons, prefs.stremioEnabled);
       const rows = selectStremioCatalogs(activeAddons);
       if (!rows.length) {
+        syncStremioHomeVisibility();
         if (prefs.stremioAddons.length) {
           if (!prefs.stremioEnabled) setStremioNote('Stremio addons are off. Turn them on in Settings to show their catalogs.');
           else if (!activeAddons.length) setStremioNote('No Stremio addons are enabled. Turn one on in Settings to show its catalogs.');
@@ -495,6 +508,9 @@ export function homeView(el, ctx) {
         }
         return;
       }
+      // Active catalog addons take over the home page; the default home returns when they are off.
+      stremioRowsActive = true;
+      syncStremioHomeVisibility();
       const signal = anySignal([ac.signal, reloadAc.signal]);
       (async () => {
         const results = await Promise.all(
@@ -1519,14 +1535,16 @@ export function watchView(el, ctx, params = {}) {
     );
     const sourceMeta = h('div', { class: 'source-meta' });
     const prefNote = h('p', { class: 'source-pref-note hidden' });
+    const localSourceRow = h('div', { class: 'source-select-row source-local-row' }, sourceSelect, favoriteBtn);
+    const stremioStatusHost = h('div', { class: 'stremio-status hidden', role: 'status', 'aria-live': 'polite' });
     const sourcePicker = h(
       'div',
       { class: 'source-picker' },
-      h('div', { class: 'source-select-row' }, sourceSelect, favoriteBtn),
+      localSourceRow,
+      stremioStatusHost,
       sourceMeta,
       prefNote,
     );
-    const stremioStatusHost = h('div', { class: 'stremio-status hidden', role: 'status', 'aria-live': 'polite' });
     const sourcesHint = h('span', { class: 'form-hint hidden' });
 
     function paintSourcesHint() {
@@ -1563,14 +1581,24 @@ export function watchView(el, ctx, params = {}) {
       return `${favorite ? '★ ' : ''}${main}${tail.length ? ` · ${tail.join(' · ')}` : ''}`;
     }
 
+    function syncSourceMenus(active) {
+      if (active && active.origin !== 'stremio') sourceSelect.value = active.id;
+      else sourceSelect.selectedIndex = -1;
+      for (const select of stremioStatusHost.querySelectorAll('.source-addon-select')) {
+        const pid = select.dataset.providerId;
+        if (active && active.origin === 'stremio' && active.providerId === pid) select.value = active.id;
+        else select.selectedIndex = -1;
+      }
+    }
+
     function paintSourceMeta() {
       const active = sources[activeSourceIndex] || null;
-      if (!active) {
+      const activeLocal = active && active.origin !== 'stremio';
+      if (!activeLocal) {
         favoriteBtn.disabled = true;
         favoriteBtn.classList.remove('is-fav');
         favoriteBtn.setAttribute('aria-pressed', 'false');
         favoriteBtn.title = 'Mark provider as favorite';
-        sourceMeta.replaceChildren();
       } else {
         const favorite = prefs.favoriteProviders.includes(String(active.providerId || '').toLowerCase());
         favoriteBtn.disabled = false;
@@ -1581,6 +1609,10 @@ export function watchView(el, ctx, params = {}) {
           `${favorite ? 'Remove' : 'Add'} ${active.providerName} ${favorite ? 'from' : 'to'} favorites`,
         );
         favoriteBtn.title = favorite ? 'Favorite provider — loads first' : 'Mark provider as favorite';
+      }
+      if (!active) {
+        sourceMeta.replaceChildren();
+      } else {
         const badges = [
           h(
             'span',
@@ -1605,7 +1637,7 @@ export function watchView(el, ctx, params = {}) {
         }
         sourceMeta.replaceChildren(...badges);
       }
-      if (active && sourceSelect.value !== active.id) sourceSelect.value = active.id;
+      syncSourceMenus(active);
       const notes = preferenceNotes(sources, prefs, active);
       prefNote.textContent = notes.join(' ');
       prefNote.classList.toggle('hidden', notes.length === 0);
@@ -1614,18 +1646,20 @@ export function watchView(el, ctx, params = {}) {
     function rebuildSourceOptions() {
       prefs = loadPrefs();
       orderedSources = sortSources(sources, prefs);
+      const localSources = orderedSources.filter((s) => s.origin !== 'stremio');
       const active = sources[activeSourceIndex] || null;
+      const activeLocal = active && active.origin !== 'stremio' ? active : null;
       sourceSelect.replaceChildren(
-        ...orderedSources.map((s) =>
+        ...localSources.map((s) =>
           h(
             'option',
-            { value: s.id, selected: active ? s.id === active.id : false },
+            { value: s.id, selected: activeLocal ? s.id === activeLocal.id : false },
             sourceOptionText(s, prefs.favoriteProviders.includes(String(s.providerId || '').toLowerCase())),
           ),
         ),
       );
-      if (active) sourceSelect.value = active.id;
-      sourcePicker.classList.toggle('hidden', orderedSources.length === 0);
+      localSourceRow.classList.toggle('hidden', localSources.length === 0);
+      renderStremioStatus();
       paintSourceMeta();
       paintSourcesHint();
     }
@@ -1640,8 +1674,8 @@ export function watchView(el, ctx, params = {}) {
 
     favoriteBtn.addEventListener('click', () => {
       const active = sources[activeSourceIndex];
-      if (!active) return;
-      savePrefs({ favoriteProviders: toggleFavoriteProvider(active.providerId, prefs) });
+      if (!active || active.origin === 'stremio') return;
+      savePrefs({ favoriteProviders: toggleFavoriteProvider(active.providerId, loadPrefs()) });
     });
 
     rebuildSourceOptions();
@@ -1673,18 +1707,70 @@ export function watchView(el, ctx, params = {}) {
         stremioStatusHost.replaceChildren();
         return;
       }
+      const active = sources[activeSourceIndex] || null;
+      const favs = prefs.favoriteProviders;
       stremioStatusHost.replaceChildren(
         h('div', { class: 'stremio-status-title' }, 'Stremio addons'),
-        ...entries.map((entry) =>
-          h(
+        ...entries.map((entry) => {
+          const addonName = entry.addon.name || 'Stremio addon';
+          const pid = stremioProviderId(entry.addon);
+          const favorite = favs.includes(pid);
+          const favBtn = h(
+            'button',
+            {
+              class: `star-btn source-addon-fav ${favorite ? 'is-fav' : ''}`,
+              type: 'button',
+              'aria-pressed': favorite ? 'true' : 'false',
+              'aria-label': `${favorite ? 'Remove' : 'Add'} ${addonName} ${favorite ? 'from' : 'to'} favorites`,
+              title: favorite ? 'Favorite addon — loads first' : 'Mark addon as favorite',
+            },
+            icon('star', 16),
+          );
+          favBtn.addEventListener('click', () => {
+            savePrefs({ favoriteProviders: toggleFavoriteProvider(pid, loadPrefs()) });
+          });
+          const addonSources = sortSources(
+            sources.filter((s) => s.origin === 'stremio' && s.providerId === pid),
+            prefs,
+          );
+          let addonSelect = null;
+          if (addonSources.length) {
+            addonSelect = h(
+              'select',
+              {
+                class: 'select source-addon-select',
+                'aria-label': `Playback source from ${addonName}`,
+                'data-provider-id': pid,
+              },
+              addonSources.map((s) =>
+                h('option', { value: s.id }, sourceOptionText(s, favorite)),
+              ),
+            );
+            addonSelect.addEventListener('change', () => {
+              const idx = rawIndexOf(addonSelect.value);
+              if (idx < 0) return;
+              activeSourceIndex = idx;
+              if (player) player.selectSource(idx);
+              else ensurePlayer();
+              paintSourceMeta();
+            });
+          }
+          return h(
             'div',
-            { class: `stremio-status-row is-${entry.state}` },
-            h('span', { class: 'stremio-status-dot', 'aria-hidden': 'true' }),
-            h('span', { class: 'stremio-status-name' }, entry.addon.name || 'Stremio addon'),
-            h('span', { class: 'stremio-status-text' }, statusLineText(entry)),
-          ),
-        ),
+            { class: `stremio-status-row is-${entry.state}`, 'data-provider-id': pid },
+            h(
+              'div',
+              { class: 'stremio-status-head' },
+              h('span', { class: 'stremio-status-dot', 'aria-hidden': 'true' }),
+              h('span', { class: 'stremio-status-name' }, addonName),
+              favBtn,
+              h('span', { class: 'stremio-status-text' }, statusLineText(entry)),
+            ),
+            addonSelect ? h('div', { class: 'source-addon-row' }, addonSelect) : null,
+          );
+        }),
       );
+      syncSourceMenus(active);
     }
 
     function paintPendingPanel() {
@@ -1962,7 +2048,6 @@ export function watchView(el, ctx, params = {}) {
         { class: 'watch-sources' },
         h('div', { class: 'watch-sources-head' }, h('h3', null, 'Sources'), sourcesHint),
         sourcePicker,
-        stremioStatusHost,
       ),
       isSeries && currentEpisode
         ? h(

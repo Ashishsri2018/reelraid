@@ -3869,8 +3869,18 @@ a.report-title:hover {
 }
 
 .stremio-status-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 11px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.stremio-status-head {
   display: grid;
-  grid-template-columns: 11px minmax(0, 1fr);
+  grid-template-columns: 11px minmax(0, 1fr) auto;
   column-gap: 9px;
   row-gap: 2px;
   align-items: center;
@@ -3922,6 +3932,30 @@ a.report-title:hover {
   font-size: 12px;
   line-height: 1.4;
   overflow-wrap: anywhere;
+}
+
+.source-addon-fav {
+  grid-column: 3;
+  grid-row: 1 / span 2;
+  width: 34px;
+  height: 34px;
+}
+
+.source-addon-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.source-addon-select {
+  flex: 1;
+  min-width: 0;
+  font-weight: 600;
+  text-overflow: ellipsis;
+}
+
+.stremio-rows .row:first-child {
+  margin-top: 0;
 }
 
 .stremio-home-status {

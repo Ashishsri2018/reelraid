@@ -38,3 +38,25 @@ Running log of changes shipped each session.
 ### Open follow-ups
 
 - Merge `feat/stremio-addons` to `main`, deploy via Render, verify live site + `/api/stremio/resolve`.
+
+## 2026-12-28 — Stremio home takeover + per-addon source menus (follow-up)
+
+### What changed
+
+- **`public/js/views.js`**
+  - Home: wrapped billboard + default `.home-page` in `.home-default`; wrapped Stremio rows + note in `.stremio-home`. `renderStremioHomeRows` toggles `defaultHomeHost.hidden` on whenever `selectStremioCatalogs(activeAddons)` returns rows, so active catalog addons take over the home page and the default home returns live when they are off/removed or have no home catalogs. Notes stay below the default home when no takeover is active.
+  - Watch: main `.source-select` + favorite now list local/embed sources only (`.source-local-row`, hidden when no locals). `sourceMeta`/`prefNote`/`stremioStatusHost` live under `.source-picker`. Each active Stremio addon card `.stremio-status-row` now renders `.stremio-status-head` (dot, name, status text, `.source-addon-fav` star) and, once links exist, its own `.source-addon-row` with `.source-addon-select` filtered to that addon's `providerId`. `syncSourceMenus()` keeps main and all addon selects synchronized to the active source (`selectedIndex = -1` for non-owning menus); selecting from any menu calls `player.selectSource(rawIndex)` and `paintSourceMeta()`. Per-addon star toggles `stremio-<fnv8>` in `favoriteProviders` via `savePrefs`, synced with Settings; main star only handles local/embed and is disabled for Stremio active source. Addon select change can lazily `ensurePlayer()`.
+- **`public/css/app.css`** — card-style `.stremio-status-row`, `.stremio-status-head` grid, `.source-addon-fav`, `.source-addon-row`, `.source-addon-select`; `.stremio-rows .row:first-child` top margin fix.
+- **Docs** — `README.md`, `architecture.md`, `known-issues.md`, `AGENTS.md` updated for takeover and split menus/favorites.
+- **Tests** — `npm test` 84/84 clean. Updated `/tmp/opencode/smoke-stremio.cjs`: added Beta Streams fixture/addon; Test 1 asserts default home hidden during takeover and restored live; Test 3 uses Alpha + Beta + Slow with locals and asserts separate addon menus, synchronized selection, Beta watch-star favorite synced to Settings, Alpha favorite from Settings prefixed in its menu, live Alpha disable keeping locals + Beta; Test 4/6 assert addon menu counts/options. Smoke exit 0, 0 page errors.
+
+### Decisions / invariants
+
+- Catalog takeover is all-or-nothing: any active addon with a home catalog hides default home; if all selected catalogs fail/empty, Stremio note remains and default home stays hidden until active catalog addons are turned off. Stream-only addons never trigger takeover.
+- Favorite identity stays `stremio-<fnv8>` from `stremioProviderId`; no new provider id scheme. Main picker favorite never touches Stremio providers; per-addon stars do.
+- Player still owns the full merged `sources` array for ranking/failover; menus are views over that array, not separate players.
+- Browser-only addon fetches, timeout, playable filter, default-off switches unchanged.
+
+### Open follow-ups
+
+- Commit, push, deploy via Render, verify live home takeover and per-addon watch menus/stars.
