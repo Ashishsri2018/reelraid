@@ -31,10 +31,11 @@ npm test        # run the test suite (node:test, isolated temp DATA_DIR per suit
 ## Features
 
 - **Catalog**: movies and series only. Home page with a billboard, rows (Continue Watching, TMDB collections when configured, the demo library always), browse with type/genre/sort/search filters, pagination, detail pages with seasons/episodes, similar titles, generated SVG poster/backdrop art for titles without images.
-- **Player**: one `<video>` element for progressive MP4/WebM and HLS. HLS is played natively on Safari/iOS and through the locally served `hls.js` everywhere else. Source picker, quality/source labels, resume prompt, "Start over", next-episode for series, explicit error overlay when nothing plays, automatic retry/failover to the next source.
+- **Player**: one `<video>` element for progressive MP4/WebM and HLS. HLS is played natively on Safari/iOS and through the locally served `hls.js` everywhere else. Source dropdown ordered by viewer preferences, favorite-provider star, quality/source/language badges, resume prompt, "Start over", next-episode for series, explicit error overlay when nothing plays, automatic failover to the next untried direct source (toggleable), HLS subtitle-track selection, single-click play/pause and double-click fullscreen.
+- **Viewer settings**: header **Settings** dialog persisted in `localStorage` (`rr_prefs_v1`) — stream language, subtitle language, preferred resolution, favorite providers, and auto-switch on failure. Sources are stable-ranked favorites first, then language, resolution and subtitle matches; unmatched preferences keep server order and show fallback notes on the watch page. Favorites load first and are saved with the rest of the preferences.
 - **My List**: watchlist and progress are tied to an anonymous `HttpOnly` cookie (`rr_cid`), not accounts.
 - **Reports**: visitors can flag a title/episode/source from the player; admins see and resolve them.
-- **Admin**: Overview, Providers (add/edit/test/delete, enable/disable, priority, upstream headers), Reports, Catalog (browse local titles, search TMDB, import a title).
+- **Admin**: Overview (catalog counts, live memory used/available cards and System rows), Providers (add/edit/test/delete, enable/disable, priority, upstream headers, stream language and subtitle-language tags), Reports, Catalog (browse local titles, search TMDB, import a title).
 - **Browser-playable gate**: direct providers are only listed when `checkStream()` says a browser can play them; failed streams are dropped and reported in `skipped` with a reason.
 - **Signed proxy**: every upstream stream URL is wrapped in an HMAC-signed, expiring `/api/proxy?t=...` token. The proxy guards against SSRF, follows redirects manually with re-checks, passes Range/HEAD through for MP4, and rewrites HLS manifests so every variant, key, init segment and segment is fetched through the proxy.
 
@@ -113,6 +114,9 @@ A provider has a `movieUrl` template and/or a `seriesUrl` template. Placeholders
 - Providers only resolve for titles that have the values the template needs. Demo titles have no TMDB/IMDb id, so a template provider skips them with `needs a TMDB id`.
 - `headers` is an optional JSON object. Only `Referer`, `User-Agent`, `Origin`, and `Accept-Language` are kept; CR/LF are stripped. These headers are sent upstream by the proxy and saved inside the signed token.
 - `priority`: 0–1000, lower runs first. Disabled providers contribute nothing.
+- `language`: optional stream language code (`en`, `pt-br`, …) shown in admin and used to rank sources against viewer preferences. Built-in `demo` is fixed at `en`.
+- `subtitleLanguages`: optional comma-separated or JSON-array list of subtitle language codes (max 32, deduplicated, lowercased) offered by the provider. Seeded embed providers ship untagged (`language: ''`, `subtitleLanguages: []`) until an admin fills them in.
+- Both language fields are optional and preserved on partial updates; malformed codes are rejected with `400`. `GET /api/providers` exposes only enabled providers with `{id,name,kind,priority,language,subtitleLanguages}` — never templates, headers, or notes.
 
 Examples:
 
@@ -137,6 +141,26 @@ Before a direct provider stream is returned by `/api/titles/:slug/sources`:
 
 Streams that fail are omitted from `sources` and listed in `skipped` with the reason. The player shows an error overlay if nothing playable comes back.
 
+## Viewer settings and failover
+
+Preferences are per-browser and stored under `localStorage['rr_prefs_v1']` by `public/js/prefs.js`. Defaults:
+
+```json
+{
+  "streamLanguage": "any",
+  "subtitleLanguage": "any",
+  "preferredResolution": "auto",
+  "favoriteProviders": [],
+  "autoSwitchOnFail": true
+}
+```
+
+- **Ranking** (`sortSources`): stable sort by favorite provider, stream-language match, exact resolution match, subtitle-language match, then the server's original order. Sources are never dropped; when nothing matches a preference, the server order stands and `preferenceNotes` explains the fallback on the watch page. A preferred source loads on page open (`startIndex`), and changing preferences while a watch page is open re-sorts the dropdown (and switches the active source only while playback is still at the start).
+- **Watch page**: a provider dropdown plus a star button. Toggling the star saves the active provider into `favoriteProviders`; starred providers sort to the top of the dropdown and load first on the next visit. Badges show direct/embed, quality, stream language and subtitle languages.
+- **Subtitles**: `any` keeps the source default; `off` disables HLS subtitle tracks; a language code selects the first matching track exposed by hls.js at `MANIFEST_PARSED` (exact, base language, or base-prefix match). Native HLS playback and embedded players use their own subtitle UI.
+- **Failover**: direct MP4/HLS sources track failures per source. With `autoSwitchOnFail` on (default), the player automatically tries the next untried source and shows a toast. With it off, the fail overlay appears with **Try next source** while untried sources remain and **Try again** once exhausted. **Try again** clears the failed set and retries the preferred starting source. Embeds load in cross-origin iframes and cannot be monitored for playback failure, so failover applies only to direct sources.
+- **Player controls**: controls stay visible while paused and idle after 4 seconds only during active playback; moving the pointer or pressing a key brings them back, and leaving the player hides them only while playing. Single click/tap on the video toggles play/pause after the 180 ms double-click window; double click toggles fullscreen.
+
 ## Signed proxy (`server/proxy.js`)
 
 `GET|HEAD /api/proxy?t=<token>` — tokens are `base64url(payload).base64url(HMAC-SHA256)` signed with `SECRET`. Payload: upstream URL `u`, sanitized provider headers `h`, expiry `exp`.
@@ -152,8 +176,8 @@ Streams that fail are omitted from `sources` and listed in `skipped` with the re
 
 Open `/admin` and enter the token. The API requires `Authorization: Bearer <ADMIN_TOKEN>`; the login form calls `POST /api/admin/auth` to check it and keeps it in `sessionStorage`.
 
-- **Overview**: catalog counts, provider counts, open reports, watchlist/progress row counts, ffprobe availability, TMDB status, last collection sync.
-- **Providers**: list, add, edit, enable/disable, delete, and **Test** each. The form has a **Test template** button that validates the draft and probes sample URLs (movie TMDB 550, series TMDB 1399 S1E1). Embed drafts just fill URLs; direct drafts actually run `checkStream()`.
+- **Overview**: catalog counts, provider counts, open reports, watchlist/progress row counts, ffprobe availability, TMDB status, last collection sync, and live memory cards: **Memory used**, **Memory available** and **Node process RSS** (`server/memory.js`). Effective memory follows a finite cgroup v2/v1 container limit when one exists below host RAM, otherwise host RAM from `/proc/meminfo` (`MemAvailable` preferred). The System panel lists system memory, container memory (or "No cgroup cap — host RAM applies"), Node process memory, and the sample timestamp.
+- **Providers**: list, add, edit, enable/disable, delete, and **Test** each. The form includes **Stream language** and **Subtitle languages** fields (displayed as badges on each provider row); built-in provider fields are locked and only priority/enabled are sent. The form has a **Test template** button that validates the draft and probes sample URLs (movie TMDB 550, series TMDB 1399 S1E1). Embed drafts just fill URLs; direct drafts actually run `checkStream()`.
 - **Reports**: open/resolved filters, resolve button, link to the title.
 - **Catalog**: local title list with search, plus TMDB search and one-click import when TMDB is configured; manual collection sync.
 
@@ -164,6 +188,7 @@ Public (`/api`):
 | Method & path | Description |
 |---|---|
 | `GET /health`, `GET /config` | Status, site name, TMDB flag |
+| `GET /providers` | Enabled providers with `{id,name,kind,priority,language,subtitleLanguages}` (no templates/headers/notes) |
 | `GET /art/:kind/:file` | Generated poster/backdrop SVG (`poster`/`backdrop`) |
 | `GET|HEAD /proxy?t=` | Signed stream proxy |
 | `GET /home` | Billboards + rows |
@@ -186,7 +211,7 @@ Errors are JSON: `{ "error": { "code": "...", "message": "..." } }`. Request bod
 
 `/` home · `/movies` · `/series` · `/search?q=` · `/title/:slug` · `/watch/:slug?season=&episode=` · `/list` · `/admin`
 
-The front end is a no-build vanilla JS SPA (`public/js/{app,api,ui,views,player,admin}.js`). `hls.js` is served from `/vendor/hls.min.js` out of `node_modules`. CSP is strict: scripts only from self, media from self/blob, frames from https, images from self/data/image.tmdb.org.
+The front end is a no-build vanilla JS SPA (`public/js/{app,api,ui,views,player,admin,prefs,settings}.js`). `hls.js` is served from `/vendor/hls.min.js` out of `node_modules`. CSP is strict: scripts only from self, media from self/blob, frames from https, images from self/data/image.tmdb.org. Because `script-src` has no `unsafe-eval`, tests interacting with the site must not rely on string-eval waits.
 
 ## Tests
 
@@ -194,12 +219,14 @@ The front end is a no-build vanilla JS SPA (`public/js/{app,api,ui,views,player,
 npm test
 ```
 
-Node's built-in test runner (`node:test`) with four suites:
+Node's built-in test runner (`node:test`) with six suites:
 
 - `tests/proxy.test.mjs` — SSRF address classification, URL rejection, token sign/verify/tamper/expiry, HLS manifest rewriting, MP4 Range/HEAD passthrough, redirect handling, HLS master→variant→key/init/segment chain, bad manifests. Uses a public IP literal and a stubbed `fetch`; no external network.
-- `tests/api.test.mjs` — spawns the real server with a temp `DATA_DIR` and TMDB disabled: headers/CSP/SPA fallback/assets, art, home, browse, search, detail/seasons, sources (decode and verify signed tokens), watchlist isolation, progress, reports, validation.
-- `tests/admin.test.mjs` — admin auth on every route, overview counters, provider validation, draft template testing (embed + direct against a local HTML server), provider CRUD, seeded provider list/order, built-in provider rules, disabling the demo provider, reports, TMDB-not-configured errors.
-- `tests/providers.test.mjs` — seeded embed resolution: priority order, movie URLs, series season/episode substitution (including 2Embed's `embedtv/&s=&e=` form), delete/disable stickiness across re-seeding, custom provider ordering, demo direct sources.
+- `tests/api.test.mjs` — spawns the real server with a temp `DATA_DIR` and TMDB disabled: headers/CSP/SPA fallback/assets, art, home, browse, search, detail/seasons, sources (decode and verify signed tokens, source language metadata), `/api/providers`, watchlist isolation, progress, reports, validation.
+- `tests/admin.test.mjs` — admin auth on every route, overview counters and memory snapshot, provider validation, draft template testing (embed + direct against a local HTML server), provider CRUD with language metadata and validation, seeded provider list/order, built-in provider rules, disabling the demo provider, reports, TMDB-not-configured errors.
+- `tests/providers.test.mjs` — seeded embed resolution: priority order, movie URLs, series season/episode substitution (including 2Embed's `embedtv/&s=&e=` form), delete/disable stickiness across re-seeding, custom provider ordering, language/subtitle metadata persistence and public provider projection, demo direct sources.
+- `tests/prefs.test.mjs` — preference defaults/normalization, localStorage read/write/corrupt-data recovery, favorite toggling, scoring/stable sorting, fallback notes, language labels, `savePrefs` persistence and `rr:prefs-changed` event.
+- `tests/memory.test.mjs` — `/proc/meminfo` and cgroup memory parser edge cases plus a live `getMemoryStats()` consistency check.
 
 ## Docker
 
@@ -229,11 +256,12 @@ server/
   providers.js    provider validation/CRUD, template testing, resolveSources
   streamcheck.js  browser-playable gate (HTTP + ffprobe codec allowlist, SQLite cache)
   proxy.js        signed proxy, SSRF guard, Range passthrough, HLS rewriting
+  memory.js       process/system/cgroup memory snapshot for admin overview
   auth.js         admin bearer check, client cookie, header sanitizing, token sign/verify
   art.js          generated SVG posters/backdrops
   routes/api.js   public API
   routes/admin.js admin API
-public/           index.html, favicon.svg, css/, js/, vendor/hls.min.js (generated from node_modules)
+public/           index.html, favicon.svg, css/, js/ (incl. prefs.js, settings.js), vendor/hls.min.js (generated from node_modules)
 scripts/seed.js   seed providers + demo catalog
 tests/            helpers.mjs + *.test.mjs
 ```
@@ -242,5 +270,8 @@ tests/            helpers.mjs + *.test.mjs
 
 - Streams are verified at the moment they are listed, not at the moment the browser plays them; upstream URLs can still die or be geo-blocked later. If a source fails in the player, report it and an admin can disable or replace the provider.
 - Watchlist and progress are per-browser-cookie. Clearing cookies resets them; there are no user accounts.
+- Viewer preferences (`rr_prefs_v1`) live in `localStorage`, per browser and origin; clearing site data resets them and they do not sync across devices.
+- Favorite providers, language and resolution preferences only reorder sources; they never add a stream the server did not return. Provider language/subtitle metadata is declared by the admin, not probed from the stream.
+- Auto-switch on failure applies to direct MP4/HLS sources in the `<video>` element. Third-party embeds run cross-origin inside an iframe, so the player cannot detect their playback errors — pick another provider from the watch-page source dropdown.
 - Demo stream availability depends on archive.org and unified-streaming.com staying up.
 - Embed providers (the seeded free players and any admin-added ones) execute third-party scripts inside an iframe and cannot be checked by the server. Some seeded players show ads; disable any that misbehave in Admin → Providers (the seed marker keeps them disabled). Free embed domains move and die often — update the template in Admin or disable the row when one breaks.

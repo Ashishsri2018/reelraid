@@ -10,6 +10,17 @@ Caveats around the seeded free embed providers and the hosting setup. Each was o
 - **Some players require a click before video starts.** The iframe can load cleanly and still show only a play button or a server-selection screen; autoplay is not guaranteed.
 - **Headless testing understates real playback.** A normal desktop browser user-agent was required for some players (e.g. VidFast returned a 403 `X-Frame-Options: SAMEORIGIN` page to Chrome's `HeadlessChrome` user-agent but loaded normally with a standard browser UA). Real browsers may also get different ads or geo-blocks.
 
+## Viewer preferences, failover and controls
+
+- **Auto-switch cannot see inside cross-origin embeds.** The player's error overlay, automatic failover, "Try next source" and "Try again" apply to direct MP4/HLS sources played in the `<video>` element. An embed iframe that loads but shows an ad wall, a broken player or a "not found" page never fires a `<video>` error, so the viewer has to pick another provider from the watch-page dropdown. Favorite providers still sort to the top and load first.
+- **Seeded embed providers carry no language or subtitle tags.** `language` and `subtitleLanguages` are admin-declared metadata, not probed from streams. All 12 seeded embeds default to `''` / `[]`; until an admin tags them in Admin → Providers, a language or subtitle preference has nothing to match on embeds, so the server order is kept and the watch page shows fallback notes ("No English stream is offered — playing what the server has.", etc.). The built-in Open Library provider is fixed at `language: 'en'` and no subtitle tags.
+- **Resolution list vs source quality values.** The settings dialog offers Auto, 1080p, 720p, 480p and 360p. Demo Open Library sources are labeled 872p and 240p, so choosing 720p/480p/360p on a demo title shows "No … source is offered — playing the best available." A saved custom value such as `240p` (valid in storage, shown in the settings dialog as "240p (custom)") matches the 240p demo stream. Matching is an exact string compare against the source's quality label.
+- **HLS subtitle selection only covers hls.js tracks.** `subtitleLanguage: 'off'` disables selectable tracks and a code selects the first matching `lang` in the manifest after `MANIFEST_PARSED`. Native HLS playback (Safari/iOS) and embedded players use their own subtitle controls. The demo direct MP4s expose no subtitle tracks.
+- **Preferences are per browser.** `rr_prefs_v1` lives in `localStorage`; it is not tied to the `rr_cid` cookie, does not sync across devices, and is lost when site data is cleared. Watch-page star toggles and favorite ordering depend only on the provider id, not on the title.
+- **Embed favorites mark all sources from that provider.** Favoriting Open Library stars both demo rows (872p and 240p), with resolution/language preferences breaking the tie. The same applies to any provider with multiple sources.
+- **Admin memory reflects the host or cgroup, whichever is tighter.** On Render the container may see host RAM when no finite cgroup limit is exposed ("No cgroup cap — host RAM applies"); the cards show the effective scope in their hint. Memory is sampled live on each overview request, not graphed over time.
+- **Paused controls stay up by design.** The player only enters the idle (hidden-controls) state after 4 s of active playback; paused and failed players keep controls visible so "Play" is always one click away.
+
 ## Per-provider caveats
 
 | id | caveat |
