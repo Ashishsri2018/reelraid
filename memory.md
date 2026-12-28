@@ -60,3 +60,24 @@ Running log of changes shipped each session.
 ### Open follow-ups
 
 - Commit, push, deploy via Render, verify live home takeover and per-addon watch menus/stars.
+
+## 2026-12-28 — Stremio stream playback fixes (local prep + stall watchdog)
+
+### What changed
+
+- **`server/auth.js`** — `signProxyToken`/`verifyProxyToken` carry optional `x: 1` cross-host capability (default false). `server/proxy.js` `rewriteManifest` accepts `{ crossHost }`, signs public off-site nested URIs when set and propagates the flag; literal private hosts and non-http schemes stay untouched, SSRF/DNS still runs per fetch. `fetchUpstream` exported for resolver use. `guessContentType` maps `.mkv` → `video/x-matroska`; proxy relays upstream `video/*` content types as-is.
+- **`server/stremio-media.js` (new)** — `classifyStremioMedia`, `classifyResolvablePage`, `sanitize` via `sanitizeUpstreamHeaders`, `resolveStremioItem`, `resolveStremioItems`, `clearStremioResolveCache`. Plain HTTP accepted only for loopback (matching client). Direct media signed immediately with `crossHost: true` and sanitized headers; known pages (PenguPlay `/play/`, PixelDrain `/api/file/`, HubCloud/HubDrive) resolved through `fetchUpstream` with 384 KiB HTML cap, 4 direct probes/page, 2 intermediate hops, 9 s item timeout, concurrency 4, 60 s / 256-entry cache keyed by resolver+URL+headers. Errors are per-item (`Invalid/Unsupported stream link.`, `No playable media found at that link.`, `Timed out…`, `Cancelled.`).
+- **`server/routes/api.js`** — `POST /api/stremio/proxy` (before client cookie middleware): validates `items` 1–20, aborts on response close, returns `{ results }` in order.
+- **`public/js/stremio.js`** — accepts `.mkv` (`kind: 'mkv'`); `classifyResolvableUrl` for known pages (HubCloud/HubDrive host regex single-label TLD; `/drive/admin` excluded); `sanitizeStreamHeaders`; `sourceFromStream` emits `headers`, `needsResolve`, `resolver?`, `kind: 'page'` for pages; `STREMIO_ENRICH_BATCH_SIZE = 20`; `enrichStremioSources` posts parallel batches to `/api/stremio/proxy`, validates strict `/api/proxy?t=<b64url>.<b64url>` results and known kinds, preserves id/order, sets `resolvedFrom`, `needsResolve: false`, refreshed `kind`.
+- **`public/js/views.js`** — `startStremioFor` runs `enrichStremioSources` under the same per-addon timeout controller before `applyStremioSources`; only enriched sources applied/counted; dedupe/prune use `resolvedFrom || url`; late timeout responses discarded.
+- **`public/js/player.js`** — 20 s stall watchdog (2 s tick, resets on progress, excludes paused/ended/failed/embed/autoplay-blocked, fails `stream stalled` for failover, cleaned up in destroy); hls.js non-fatal network errors count to 4 without `FRAG_LOADED`, then `failCurrent`; `play` sets `dataset.state='playing'`.
+- **Tests** — new `tests/stremio-media.test.mjs` (15); updated `stremio.test.mjs`, `proxy.test.mjs`, `api.test.mjs`. `npm test` 107/107 across 9 suites.
+- **Browser smoke** (`/tmp/opencode/smoke-stremio-fix.cjs`) against local server: enrichment request shape + dropped MPD/HubCloud links + 4-link menu, H.264/AAC MKV autoplay via signed proxy, 5 s per-addon timeout holding through enrichment and late response discarded, HLS segment 503 cutoff after 4 errors → fallback MP4, 20 s stall watchdog → failover to Good MKV. Exit 0, 0 page errors.
+- **Docs** — README, architecture, known-issues updated for `/api/stremio/proxy`, enrichment, MKV, x capability, stall watchdog and provider caveats.
+
+### Decisions / invariants
+
+- Addon manifests/catalogs/stream payloads stay browser-only; only signing and known-page resolution hit the server, through the same SSRF-guarded `fetchUpstream`.
+- Direct media is never fetched during preparation; tokens are fresh per call even on a cache hit.
+- Only enriched sources reach the player; unsupported/failed links are dropped silently and not counted.
+- Provider caveats remain: HdHub R2 403 ExpiredRequest, Google links dead, HubDrive login/JS-gated, HubCloud workers.dev largely unverified (one quota 403), MovieBox H.265 428/429, HEVC MKV not decodable in current Chromium (H.264/AAC MKV plays).

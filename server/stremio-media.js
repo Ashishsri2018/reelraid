@@ -1,0 +1,427 @@
+/**
+ * Server-side link preparation for browser-fetched Stremio streams.
+ *
+ * The browser still fetches every addon manifest/catalog/stream payload. This module only
+ * signs media URLs into `/api/proxy` tokens and resolves known redirect/file pages
+ * (PenguPlay `/play/`, HubCloud/HubDrive pages, PixelDrain file API) through the same
+ * SSRF-guarded upstream fetch the proxy uses.
+ */
+import { config } from './config.js';
+import { sanitizeUpstreamHeaders, signProxyToken } from './auth.js';
+import { fetchUpstream, ProxyError } from './proxy.js';
+
+export const STREMIO_PROXY_MAX_ITEMS = 20;
+export const STREMIO_RESOLVE_TIMEOUT_MS = 9000;
+export const STREMIO_RESOLVE_CONCURRENCY = 4;
+
+const MAX_URL_LENGTH = 4096;
+const RESOLVE_BODY_LIMIT = 384 * 1024;
+const RESOLVE_CACHE_TTL_MS = 60_000;
+const RESOLVE_CACHE_MAX = 256;
+const DIRECT_CANDIDATE_LIMIT = 4;
+const INTERMEDIATE_LIMIT = 2;
+
+const MEDIA_EXTENSIONS = new Map([
+  ['.m3u8', 'hls'],
+  ['.mp4', 'mp4'],
+  ['.m4v', 'mp4'],
+  ['.webm', 'webm'],
+  ['.mkv', 'mkv'],
+]);
+const HLS_PATH_HINT = /\/(?:proxy\/manifest|manifest|master|playlist)$/i;
+const DIRECT_HOST_PATTERNS = [
+  /\.workers\.dev$/i,
+  /\.r2\.cloudflarestorage\.com$/i,
+  /(^|\.)pixeldrain\.(?:dev|com)$/i,
+  /(^|\.)googleusercontent\.com$/i,
+];
+const INTERMEDIATE_HUB_PATTERNS = [
+  /(^|\.)hubcloud\.[a-z]+$/i,
+  /(^|\.)hubdrive\.[a-z]+$/i,
+];
+
+const resolutionCache = new Map(); // cache key -> { value, expiresAt }
+
+class ResolutionError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'ResolutionError';
+  }
+}
+
+export function clearStremioResolveCache() {
+  resolutionCache.clear();
+}
+
+function parseHttpUrl(raw) {
+  if (typeof raw !== 'string') return null;
+  const text = raw.trim();
+  if (!text || text.length > MAX_URL_LENGTH) return null;
+  let url;
+  try {
+    url = new URL(text);
+  } catch {
+    return null;
+  }
+  if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password) return null;
+  if (url.protocol === 'http:') {
+    // Plain http only for loopback development, matching the browser-side filter.
+    const host = url.hostname.toLowerCase();
+    if (host !== 'localhost' && host !== '127.0.0.1' && host !== '[::1]' && host !== '::1') return null;
+  }
+  return url;
+}
+
+function extensionKind(pathname) {
+  const path = String(pathname || '').toLowerCase();
+  const segment = path.slice(path.lastIndexOf('/') + 1);
+  const dot = segment.lastIndexOf('.');
+  if (dot >= 0) return MEDIA_EXTENSIONS.get(segment.slice(dot)) || null;
+  if (HLS_PATH_HINT.test(path)) return 'hls';
+  return null;
+}
+
+/** Recognizes direct media URLs by extension or manifest-like path. */
+export function classifyStremioMedia(raw) {
+  const url = parseHttpUrl(raw);
+  if (!url) return null;
+  const kind = extensionKind(url.pathname);
+  return kind ? { url: url.href, kind } : null;
+}
+
+/** Recognizes known page/file hosts that need a server-side redirect or HTML probe. */
+export function classifyResolvablePage(raw) {
+  const url = parseHttpUrl(raw);
+  if (!url) return null;
+  const host = url.hostname.toLowerCase();
+  const path = url.pathname;
+  if ((host === 'pengu.uk' || host.endsWith('.pengu.uk')) && /^\/play\/[^/]+/i.test(path)) {
+    return { url: url.href, resolver: 'pengu' };
+  }
+  if (/(^|\.)pixeldrain\.(?:dev|com)$/i.test(host) && /^\/api\/file\/[A-Za-z0-9]+/i.test(path)) {
+    return { url: url.href, resolver: 'pixeldrain' };
+  }
+  if (/(^|\.)hubcloud\.[a-z]+$/i.test(host) && /^\/(?:drive|file)\/(?!admin(?:\/|$))/i.test(path)) {
+    return { url: url.href, resolver: 'hubcloud' };
+  }
+  if (/(^|\.)hubdrive\.[a-z]+$/i.test(host) && /^\/file\//i.test(path)) {
+    return { url: url.href, resolver: 'hubdrive' };
+  }
+  return null;
+}
+
+function kindFromContentType(raw) {
+  const ct = String(raw || '').split(';')[0].trim().toLowerCase();
+  if (!ct) return null;
+  if (
+    ct === 'application/vnd.apple.mpegurl' ||
+    ct === 'application/x-mpegurl' ||
+    ct === 'audio/mpegurl' ||
+    ct === 'audio/x-mpegurl'
+  ) {
+    return 'hls';
+  }
+  if (ct === 'video/mp4') return 'mp4';
+  if (ct === 'video/webm') return 'webm';
+  if (ct === 'video/x-matroska' || ct === 'video/matroska') return 'mkv';
+  return null;
+}
+
+function kindFromDisposition(raw) {
+  const m = /filename\*?=(?:UTF-8''|")?([^";]+)/i.exec(String(raw || ''));
+  if (!m) return null;
+  let name = m[1].trim();
+  try {
+    name = decodeURIComponent(name);
+  } catch {
+    /* keep raw filename */
+  }
+  return extensionKind(`/${name}`);
+}
+
+function signedProxyUrl(target, headers) {
+  const token = signProxyToken(target, headers, config.proxyTokenTtlMs, { crossHost: true });
+  return `/api/proxy?t=${token}`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Bounded upstream probes                                             */
+/* ------------------------------------------------------------------ */
+
+async function readTextLimited(upstream, limit) {
+  if (!upstream.body) return '';
+  const reader = upstream.body.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = value instanceof Uint8Array ? value : new TextEncoder().encode(String(value));
+      total += chunk.byteLength;
+      if (total > limit) {
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      text += decoder.decode(chunk, { stream: true });
+    }
+    text += decoder.decode();
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      /* lock already released */
+    }
+  }
+  return text;
+}
+
+async function probeOnce(url, headers, signal, { wantHtml = false } = {}) {
+  let fetched = null;
+  try {
+    fetched = await fetchUpstream(url, { method: 'GET', providerHeaders: headers, clientSignal: signal });
+    const { upstream, finalUrl } = fetched;
+    if (upstream.status < 200 || upstream.status >= 300) {
+      upstream.body?.cancel().catch(() => {});
+      throw new ResolutionError(`Upstream responded ${upstream.status}.`);
+    }
+    const contentType = String(upstream.headers.get('content-type') || '');
+    const kind =
+      kindFromContentType(contentType) ||
+      classifyStremioMedia(finalUrl)?.kind ||
+      kindFromDisposition(upstream.headers.get('content-disposition'));
+    const isHtml = /^(?:text\/html|application\/xhtml\+xml)\b/i.test(contentType.trim());
+    if (wantHtml && isHtml && !kind) {
+      const html = await readTextLimited(upstream, RESOLVE_BODY_LIMIT);
+      return { kind: null, finalUrl, contentType, html };
+    }
+    upstream.body?.cancel().catch(() => {});
+    return { kind, finalUrl, contentType, html: null };
+  } finally {
+    fetched?.release?.();
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Known page resolution                                               */
+/* ------------------------------------------------------------------ */
+
+function decodeEntities(text) {
+  return String(text)
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#0*39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&#x([0-9a-f]+);/gi, (whole, hex) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole;
+    })
+    .replace(/&#(\d+);/g, (whole, dec) => {
+      const code = Number(dec);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole;
+    });
+}
+
+function collectUrls(html, baseUrl) {
+  const found = [];
+  const add = (raw) => {
+    if (!raw) return;
+    const cleaned = decodeEntities(raw).trim().replace(/[),.;]+$/, '');
+    if (!cleaned) return;
+    let abs;
+    try {
+      abs = new URL(cleaned, baseUrl);
+    } catch {
+      return;
+    }
+    if ((abs.protocol !== 'http:' && abs.protocol !== 'https:') || abs.username || abs.password) return;
+    found.push(abs);
+  };
+  const text = String(html || '');
+  for (const m of text.matchAll(/href\s*=\s*(?:"([^"]+)"|'([^']+)')/gi)) {
+    add(m[1] || m[2]);
+  }
+  for (const m of text.matchAll(/https?:\/\/[^\s"'<>\\]+/gi)) {
+    add(m[0]);
+  }
+  return found;
+}
+
+function isHubPage(url) {
+  const host = url.hostname.toLowerCase();
+  if (!INTERMEDIATE_HUB_PATTERNS.some((re) => re.test(host))) return false;
+  if (/^\/drive\/admin\/?$/i.test(url.pathname)) return false;
+  return /^\/(?:drive|file)\//i.test(url.pathname);
+}
+
+function candidateLists(html, pageUrl) {
+  const selfKey = new URL(pageUrl).href;
+  const seen = new Set();
+  const direct = [];
+  const intermediate = [];
+  for (const url of collectUrls(html, pageUrl)) {
+    const href = url.href;
+    if (seen.has(href) || href === selfKey) continue;
+    seen.add(href);
+    const host = url.hostname.toLowerCase();
+    if (
+      classifyStremioMedia(href) ||
+      classifyResolvablePage(href)?.resolver === 'pixeldrain' ||
+      DIRECT_HOST_PATTERNS.some((re) => re.test(host))
+    ) {
+      direct.push(url);
+    } else if (url.pathname.toLowerCase().endsWith('/hubcloud.php') || isHubPage(url)) {
+      intermediate.push(url);
+    }
+  }
+  return { direct, intermediate };
+}
+
+function prioritizeIntermediates(list) {
+  return [...list].sort(
+    (a, b) => Number(!/\/hubcloud\.php$/i.test(a.pathname)) - Number(!/\/hubcloud\.php$/i.test(b.pathname)),
+  );
+}
+
+async function firstPlayable(candidates, headers, signal) {
+  for (const candidate of candidates.slice(0, DIRECT_CANDIDATE_LIMIT)) {
+    if (signal?.aborted) throw new ResolutionError('Cancelled.');
+    try {
+      const probe = await probeOnce(candidate.href, headers, signal, { wantHtml: false });
+      if (probe.kind) return { url: probe.finalUrl, kind: probe.kind };
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      if (err instanceof ResolutionError || err instanceof ProxyError) continue;
+      throw err;
+    }
+  }
+  return null;
+}
+
+async function resolveHtmlChain(startUrl, headers, signal) {
+  let root;
+  try {
+    root = await probeOnce(startUrl, headers, signal, { wantHtml: true });
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    if (err instanceof ResolutionError || err instanceof ProxyError) throw err;
+    throw new ResolutionError('Could not load the stream link.');
+  }
+  if (root.kind) return { url: root.finalUrl, kind: root.kind };
+  if (!root.html) return null;
+
+  const lists = candidateLists(root.html, root.finalUrl);
+  const direct = await firstPlayable(lists.direct, headers, signal);
+  if (direct) return direct;
+
+  // One bounded hop through `hubcloud.php` / hosted HubCloud/HubDrive pages.
+  for (const pageUrl of prioritizeIntermediates(lists.intermediate).slice(0, INTERMEDIATE_LIMIT)) {
+    if (signal?.aborted) throw new ResolutionError('Cancelled.');
+    let page;
+    try {
+      page = await probeOnce(pageUrl.href, headers, signal, { wantHtml: true });
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      if (err instanceof ResolutionError || err instanceof ProxyError) continue;
+      throw err;
+    }
+    if (page.kind) return { url: page.finalUrl, kind: page.kind };
+    if (!page.html) continue;
+    const nested = candidateLists(page.html, page.finalUrl);
+    const hit = await firstPlayable(nested.direct, headers, signal);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function cacheKeyFor(page, headers) {
+  const entries = Object.entries(headers).sort(([a], [b]) => a.localeCompare(b));
+  return `${page.resolver}|${page.url}|${JSON.stringify(entries)}`;
+}
+
+async function resolveKnownPage(page, headers, signal) {
+  const key = cacheKeyFor(page, headers);
+  const cached = resolutionCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) return cached.value;
+  if (cached) resolutionCache.delete(key);
+
+  const value = await resolveHtmlChain(page.url, headers, signal);
+  if (value) {
+    if (resolutionCache.size >= RESOLVE_CACHE_MAX) resolutionCache.delete(resolutionCache.keys().next().value);
+    resolutionCache.set(key, { value, expiresAt: Date.now() + RESOLVE_CACHE_TTL_MS });
+  }
+  return value;
+}
+
+/* ------------------------------------------------------------------ */
+/* Public entry points                                                 */
+/* ------------------------------------------------------------------ */
+
+/** Prepares one stream item: direct media URLs are signed, known pages are resolved first. */
+export async function resolveStremioItem(item, { signal } = {}) {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) {
+    return { ok: false, error: 'Invalid stream link.' };
+  }
+  const rawUrl = typeof item.url === 'string' ? item.url.trim() : '';
+  const parsed = parseHttpUrl(rawUrl);
+  if (!parsed) return { ok: false, error: 'Invalid stream link.' };
+
+  const headers = sanitizeUpstreamHeaders(item.headers);
+  const media = classifyStremioMedia(parsed.href);
+  if (media) {
+    return { ok: true, url: signedProxyUrl(media.url, headers), kind: media.kind };
+  }
+
+  const page = classifyResolvablePage(parsed.href);
+  if (!page || item.resolve === false) {
+    return { ok: false, error: 'Unsupported stream link.' };
+  }
+
+  const timeout = new AbortController();
+  const timer = setTimeout(() => timeout.abort('stremio-resolve-timeout'), STREMIO_RESOLVE_TIMEOUT_MS);
+  try {
+    const combined = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
+    const resolved = await resolveKnownPage(page, headers, combined);
+    if (timeout.signal.aborted) return { ok: false, error: 'Timed out resolving the stream link.' };
+    if (signal?.aborted) return { ok: false, error: 'Cancelled.' };
+    if (!resolved) return { ok: false, error: 'No playable media found at that link.' };
+    return { ok: true, url: signedProxyUrl(resolved.url, headers), kind: resolved.kind };
+  } catch (err) {
+    if (timeout.signal.aborted) return { ok: false, error: 'Timed out resolving the stream link.' };
+    if (signal?.aborted) return { ok: false, error: 'Cancelled.' };
+    if (err instanceof ResolutionError || err instanceof ProxyError) {
+      return { ok: false, error: err.message };
+    }
+    return { ok: false, error: 'Could not resolve the stream link.' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Resolves a batch with bounded concurrency; failures stay per-item and never reject. */
+export async function resolveStremioItems(items, { signal } = {}) {
+  if (!Array.isArray(items)) return [];
+  const results = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    for (;;) {
+      const index = next;
+      next += 1;
+      if (index >= items.length) return;
+      if (signal?.aborted) {
+        results[index] = { ok: false, error: 'Cancelled.' };
+        continue;
+      }
+      try {
+        results[index] = await resolveStremioItem(items[index], { signal });
+      } catch {
+        results[index] = { ok: false, error: 'Could not resolve the stream link.' };
+      }
+    }
+  };
+  const workers = Math.min(STREMIO_RESOLVE_CONCURRENCY, items.length);
+  await Promise.all(Array.from({ length: workers }, () => worker()));
+  return results;
+}

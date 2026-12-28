@@ -1,0 +1,536 @@
+import test, { before, after, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import dns from 'node:dns/promises';
+
+// Config resolves on first import, so isolate runtime state before loading server modules.
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'reelraid-stremio-media-test-'));
+process.env.DATA_DIR = scratch;
+process.env.SECRET = 'unit-test-secret';
+process.env.ADMIN_TOKEN = 'unit-test-admin';
+process.env.TMDB_API_KEY = '';
+process.env.TMDB_READ_TOKEN = '';
+process.env.PROXY_ALLOW_HOSTS = '';
+
+const {
+  STREMIO_PROXY_MAX_ITEMS,
+  STREMIO_RESOLVE_CONCURRENCY,
+  classifyResolvablePage,
+  classifyStremioMedia,
+  clearStremioResolveCache,
+  resolveStremioItem,
+  resolveStremioItems,
+} = await import('../server/stremio-media.js');
+const { verifyProxyToken } = await import('../server/auth.js');
+const { closeDb } = await import('../server/db.js');
+
+const REAL_FETCH = globalThis.fetch.bind(globalThis);
+const PUBLIC_IP = '93.184.216.34';
+
+let realLookup;
+const privateHosts = new Set();
+
+before(() => {
+  realLookup = dns.lookup;
+  dns.lookup = async (hostname) => {
+    const host = String(hostname).toLowerCase();
+    if (privateHosts.has(host)) return [{ address: '127.0.0.1', family: 4 }];
+    return [{ address: PUBLIC_IP, family: 4 }];
+  };
+});
+
+after(() => {
+  dns.lookup = realLookup;
+  globalThis.fetch = REAL_FETCH;
+  closeDb();
+  fs.rmSync(scratch, { recursive: true, force: true });
+});
+
+beforeEach(() => {
+  clearStremioResolveCache();
+  privateHosts.clear();
+  globalThis.fetch = REAL_FETCH;
+});
+
+/* ------------------------------------------------------------------ */
+/* Helpers                                                             */
+/* ------------------------------------------------------------------ */
+
+function installFetch(handler) {
+  const calls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    const call = {
+      url: String(url),
+      method: init.method || 'GET',
+      headers: { ...(init.headers || {}) },
+      redirect: init.redirect,
+      signal: init.signal,
+    };
+    calls.push(call);
+    return handler(call, calls);
+  };
+  return calls;
+}
+
+function htmlResponse(body, status = 200, headers = {}) {
+  return new Response(body, {
+    status,
+    headers: { 'Content-Type': 'text/html; charset=utf-8', ...headers },
+  });
+}
+
+function redirectResponse(location, status = 302) {
+  return new Response(null, { status, headers: { Location: location } });
+}
+
+function mediaResponse(contentType, status = 200) {
+  return new Response(new Uint8Array([1, 2, 3]), {
+    status,
+    headers: { 'Content-Type': contentType, 'Content-Length': '3' },
+  });
+}
+
+function proxyPayload(proxyUrl) {
+  const m = String(proxyUrl).match(/^\/api\/proxy\?t=([^&]+)$/);
+  assert.ok(m, `expected a signed /api/proxy?t=... URL, got: ${proxyUrl}`);
+  const payload = verifyProxyToken(m[1]);
+  assert.ok(payload, 'signed proxy token must verify');
+  return payload;
+}
+
+/* ------------------------------------------------------------------ */
+/* Classification                                                      */
+/* ------------------------------------------------------------------ */
+
+test('classifyStremioMedia recognizes direct media kinds and rejects non-media URLs', () => {
+  assert.deepEqual(classifyStremioMedia('https://cdn.example/movie.mkv?sig=1'), {
+    url: 'https://cdn.example/movie.mkv?sig=1',
+    kind: 'mkv',
+  });
+  assert.equal(classifyStremioMedia('https://cdn.example/MASTER.M3U8#x').kind, 'hls');
+  assert.equal(classifyStremioMedia('https://cdn.example/proxy/manifest?t=abc').kind, 'hls');
+  assert.equal(classifyStremioMedia('https://cdn.example/movie.mp4').kind, 'mp4');
+  assert.equal(classifyStremioMedia('https://cdn.example/clip.webm').kind, 'webm');
+  assert.equal(classifyStremioMedia('http://127.0.0.1:8080/dev.m3u8').kind, 'hls');
+  for (const bad of [
+    'https://cdn.example/movie.mpd',
+    'https://cdn.example/file.avi',
+    'ftp://cdn.example/movie.mp4',
+    'https://user:pass@cdn.example/movie.mp4',
+    `https://cdn.example/${'a'.repeat(4100)}.mp4`,
+    '',
+    null,
+  ]) {
+    assert.equal(classifyStremioMedia(bad), null, String(bad));
+  }
+});
+
+test('classifyResolvablePage recognizes known pages and tightens host matching', () => {
+  assert.deepEqual(classifyResolvablePage('https://pengu.uk/play/abc123'), {
+    url: 'https://pengu.uk/play/abc123',
+    resolver: 'pengu',
+  });
+  assert.equal(classifyResolvablePage('https://cdn.pengu.uk/play/abc').resolver, 'pengu');
+  assert.equal(classifyResolvablePage('https://pixeldrain.com/api/file/GG2MJSpy').resolver, 'pixeldrain');
+  assert.equal(classifyResolvablePage('https://hubcloud.mov/drive/abc').resolver, 'hubcloud');
+  assert.equal(classifyResolvablePage('https://hubdrive.xyz/file/xyz').resolver, 'hubdrive');
+
+  for (const bad of [
+    'https://pengu.uk/watch/abc',
+    'https://pixeldrain.dev/file/abc',
+    'https://hubcloud.mov/drive/admin',
+    'https://hubcloud.mov/drive/admin/settings',
+    'https://hubcloud.evil.example/drive/abc',
+    'https://hubdrive.evil.example/file/abc',
+    'https://hubdrive.xyz/',
+    'http://pengu.uk/play/abc',
+    'https://user:pass@pengu.uk/play/abc',
+    '',
+    null,
+  ]) {
+    assert.equal(classifyResolvablePage(bad), null, String(bad));
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* Direct signing and validation                                       */
+/* ------------------------------------------------------------------ */
+
+test('resolveStremioItem signs direct media with cross-host capability and sanitized headers', async () => {
+  const calls = installFetch(() => {
+    throw new Error('direct links must not fetch upstream');
+  });
+
+  const res = await resolveStremioItem({
+    url: 'https://93.184.216.34/movie.mkv?sig=1',
+    headers: { referer: 'https://ref.example/\r\nX-Evil: 1', Cookie: 'nope', 'User-Agent': 'Agent/1.0' },
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.kind, 'mkv');
+  const payload = proxyPayload(res.url);
+  assert.equal(payload.u, 'https://93.184.216.34/movie.mkv?sig=1');
+  assert.equal(payload.x, true);
+  assert.deepEqual(payload.h, { Referer: 'https://ref.example/  X-Evil: 1', 'User-Agent': 'Agent/1.0' });
+
+  const hls = await resolveStremioItem({ url: 'https://93.184.216.34/master.m3u8', resolve: false });
+  assert.equal(hls.ok, true);
+  assert.equal(hls.kind, 'hls');
+  assert.deepEqual(proxyPayload(hls.url).h, {});
+  assert.equal(calls.length, 0);
+
+  assert.deepEqual(await resolveStremioItem(null), { ok: false, error: 'Invalid stream link.' });
+  assert.deepEqual(await resolveStremioItem({ url: 'javascript:alert(1)' }), {
+    ok: false,
+    error: 'Invalid stream link.',
+  });
+  assert.deepEqual(await resolveStremioItem({ url: 'https://u:p@93.184.216.34/movie.mp4' }), {
+    ok: false,
+    error: 'Invalid stream link.',
+  });
+  assert.deepEqual(await resolveStremioItem({ url: 'https://93.184.216.34/stream.avi' }), {
+    ok: false,
+    error: 'Unsupported stream link.',
+  });
+  assert.deepEqual(await resolveStremioItem({ url: 'https://pengu.uk/play/abc', resolve: false }), {
+    ok: false,
+    error: 'Unsupported stream link.',
+  });
+  assert.equal(calls.length, 0);
+});
+
+/* ------------------------------------------------------------------ */
+/* Known pages: redirects, file APIs and HTML chains                   */
+/* ------------------------------------------------------------------ */
+
+test('resolveStremioItem follows a Pengu redirect to direct media and caches by headers', async () => {
+  const target = 'https://pub.r2.cloudflarestorage.com/bucket/film.mkv?sig=1';
+  const calls = installFetch((call) => {
+    if (call.url === 'https://pengu.uk/play/tok1') {
+      return redirectResponse(target, 302);
+    }
+    if (call.url === target) {
+      return mediaResponse('application/octet-stream');
+    }
+    throw new Error(`unexpected fetch: ${call.url}`);
+  });
+
+  const item = { url: 'https://pengu.uk/play/tok1', headers: { Referer: 'https://pengu.uk/' } };
+  const res = await resolveStremioItem(item);
+  assert.equal(res.ok, true);
+  assert.equal(res.kind, 'mkv');
+  const payload = proxyPayload(res.url);
+  assert.equal(payload.u, target);
+  assert.equal(payload.x, true);
+  assert.equal(payload.h.Referer, 'https://pengu.uk/');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].redirect, 'manual');
+  assert.equal(calls[0].headers.Referer, 'https://pengu.uk/');
+  assert.equal(calls[1].headers.Referer, 'https://pengu.uk/');
+
+  // Same URL + headers hits the 60s resolution cache (tokens are re-signed per call).
+  const cached = await resolveStremioItem(item);
+  assert.equal(cached.ok, true);
+  assert.equal(proxyPayload(cached.url).u, target);
+  assert.equal(calls.length, 2);
+
+  // Different provider headers are a distinct resolution key.
+  const withOtherReferer = await resolveStremioItem({
+    url: item.url,
+    headers: { Referer: 'https://other.example/' },
+  });
+  assert.equal(withOtherReferer.ok, true);
+  assert.equal(calls.length, 4);
+  assert.equal(proxyPayload(withOtherReferer.url).h.Referer, 'https://other.example/');
+});
+
+test('resolveStremioItem resolves PixelDrain file API responses by content type', async () => {
+  const calls = installFetch((call) => {
+    if (call.url === 'https://pixeldrain.dev/api/file/GG2MJSpy') return mediaResponse('video/matroska');
+    throw new Error(`unexpected fetch: ${call.url}`);
+  });
+  const res = await resolveStremioItem({ url: 'https://pixeldrain.dev/api/file/GG2MJSpy' });
+  assert.equal(res.ok, true);
+  assert.equal(res.kind, 'mkv');
+  assert.equal(proxyPayload(res.url).u, 'https://pixeldrain.dev/api/file/GG2MJSpy');
+  assert.equal(calls.length, 1);
+});
+
+test('resolveStremioItem resolves a HubCloud HTML chain through hubcloud.php to a workers.dev file', async () => {
+  const root = 'https://hubcloud.mov/drive/page-abc';
+  const hub = 'https://gamerxyt.com/hubcloud.php?id=abc';
+  const direct = 'https://files.jiomovies.workers.dev/dl/xyz?token=1';
+  const calls = installFetch((call) => {
+    if (call.url === root) {
+      return htmlResponse(`<html><body><a href="${hub}">Download HubCloud</a></body></html>`);
+    }
+    if (call.url === hub) {
+      return htmlResponse(
+        `<html><script>var u = "${direct.replaceAll('&', '&amp;')}";</script><a href="${direct}">Direct</a></html>`,
+      );
+    }
+    if (call.url === direct) return mediaResponse('video/x-matroska');
+    throw new Error(`unexpected fetch: ${call.url}`);
+  });
+
+  const res = await resolveStremioItem({
+    url: root,
+    headers: { Referer: 'https://hubcloud.mov/', 'User-Agent': 'Agent/1.0' },
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.kind, 'mkv');
+  const payload = proxyPayload(res.url);
+  assert.equal(payload.u, direct);
+  assert.equal(payload.h.Referer, 'https://hubcloud.mov/');
+  assert.equal(payload.h['User-Agent'], 'Agent/1.0');
+  assert.deepEqual(
+    calls.map((c) => c.url),
+    [root, hub, direct],
+  );
+  for (const call of calls) {
+    assert.equal(call.headers.Referer, 'https://hubcloud.mov/');
+    assert.equal(call.headers['User-Agent'], 'Agent/1.0');
+  }
+});
+
+test('resolveStremioItem prefers direct media links on a HubCloud page over intermediates', async () => {
+  const root = 'https://hubcloud.mov/drive/direct-first';
+  const direct = 'https://cdn.example/files/movie.mkv';
+  const calls = installFetch((call) => {
+    if (call.url === root) {
+      return htmlResponse(
+        `<a href="https://hubcloud.mov/hubcloud.php?id=never">hub</a><a href="${direct}">direct</a>`,
+      );
+    }
+    if (call.url === direct) return mediaResponse('video/x-matroska');
+    throw new Error(`unexpected fetch: ${call.url}`);
+  });
+  const res = await resolveStremioItem({ url: root });
+  assert.equal(res.ok, true);
+  assert.equal(res.kind, 'mkv');
+  assert.equal(proxyPayload(res.url).u, direct);
+  assert.deepEqual(
+    calls.map((c) => c.url),
+    [root, direct],
+  );
+});
+
+test('resolveStremioItem handles HubDrive dead ends and failing direct candidates', async () => {
+  const calls = installFetch((call) => {
+    if (call.url === 'https://hubdrive.xyz/file/login') {
+      return htmlResponse('<html><body>Please sign in</body></html>');
+    }
+    if (call.url === 'https://hubdrive.xyz/file/dead') {
+      return htmlResponse('<a href="https://cdn.example/gone.mkv">gone</a>');
+    }
+    if (call.url === 'https://cdn.example/gone.mkv') {
+      return new Response('missing', { status: 404, headers: { 'Content-Type': 'text/plain' } });
+    }
+    throw new Error(`unexpected fetch: ${call.url}`);
+  });
+
+  assert.deepEqual(await resolveStremioItem({ url: 'https://hubdrive.xyz/file/login' }), {
+    ok: false,
+    error: 'No playable media found at that link.',
+  });
+  assert.deepEqual(await resolveStremioItem({ url: 'https://hubdrive.xyz/file/dead' }), {
+    ok: false,
+    error: 'No playable media found at that link.',
+  });
+  assert.deepEqual(
+    calls.map((c) => c.url),
+    ['https://hubdrive.xyz/file/login', 'https://hubdrive.xyz/file/dead', 'https://cdn.example/gone.mkv'],
+  );
+});
+
+/* ------------------------------------------------------------------ */
+/* Bounds, SSRF guard and cancellation                                 */
+/* ------------------------------------------------------------------ */
+
+test('resolveStremioItem bounds direct candidates to four per page', async () => {
+  const root = 'https://hubcloud.mov/drive/many-candidates';
+  const calls = installFetch((call) => {
+    if (call.url === root) {
+      const links = Array.from({ length: 5 }, (_, i) => `<a href="https://cdn.example/c${i}.mp4">c${i}</a>`).join('');
+      return htmlResponse(`<html>${links}</html>`);
+    }
+    if (call.url === 'https://cdn.example/c4.mp4') return mediaResponse('video/mp4');
+    return new Response('forbidden', { status: 403, headers: { 'Content-Type': 'text/plain' } });
+  });
+  assert.deepEqual(await resolveStremioItem({ url: root }), {
+    ok: false,
+    error: 'No playable media found at that link.',
+  });
+  assert.equal(calls.length, 5);
+  assert.ok(!calls.some((c) => c.url === 'https://cdn.example/c4.mp4'));
+});
+
+test('resolveStremioItem bounds intermediate hub hops to two per page', async () => {
+  const root = 'https://hubcloud.mov/drive/many-hops';
+  const calls = installFetch((call) => {
+    if (call.url === root) {
+      return htmlResponse(
+        [
+          '<a href="/hubcloud.php?id=1">1</a>',
+          '<a href="/hubcloud.php?id=2">2</a>',
+          '<a href="/hubcloud.php?id=3">3</a>',
+        ].join(''),
+      );
+    }
+    if (call.url === 'https://hubcloud.mov/hubcloud.php?id=3') {
+      return htmlResponse('<a href="https://cdn.example/third.mp4">third</a>');
+    }
+    return htmlResponse('<html>nothing here</html>');
+  });
+  assert.deepEqual(await resolveStremioItem({ url: root }), {
+    ok: false,
+    error: 'No playable media found at that link.',
+  });
+  assert.equal(calls.length, 3);
+  assert.ok(!calls.some((c) => c.url.includes('id=3')));
+});
+
+test('resolveStremioItem refuses private redirect targets without fetching them', async () => {
+  privateHosts.add('private-hop-1.example');
+  const calls = installFetch((call) => {
+    if (call.url === 'https://pengu.uk/play/private-dns') {
+      return redirectResponse('https://private-hop-1.example/secret.mp4', 302);
+    }
+    throw new Error(`unexpected fetch: ${call.url}`);
+  });
+  const viaDns = await resolveStremioItem({ url: 'https://pengu.uk/play/private-dns' });
+  assert.equal(viaDns.ok, false);
+  assert.match(viaDns.error, /private or loopback/i);
+  assert.deepEqual(
+    calls.map((c) => c.url),
+    ['https://pengu.uk/play/private-dns'],
+  );
+
+  const literalCalls = installFetch((call) => {
+    if (call.url === 'https://pengu.uk/play/private-literal') {
+      return redirectResponse('http://127.0.0.1/secret.mp4', 302);
+    }
+    throw new Error(`unexpected fetch: ${call.url}`);
+  });
+  const viaLiteral = await resolveStremioItem({ url: 'https://pengu.uk/play/private-literal' });
+  assert.equal(viaLiteral.ok, false);
+  assert.match(viaLiteral.error, /private or loopback/i);
+  assert.deepEqual(
+    literalCalls.map((c) => c.url),
+    ['https://pengu.uk/play/private-literal'],
+  );
+});
+
+test('resolveStremioItem stops after bounded redirect hops', async () => {
+  const calls = installFetch((call) => {
+    if (call.url === 'https://pengu.uk/play/loop') return redirectResponse('https://pengu.uk/play/loop-2', 302);
+    if (call.url === 'https://pengu.uk/play/loop-2') return redirectResponse('https://pengu.uk/play/loop', 302);
+    throw new Error(`unexpected fetch: ${call.url}`);
+  });
+  const res = await resolveStremioItem({ url: 'https://pengu.uk/play/loop' });
+  assert.equal(res.ok, false);
+  assert.match(res.error, /Too many upstream redirects/i);
+  assert.equal(calls.length, 6);
+});
+
+test('resolveStremioItem reports cancellation for pre-aborted and in-flight requests', async () => {
+  const pre = installFetch((call) => {
+    throw new Error(`unexpected fetch: ${call.url}`);
+  });
+  const preController = new AbortController();
+  preController.abort();
+  assert.deepEqual(await resolveStremioItem({ url: 'https://pengu.uk/play/cancel-pre' }, { signal: preController.signal }), {
+    ok: false,
+    error: 'Cancelled.',
+  });
+  assert.equal(pre.length, 0);
+
+  const liveController = new AbortController();
+  const liveCalls = [];
+  globalThis.fetch = (url, init = {}) => {
+    liveCalls.push({ url: String(url) });
+    return new Promise((_resolve, reject) => {
+      const onAbort = () => reject(init.signal?.reason || new Error('client aborted'));
+      if (init.signal?.aborted) onAbort();
+      else init.signal?.addEventListener('abort', onAbort, { once: true });
+      queueMicrotask(() => liveController.abort());
+    });
+  };
+  const started = Date.now();
+  const res = await resolveStremioItem(
+    { url: 'https://pengu.uk/play/cancel-live' },
+    { signal: liveController.signal },
+  );
+  assert.equal(res.ok, false);
+  assert.equal(res.error, 'Cancelled.');
+  assert.equal(liveCalls.length, 1);
+  assert.ok(Date.now() - started < 500, 'abort rejects promptly');
+});
+
+/* ------------------------------------------------------------------ */
+/* Batch resolution                                                    */
+/* ------------------------------------------------------------------ */
+
+test('resolveStremioItems keeps item order and isolates per-item failures', async () => {
+  const redirectTarget = 'https://batch-cdn.example/film.mkv';
+  const calls = installFetch((call) => {
+    if (call.url === 'https://pengu.uk/play/batch-ok') return redirectResponse(redirectTarget, 302);
+    if (call.url === redirectTarget) return mediaResponse('application/x-matroska');
+    if (call.url === 'https://hubdrive.xyz/file/batch-empty') {
+      return htmlResponse('<html><body>login required</body></html>');
+    }
+    throw new Error(`unexpected fetch: ${call.url}`);
+  });
+
+  const results = await resolveStremioItems([
+    { url: 'https://93.184.216.34/direct.mkv' },
+    { url: 'https://93.184.216.34/direct.m3u8' },
+    null,
+    { url: 'https://pengu.uk/play/batch-ok' },
+    { url: 'https://hubdrive.xyz/file/batch-empty' },
+    { url: 'https://93.184.216.34/stream.avi' },
+  ]);
+  assert.equal(results.length, 6);
+  assert.equal(results[0].ok, true);
+  assert.equal(results[0].kind, 'mkv');
+  assert.equal(proxyPayload(results[0].url).u, 'https://93.184.216.34/direct.mkv');
+  assert.equal(results[1].ok, true);
+  assert.equal(results[1].kind, 'hls');
+  assert.deepEqual(results[2], { ok: false, error: 'Invalid stream link.' });
+  assert.equal(results[3].ok, true);
+  assert.equal(results[3].kind, 'mkv');
+  assert.equal(proxyPayload(results[3].url).u, redirectTarget);
+  assert.deepEqual(results[4], { ok: false, error: 'No playable media found at that link.' });
+  assert.deepEqual(results[5], { ok: false, error: 'Unsupported stream link.' });
+
+  assert.deepEqual(
+    calls.map((c) => c.url).sort(),
+    ['https://hubdrive.xyz/file/batch-empty', 'https://pengu.uk/play/batch-ok', redirectTarget].sort(),
+  );
+  assert.deepEqual(await resolveStremioItems('not-an-array'), []);
+  assert.equal(STREMIO_PROXY_MAX_ITEMS, 20);
+});
+
+test('resolveStremioItems caps concurrent resolutions', async () => {
+  let active = 0;
+  let maxActive = 0;
+  installFetch(async (call) => {
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    active -= 1;
+    if (call.url.startsWith('https://pengu.uk/play/conc-')) return mediaResponse('video/mp4');
+    throw new Error(`unexpected fetch: ${call.url}`);
+  });
+
+  const items = Array.from({ length: 7 }, (_, i) => ({ url: `https://pengu.uk/play/conc-${i}` }));
+  const results = await resolveStremioItems(items);
+  assert.equal(results.length, 7);
+  for (const result of results) {
+    assert.equal(result.ok, true);
+    assert.equal(result.kind, 'mp4');
+  }
+  assert.equal(maxActive, STREMIO_RESOLVE_CONCURRENCY);
+  assert.equal(STREMIO_RESOLVE_CONCURRENCY, 4);
+});

@@ -30,6 +30,7 @@ import {
 import {
   activeStremioAddons,
   anySignal,
+  enrichStremioSources,
   fetchCatalogPage,
   fetchStreamsFromAddon,
   normalizeStremioTimeout,
@@ -1320,7 +1321,8 @@ export function watchView(el, ctx, params = {}) {
     const stremioStatus = new Map(); // addon.url → { addon, state, count, error, timeoutSec }
     const stremioStarted = new Set(); // addon.url already requested on this view
     const stremioBatches = new Map(); // addon.url → { controller, timer }
-    const stremioSeenUrls = new Set(sources.map((s) => s.url).filter(Boolean));
+    const stremioSourceKey = (src) => src?.resolvedFrom || src?.url || '';
+    const stremioSeenUrls = new Set(sources.map(stremioSourceKey).filter(Boolean));
 
     /* ------------------------------ prev / next episode ------------------------------ */
 
@@ -1562,7 +1564,7 @@ export function watchView(el, ctx, params = {}) {
           ? 'Direct sources passed the playability check; embeds load in your browser. Captcha checks can be solved in-frame or in a new tab. Favorites load first.'
           : 'Embeds load in your browser from third-party providers. Captcha checks can be solved in-frame or in a new tab. Favorites load first.';
       } else if (hasStremio) {
-        text = 'Direct sources and browser-fetched Stremio links passed the playability check. Favorites load first.';
+        text = 'Direct sources and browser-fetched Stremio links are prepared for playback. Favorites load first.';
       } else {
         text = 'Every direct source passed the browser-playability check. Favorites load first.';
       }
@@ -1781,7 +1783,7 @@ export function watchView(el, ctx, params = {}) {
         const total = stremioPlan ? stremioPlan.addons.length : pending.length;
         const wait = Math.max(...pending.map((e) => e.timeoutSec));
         pendingRefs.title.textContent = 'Searching Stremio addons…';
-        pendingRefs.text.textContent = `Checking ${total} addon${total === 1 ? '' : 's'} for a browser-playable HLS, MP4 or WebM link. Waiting up to ${wait}s.`;
+        pendingRefs.text.textContent = `Checking ${total} addon${total === 1 ? '' : 's'} for playable HLS, MP4, WebM or MKV links. Waiting up to ${wait}s.`;
         pendingRefs.mark.classList.remove('is-done');
         pendingRefs.mark.replaceChildren(icon('refresh', 30));
         return;
@@ -1790,10 +1792,10 @@ export function watchView(el, ctx, params = {}) {
       const failed = entries.filter((e) => e.state === 'error' || e.state === 'timeout');
       let detail =
         entries.length && entries.every((e) => e.state === 'empty')
-          ? 'The Stremio addons answered, but none listed a browser-playable HLS, MP4 or WebM link for this title.'
+          ? 'The Stremio addons answered, but none offered a playable HLS, MP4, WebM or MKV link for this title.'
           : failed.length
-            ? 'The Stremio addons were checked, but none returned a browser-playable HLS, MP4 or WebM link. Per-addon details are listed under Sources.'
-            : 'No Stremio addon returned a browser-playable HLS, MP4 or WebM link for this title.';
+            ? 'The Stremio addons were checked, but none returned a playable HLS, MP4, WebM or MKV link. Per-addon details are listed under Sources.'
+            : 'No Stremio addon returned a playable HLS, MP4, WebM or MKV link for this title.';
       if (sourcesError) detail = `${sourcesError.message || 'The source resolver did not answer.'} ${detail}`;
       pendingRefs.text.textContent = detail;
       pendingRefs.mark.classList.add('is-done');
@@ -1804,12 +1806,13 @@ export function watchView(el, ctx, params = {}) {
       const accepted = [];
       for (const src of Array.isArray(fresh) ? fresh : []) {
         if (!src || !src.url) continue;
-        if (stremioSeenUrls.has(src.url)) continue;
-        if (sources.some((s) => s.id === src.id || s.url === src.url)) continue;
-        stremioSeenUrls.add(src.url);
+        const key = stremioSourceKey(src);
+        if (stremioSeenUrls.has(key)) continue;
+        if (sources.some((s) => s.id === src.id || stremioSourceKey(s) === key || s.url === src.url)) continue;
+        stremioSeenUrls.add(key);
         accepted.push(src);
       }
-      if (!accepted.length) return;
+      if (!accepted.length) return 0;
       for (const src of accepted) sources.push(src);
       rebuildSourceOptions();
       if (player) {
@@ -1818,6 +1821,7 @@ export function watchView(el, ctx, params = {}) {
       } else {
         ensurePlayer();
       }
+      return accepted.length;
     }
 
     function startStremioFor(plan) {
@@ -1838,23 +1842,43 @@ export function watchView(el, ctx, params = {}) {
         }, timeoutSec * 1000);
         stremioBatches.set(key, { controller, timer });
         (async () => {
-          const res = await fetchStreamsFromAddon(addon, {
-            type: plan.type,
-            id: plan.id,
-            signal: controller.signal,
-            // Copy so the addon's own dedupe doesn't consume entries before the shared set sees them.
-            seenUrls: new Set(stremioSeenUrls),
-          });
-          clearTimeout(timer);
-          const batch = stremioBatches.get(key);
-          if (batch && batch.controller === controller) stremioBatches.delete(key);
+          let res;
+          try {
+            res = await fetchStreamsFromAddon(addon, {
+              type: plan.type,
+              id: plan.id,
+              signal: controller.signal,
+              // Copy so the addon's own dedupe doesn't consume entries before the shared set sees them.
+              seenUrls: new Set(stremioSeenUrls),
+            });
+            if (res.ok && Array.isArray(res.sources) && res.sources.length) {
+              // Keep the per-addon timer running until proxy signing / page resolution completes.
+              const prepared = await enrichStremioSources(res.sources, { signal: controller.signal });
+              if (!prepared.ok) {
+                res = {
+                  ok: false,
+                  aborted: prepared.aborted === true,
+                  code: prepared.code,
+                  error: prepared.error,
+                };
+              } else {
+                res = { ...res, sources: prepared.sources };
+              }
+            }
+          } catch (err) {
+            res = { ok: false, error: 'Could not prepare the addon streams.', code: 'error', aborted: false };
+          } finally {
+            clearTimeout(timer);
+            const batch = stremioBatches.get(key);
+            if (batch && batch.controller === controller) stremioBatches.delete(key);
+          }
           if (disposed) return;
           const entry = stremioStatus.get(key);
           if (!entry || entry.addon !== addon) return;
           if (res.ok) {
-            entry.count = Array.isArray(res.sources) ? res.sources.length : 0;
-            entry.state = entry.count ? 'ok' : 'empty';
-            if (entry.count) applyStremioSources(res.sources);
+            const accepted = applyStremioSources(res.sources);
+            entry.count = accepted;
+            entry.state = accepted ? 'ok' : 'empty';
           } else if (
             (controller.signal.aborted && controller.signal.reason === 'stremio-timeout') ||
             res.code === 'timeout'
@@ -1899,7 +1923,8 @@ export function watchView(el, ctx, params = {}) {
         const src = sources[i];
         if (src?.origin !== 'stremio' || activeProviderIds.has(src.providerId)) continue;
         sources.splice(i, 1);
-        if (src.url) stremioSeenUrls.delete(src.url);
+        const key = stremioSourceKey(src);
+        if (key) stremioSeenUrls.delete(key);
         pruned += 1;
       }
       if (pruned) {

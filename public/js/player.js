@@ -1,8 +1,12 @@
 import { h, icon, fmtTime, toast } from './ui.js';
 import { loadPrefs } from './prefs.js';
 
+const STALL_FAIL_MS = 20000;
+const STALL_TICK_MS = 2000;
+const HLS_NETWORK_ERROR_LIMIT = 4;
+
 /**
- * Custom video player: MP4/WebM through <video>, HLS through hls.js (or native HLS),
+ * Custom video player: MP4/WebM/MKV through <video>, HLS through hls.js (or native HLS),
  * optional embed iframes, automatic failover across sources, resume, progress reports,
  * keyboard shortcuts, Picture-in-Picture, fullscreen and OS media controls (MediaSession).
  */
@@ -33,6 +37,10 @@ export function createPlayer({
   let hlsStarted = false;
   let hlsNetworkRetries = 0;
   let hlsMediaRetries = 0;
+  let hlsNetworkErrors = 0;
+  let stallCheckTimer = null;
+  let stallLastProgressAt = 0;
+  let stallLastTime = 0;
   let autoplayTried = false;
   let resumePoint = Number(startAt) || 0;
   let loadResume = resumePoint;
@@ -633,6 +641,53 @@ export function createPlayer({
 
   /* ------------------------------ source loading ------------------------------ */
 
+  function playbackTime() {
+    return Number.isFinite(video.currentTime) ? video.currentTime : 0;
+  }
+
+  function noteStallProgress() {
+    if (destroyed) return;
+    stallLastProgressAt = Date.now();
+    stallLastTime = playbackTime();
+  }
+
+  function resetStallClock() {
+    stallLastProgressAt = Date.now();
+    stallLastTime = playbackTime();
+  }
+
+  function stallWatchActive() {
+    if (destroyed || mode !== 'video' || !currentSource || currentSource.mode === 'embed') return false;
+    if (video.ended || root.classList.contains('is-ended') || root.classList.contains('is-failed')) return false;
+    const state = root.dataset.state;
+    if (state === 'playing') return !video.paused;
+    if (state === 'loading') {
+      // Keep counting while metadata loads or a play() attempt is pending; stop once canplay
+      // has arrived and autoplay was blocked waiting for the viewer's big-play click.
+      if (!video.paused) return true;
+      return !autoplayTried || !loading.classList.contains('hidden');
+    }
+    return false;
+  }
+
+  function checkStallWatchdog() {
+    if (destroyed) return;
+    if (!stallWatchActive()) {
+      resetStallClock();
+      return;
+    }
+    const t = playbackTime();
+    if (Math.abs(t - stallLastTime) > 0.05) {
+      stallLastTime = t;
+      stallLastProgressAt = Date.now();
+      return;
+    }
+    if (Date.now() - stallLastProgressAt >= STALL_FAIL_MS) {
+      stallLastProgressAt = Date.now();
+      failCurrent('stream stalled');
+    }
+  }
+
   function teardownMedia({ keepResume = true, blankEmbed = true } = {}) {
     if (keepResume) captureResumePoint();
     clearTimeout(idleTimer);
@@ -679,9 +734,11 @@ export function createPlayer({
     autoplayTried = false;
     hlsNetworkRetries = 0;
     hlsMediaRetries = 0;
+    hlsNetworkErrors = 0;
     loadResume = resumePoint;
     loadSeekDone = false;
     sentFinal = false;
+    resetStallClock();
   }
 
   function failCurrent(reason) {
@@ -851,12 +908,29 @@ export function createPlayer({
         hls = instance;
         instance.on(Hls.Events.MANIFEST_PARSED, () => {
           if (hls !== instance || destroyed) return;
+          noteStallProgress();
           applySubtitlePreference(instance);
           setLoading(false);
           tryAutoplay();
         });
+        instance.on(Hls.Events.FRAG_LOADED, () => {
+          if (hls !== instance || destroyed) return;
+          hlsNetworkErrors = 0;
+          noteStallProgress();
+        });
         instance.on(Hls.Events.ERROR, (_evt, data) => {
-          if (hls !== instance || destroyed || !data?.fatal) return;
+          if (hls !== instance || destroyed || !data) return;
+          if (!data.fatal) {
+            // Non-fatal network errors can repeat forever while hls.js retries; cut over to the
+            // next source once the burst outlasts a couple of retry cycles without a loaded fragment.
+            if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+              hlsNetworkErrors += 1;
+              if (hlsNetworkErrors >= HLS_NETWORK_ERROR_LIMIT) {
+                failCurrent(data.details || 'HLS network errors');
+              }
+            }
+            return;
+          }
           if (data.type === Hls.ErrorTypes.NETWORK_ERROR && hlsNetworkRetries < 1) {
             hlsNetworkRetries += 1;
             instance.startLoad();
@@ -942,9 +1016,19 @@ export function createPlayer({
   video.addEventListener(
     'loadedmetadata',
     () => {
+      noteStallProgress();
       applyResumeIfNeeded();
       updateProgressUi();
       syncMediaPosition(true);
+    },
+    sig,
+  );
+
+  video.addEventListener(
+    'loadeddata',
+    () => {
+      noteStallProgress();
+      updateProgressUi();
     },
     sig,
   );
@@ -963,6 +1047,7 @@ export function createPlayer({
     'canplay',
     () => {
       if (mode !== 'video') return;
+      noteStallProgress();
       setLoading(false);
       updateProgressUi();
       tryAutoplay();
@@ -973,6 +1058,7 @@ export function createPlayer({
   video.addEventListener(
     'playing',
     () => {
+      noteStallProgress();
       setLoading(false);
       showBigPlay(false);
       root.dataset.state = 'playing';
@@ -996,6 +1082,7 @@ export function createPlayer({
     'play',
     () => {
       root.classList.add('is-playing');
+      root.dataset.state = 'playing';
       showBigPlay(false);
       updatePlayButton();
       showControls();
@@ -1045,6 +1132,7 @@ export function createPlayer({
   video.addEventListener(
     'seeked',
     () => {
+      noteStallProgress();
       updateProgressUi();
       syncMediaPosition(true);
     },
@@ -1337,6 +1425,7 @@ export function createPlayer({
       ? startIndex
       : Math.max(0, sources.findIndex((s) => s.mode === 'direct'));
   loadSource(preferredStart);
+  stallCheckTimer = setInterval(checkStallWatchdog, STALL_TICK_MS);
 
   return {
     selectSource,
@@ -1490,6 +1579,9 @@ export function createPlayer({
       clearTimeout(clickTimer);
       clickTimer = null;
       clearInterval(countdownTimer);
+      clearInterval(stallCheckTimer);
+      stallCheckTimer = null;
+      hlsNetworkErrors = 0;
       ac.abort();
       if (hls) {
         try {

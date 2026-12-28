@@ -365,7 +365,7 @@ function rejectLiteralPrivateHost(hostname) {
   return h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal');
 }
 
-function rewriteNestedUri(ref, baseUrl, providerHeaders) {
+function rewriteNestedUri(ref, baseUrl, providerHeaders, { crossHost = false } = {}) {
   if (!ref || /^(data|blob|skd):/i.test(ref)) return null;
   let abs;
   try {
@@ -376,12 +376,18 @@ function rewriteNestedUri(ref, baseUrl, providerHeaders) {
   if (abs.protocol !== 'http:' && abs.protocol !== 'https:') return null;
   if (abs.username || abs.password) return null;
   if (rejectLiteralPrivateHost(abs.hostname)) return null;
-  if (!nestedHostAllowed(abs.hostname, new URL(baseUrl).hostname)) return null;
-  return `/api/proxy?t=${signProxyToken(abs.href, providerHeaders)}`;
+  if (!crossHost && !nestedHostAllowed(abs.hostname, new URL(baseUrl).hostname)) return null;
+  const token = signProxyToken(abs.href, providerHeaders, config.proxyTokenTtlMs, { crossHost });
+  return `/api/proxy?t=${token}`;
 }
 
-/** Rewrites every URI in an HLS playlist (variant streams, segments, keys, maps) to signed proxy URLs. */
-export function rewriteManifest(text, baseUrl, providerHeaders = {}) {
+/**
+ * Rewrites every URI in an HLS playlist (variant streams, segments, keys, maps) to signed proxy URLs.
+ * `options.crossHost` allows public off-site URIs and propagates the capability to nested tokens;
+ * the SSRF guard still runs for every fetch.
+ */
+export function rewriteManifest(text, baseUrl, providerHeaders = {}, options = {}) {
+  const crossHost = options?.crossHost === true;
   const lines = text.split(/\r?\n/);
   const out = [];
   for (const line of lines) {
@@ -393,12 +399,12 @@ export function rewriteManifest(text, baseUrl, providerHeaders = {}) {
     if (trimmed.startsWith('#')) {
       out.push(
         line.replace(/URI="([^"]+)"/g, (whole, uri) => {
-          const next = rewriteNestedUri(uri, baseUrl, providerHeaders);
+          const next = rewriteNestedUri(uri, baseUrl, providerHeaders, { crossHost });
           return next ? `URI="${next}"` : whole;
         }),
       );
     } else {
-      out.push(rewriteNestedUri(trimmed, baseUrl, providerHeaders) || trimmed);
+      out.push(rewriteNestedUri(trimmed, baseUrl, providerHeaders, { crossHost }) || trimmed);
     }
   }
   return out.join('\n');
@@ -410,7 +416,7 @@ export function rewriteManifest(text, baseUrl, providerHeaders = {}) {
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
-async function fetchUpstream(startUrl, { method, range, providerHeaders, clientSignal }) {
+export async function fetchUpstream(startUrl, { method, range, providerHeaders, clientSignal }) {
   let current = startUrl;
   const maxHops = 5;
 
@@ -476,6 +482,7 @@ function guessContentType(pathname) {
   const ext = (pathname.match(/\.[a-z0-9]+$/i) || [''])[0].toLowerCase();
   if (ext === '.mp4' || ext === '.m4v') return 'video/mp4';
   if (ext === '.webm') return 'video/webm';
+  if (ext === '.mkv') return 'video/x-matroska';
   if (ext === '.mov') return 'video/quicktime';
   if (ext === '.m3u8') return 'application/vnd.apple.mpegurl';
   if (ext === '.ts') return 'video/mp2t';
@@ -571,7 +578,7 @@ export async function proxyHandler(req, res) {
       if (text.length > 4 * 1024 * 1024 || !text.trimStart().startsWith('#EXTM3U')) {
         return res.status(502).json({ error: { code: 'not_hls', message: 'Upstream did not return a valid HLS manifest.' } });
       }
-      const rewritten = rewriteManifest(text, finalUrl, payload.h);
+      const rewritten = rewriteManifest(text, finalUrl, payload.h, { crossHost: payload.x === true });
       res.status(200);
       res.set({
         'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',

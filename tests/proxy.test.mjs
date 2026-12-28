@@ -201,6 +201,12 @@ test('signed proxy tokens round-trip, sanitize headers and reject tampering or e
 
   const expired = signProxyToken(`https://${PUBLIC_IP}/movie.mp4`, {}, -1000);
   assert.equal(verifyProxyToken(expired), null);
+
+  // Only tokens explicitly marked crossHost may rewrite off-site nested manifest URIs.
+  assert.equal(payload.x, false);
+  const cross = verifyProxyToken(signProxyToken(`https://${PUBLIC_IP}/master.m3u8`, {}, 60_000, { crossHost: true }));
+  assert.equal(cross.x, true);
+  assert.equal(cross.u, `https://${PUBLIC_IP}/master.m3u8`);
 });
 
 /* ------------------------------------------------------------------ */
@@ -279,6 +285,40 @@ test('rewriteManifest signs same-site URIs and leaves private, cross-site and da
     'https://demo.unified-streaming.com/k8s/features/stable/video/tears-of-steel/tears-of-steel.ism/init.mp4',
     'https://demo.unified-streaming.com/k8s/features/stable/video/tears-of-steel/tears-of-steel.ism/video/1080/seg-00001.ts',
   ]);
+});
+
+test('rewriteManifest crossHost signs public off-site URIs, propagates the flag and keeps guards', () => {
+  const base = 'https://demo.unified-streaming.com/stream/master.m3u8';
+  const manifest = [
+    '#EXTM3U',
+    '#EXT-X-KEY:METHOD=AES-128,URI="https://keys.example.com/key.bin"',
+    '#EXTINF:4.0,',
+    'https://cdn.other.example/video/seg-1.ts',
+    '#EXTINF:4.0,',
+    'http://127.0.0.1/secret.ts',
+    '#EXTINF:4.0,',
+    'data:text/plain;base64,AAAA',
+    '#EXT-X-ENDLIST',
+  ].join('\n');
+
+  // Default tokens never rewrite off-site public URIs.
+  const strict = rewriteManifest(manifest, base).split('\n');
+  assert.equal(strict[1], '#EXT-X-KEY:METHOD=AES-128,URI="https://keys.example.com/key.bin"');
+  assert.equal(strict[3], 'https://cdn.other.example/video/seg-1.ts');
+
+  const out = rewriteManifest(manifest, base, { Referer: 'https://ref.example/' }, { crossHost: true }).split('\n');
+  const key = verifyProxyToken(tokenUrl(out[1]));
+  assert.equal(key.u, 'https://keys.example.com/key.bin');
+  assert.equal(key.x, true);
+  assert.equal(key.h.Referer, 'https://ref.example/');
+  const seg = verifyProxyToken(tokenUrl(out[3]));
+  assert.equal(seg.u, 'https://cdn.other.example/video/seg-1.ts');
+  assert.equal(seg.x, true);
+
+  // Private and non-http URIs remain untouched even with the capability.
+  assert.equal(out[5], 'http://127.0.0.1/secret.ts');
+  assert.equal(out[7], 'data:text/plain;base64,AAAA');
+  assert.equal(out.at(-1), '#EXT-X-ENDLIST');
 });
 
 /* ------------------------------------------------------------------ */
@@ -396,6 +436,36 @@ test('proxy infers video/mp4 from the path when upstream sends octet-stream and 
     assert.equal(calls.length, 1);
   } finally {
     globalThis.fetch = realFetch;
+  }
+});
+
+test('proxy types MKV streams from octet-stream paths and relays upstream matroska content types', async () => {
+  const calls = stubUpstream(({ url }) => {
+    if (url.endsWith('/movie.mkv')) {
+      return new Response(bytes(1, 2, 3), {
+        status: 200,
+        headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': '3' },
+      });
+    }
+    return new Response(bytes(4, 5, 6), {
+      status: 200,
+      headers: { 'Content-Type': 'video/x-matroska; codecs="avc1"', 'Content-Length': '3' },
+    });
+  });
+  try {
+    const inferred = await requestProxy(signProxyToken(`http://${PUBLIC_IP}/movie.mkv`));
+    assert.equal(inferred.status, 200);
+    assert.equal(inferred.headers.get('content-type'), 'video/x-matroska');
+    assert.deepEqual([...inferred.buf], [1, 2, 3]);
+
+    const relayed = await requestProxy(signProxyToken(`http://${PUBLIC_IP}/download?id=42`));
+    assert.equal(relayed.status, 200);
+    assert.equal(relayed.headers.get('content-type'), 'video/x-matroska');
+    assert.deepEqual([...relayed.buf], [4, 5, 6]);
+    assert.equal(calls.length, 2);
+  } finally {
+    globalThis.fetch = realFetch;
+    clearProxyCache();
   }
 });
 

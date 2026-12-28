@@ -4,6 +4,7 @@ import * as catalog from '../catalog.js';
 import { listPublicProviders, resolveSources } from '../providers.js';
 import { annotateEmbedSources } from '../waf.js';
 import { proxyHandler } from '../proxy.js';
+import { resolveStremioItems, STREMIO_PROXY_MAX_ITEMS } from '../stremio-media.js';
 import { ApiError, toInt } from '../util.js';
 import { clientId } from '../auth.js';
 import { posterSvg, backdropSvg } from '../art.js';
@@ -47,6 +48,30 @@ api.post('/stremio/resolve', async (req, res) => {
     throw new ApiError(400, 'bad_request', 'Provide imdbId or tmdbId.');
   }
   res.json(await catalog.resolveStremioTitle({ type, imdbId, tmdbId }));
+});
+
+// Prepares browser-fetched Stremio stream links: signs direct media into /api/proxy tokens and
+// resolves known redirect/file pages server-side through the same SSRF guard as the proxy.
+api.post('/stremio/proxy', async (req, res) => {
+  const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+  if (
+    !Array.isArray(body.items) ||
+    body.items.length < 1 ||
+    body.items.length > STREMIO_PROXY_MAX_ITEMS
+  ) {
+    throw new ApiError(
+      400,
+      'bad_request',
+      `items must be an array of 1 to ${STREMIO_PROXY_MAX_ITEMS} stream links.`,
+    );
+  }
+  const controller = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) controller.abort();
+  });
+  const results = await resolveStremioItems(body.items, { signal: controller.signal });
+  if (res.writableEnded || res.destroyed) return;
+  res.json({ results });
 });
 
 // Generated poster/backdrop art for titles without an image, and for the bundled demo catalog.

@@ -32,9 +32,14 @@ function hmac(data) {
   return crypto.createHmac('sha256', config.secret).update(data).digest('base64url');
 }
 
-/** Signs an upstream stream URL (+ optional provider headers) into a short-lived proxy token. */
-export function signProxyToken(url, headers = {}, ttlMs = config.proxyTokenTtlMs) {
+/**
+ * Signs an upstream stream URL (+ optional provider headers) into a short-lived proxy token.
+ * `options.crossHost` marks a token allowed to rewrite nested HLS URIs hosted off-site
+ * (used for browser-fetched Stremio streams whose manifests reference external CDNs).
+ */
+export function signProxyToken(url, headers = {}, ttlMs = config.proxyTokenTtlMs, options = {}) {
   const payload = { u: url, h: sanitizeUpstreamHeaders(headers), exp: Date.now() + ttlMs };
+  if (options && options.crossHost === true) payload.x = 1;
   const body = b64url(JSON.stringify(payload));
   return `${body}.${hmac(body)}`;
 }
@@ -55,7 +60,7 @@ export function verifyProxyToken(token) {
   }
   if (!payload || typeof payload.u !== 'string' || typeof payload.exp !== 'number') return null;
   if (payload.exp < Date.now()) return null;
-  return { u: payload.u, h: sanitizeUpstreamHeaders(payload.h), exp: payload.exp };
+  return { u: payload.u, h: sanitizeUpstreamHeaders(payload.h), exp: payload.exp, x: payload.x === 1 };
 }
 
 export function parseCookies(req) {

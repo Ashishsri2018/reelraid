@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  STREMIO_ENRICH_BATCH_SIZE,
   STREMIO_MAX_ADDONS,
   STREMIO_MAX_CATALOGS_PER_ADDON,
   STREMIO_MAX_CATALOG_ITEMS,
@@ -18,9 +19,11 @@ import {
   catalogMeta,
   catalogUrl,
   classifyMediaUrl,
+  classifyResolvableUrl,
   cleanStoredAddons,
   cleanText,
   detectQuality,
+  enrichStremioSources,
   extractPlayableSources,
   fetchCatalogPage,
   fetchManifest,
@@ -31,6 +34,7 @@ import {
   normalizeStremioTimeout,
   planStremioStreams,
   readJsonCapped,
+  sanitizeStreamHeaders,
   selectStremioCatalogs,
   sourceFromStream,
   stremioProviderId,
@@ -402,7 +406,7 @@ test('stream and catalog URLs keep readable colons and encode path segments', ()
 /* Playable filtering and source conversion                            */
 /* ------------------------------------------------------------------ */
 
-test('classifyMediaUrl accepts only browser-playable HTTPS HLS/MP4/WebM and rejects the rest', () => {
+test('classifyMediaUrl accepts browser-playable HTTPS HLS/MP4/WebM/MKV and rejects the rest', () => {
   assert.deepEqual(classifyMediaUrl('https://cdn.example/movie.mp4?token=1'), {
     url: 'https://cdn.example/movie.mp4?token=1',
     kind: 'mp4',
@@ -410,6 +414,10 @@ test('classifyMediaUrl accepts only browser-playable HTTPS HLS/MP4/WebM and reje
   assert.equal(classifyMediaUrl('https://cdn.example/master.m3u8#t=1').kind, 'hls');
   assert.equal(classifyMediaUrl('https://cdn.example/movie.m4v').kind, 'mp4');
   assert.equal(classifyMediaUrl('https://cdn.example/clip.WEBM').kind, 'webm');
+  assert.deepEqual(classifyMediaUrl('https://cdn.example/movie.MKV?sig=1'), {
+    url: 'https://cdn.example/movie.MKV?sig=1',
+    kind: 'mkv',
+  });
   assert.equal(classifyMediaUrl('https://cdn.example/proxy/manifest?token=abc').kind, 'hls');
   assert.equal(classifyMediaUrl('https://cdn.example/manifest').kind, 'hls');
   assert.equal(classifyMediaUrl('https://cdn.example/master').kind, 'hls');
@@ -418,7 +426,6 @@ test('classifyMediaUrl accepts only browser-playable HTTPS HLS/MP4/WebM and reje
   assert.equal(classifyMediaUrl('http://localhost:8080/dev.mp4').kind, 'mp4');
 
   for (const bad of [
-    'https://cdn.example/movie.mkv',
     'https://cdn.example/movie.mpd',
     'https://cdn.example/file.avi',
     'https://cdn.example/stream/abc123',
@@ -435,6 +442,62 @@ test('classifyMediaUrl accepts only browser-playable HTTPS HLS/MP4/WebM and reje
   }
 });
 
+test('classifyResolvableUrl recognizes known redirect and file pages only', () => {
+  assert.deepEqual(classifyResolvableUrl('https://pengu.uk/play/abc123?x=1'), {
+    url: 'https://pengu.uk/play/abc123?x=1',
+    resolver: 'pengu',
+  });
+  assert.equal(classifyResolvableUrl('https://cdn.pengu.uk/play/abc123').resolver, 'pengu');
+  assert.deepEqual(classifyResolvableUrl('https://pixeldrain.dev/api/file/GG2MJSpy'), {
+    url: 'https://pixeldrain.dev/api/file/GG2MJSpy',
+    resolver: 'pixeldrain',
+  });
+  assert.equal(classifyResolvableUrl('https://pixeldrain.com/api/file/abc123?download=1').resolver, 'pixeldrain');
+  assert.deepEqual(classifyResolvableUrl('https://hubcloud.mov/drive/abc123'), {
+    url: 'https://hubcloud.mov/drive/abc123',
+    resolver: 'hubcloud',
+  });
+  assert.equal(classifyResolvableUrl('https://hubdrive.xyz/file/xyz').resolver, 'hubdrive');
+
+  for (const bad of [
+    'https://pengu.uk/watch/abc123',
+    'https://pixeldrain.dev/file/abc123',
+    'https://hubcloud.mov/drive/admin',
+    'https://hubdrive.xyz/',
+    'https://hubcloud.evil.example/drive/abc',
+    'https://cdn.example/movie.mp4',
+    'http://pengu.uk/play/abc123',
+    'https://user:pass@pengu.uk/play/abc123',
+    '',
+    null,
+  ]) {
+    assert.equal(classifyResolvableUrl(bad), null, String(bad));
+  }
+});
+
+test('sanitizeStreamHeaders keeps only allowed proxy headers and strips control characters', () => {
+  assert.deepEqual(
+    sanitizeStreamHeaders({
+      referer: 'https://ref.example/\r\nX-Evil: 1',
+      'User-Agent': 'Agent/1.0',
+      origin: 'https://site.example',
+      'Accept-Language': 'en-US,en;q=0.9',
+      Cookie: 'secret=1',
+      Range: 'bytes=0-1',
+      Referer2: 'nope',
+    }),
+    {
+      Referer: 'https://ref.example/  X-Evil: 1',
+      'User-Agent': 'Agent/1.0',
+      Origin: 'https://site.example',
+      'Accept-Language': 'en-US,en;q=0.9',
+    },
+  );
+  assert.deepEqual(sanitizeStreamHeaders({ Referer: '  \n ', 'User-Agent': 42 }), {});
+  assert.deepEqual(sanitizeStreamHeaders(null), {});
+  assert.deepEqual(sanitizeStreamHeaders(['Referer']), {});
+});
+
 test('detectQuality maps resolutions and 4k/uhd labels, defaulting to Auto', () => {
   assert.equal(detectQuality('Movie 2160p HDR'), '2160p');
   assert.equal(detectQuality('1080p web'), '1080p');
@@ -446,13 +509,16 @@ test('detectQuality maps resolutions and 4k/uhd labels, defaulting to Auto', () 
   assert.equal(detectQuality(''), 'Auto');
 });
 
-test('sourceFromStream converts playable links and ignores torrents, external links and proxy headers', () => {
+test('sourceFromStream converts playable links, keeps proxy headers and marks pages for resolution', () => {
   const addon = streamAddon({ name: '  Example\u0007  Addon  ' });
   const stream = {
     name: 'Example 1080p',
     title: 'Example 1080p · HDRip',
     url: 'https://cdn.example/video/master.m3u8?t=1',
-    behaviorHints: { notWebReady: true, proxyHeaders: { request: { Referer: 'https://ref.example' } } },
+    behaviorHints: {
+      notWebReady: true,
+      proxyHeaders: { request: { Referer: 'https://ref.example', Cookie: 'secret=1' } },
+    },
   };
   const source = sourceFromStream(stream, addon);
   assert.equal(source.providerId, stremioProviderId(addon));
@@ -464,9 +530,34 @@ test('sourceFromStream converts playable links and ignores torrents, external li
   assert.deepEqual(source.subtitleLanguages, []);
   assert.equal(source.url, stream.url);
   assert.equal(source.origin, 'stremio');
+  assert.equal(source.needsResolve, false);
+  assert.equal(source.resolver, undefined);
+  assert.deepEqual(source.headers, { Referer: 'https://ref.example' });
   assert.equal(source.id, `stremio:${source.providerId.slice('stremio-'.length)}:${fnv1a(stream.url)}`);
   assert.match(source.label, /Example 1080p/);
   assert.ok(!source.label.includes('http'), 'http headers/hints must not leak into the label');
+
+  // Direct MKV links are accepted and keep an empty header bag when none were provided.
+  const mkv = sourceFromStream({ name: 'MKV 1080p', url: 'https://cdn.example/movie.mkv' }, addon);
+  assert.equal(mkv.kind, 'mkv');
+  assert.equal(mkv.needsResolve, false);
+  assert.deepEqual(mkv.headers, {});
+
+  // Known pages become resolver-marked sources instead of being discarded.
+  const page = sourceFromStream(
+    {
+      name: 'HubCloud 1080p',
+      url: 'https://hubcloud.mov/drive/abc123',
+      behaviorHints: { proxyHeaders: { request: { referer: 'https://hubcloud.mov/' } } },
+    },
+    addon,
+  );
+  assert.equal(page.kind, 'page');
+  assert.equal(page.needsResolve, true);
+  assert.equal(page.resolver, 'hubcloud');
+  assert.equal(page.url, 'https://hubcloud.mov/drive/abc123');
+  assert.deepEqual(page.headers, { Referer: 'https://hubcloud.mov/' });
+  assert.equal(page.id, `stremio:${page.providerId.slice('stremio-'.length)}:${fnv1a(page.url)}`);
 
   // Same URL yields a stable id; a different URL changes it.
   assert.equal(sourceFromStream(stream, addon).id, source.id);
@@ -480,7 +571,6 @@ test('sourceFromStream converts playable links and ignores torrents, external li
     { infoHash: 'abcdef', fileIdx: 0 },
     { externalUrl: 'https://other.example/watch' },
     { ytId: 'dQw4w9WgXcQ' },
-    { url: 'https://cdn.example/movie.mkv' },
     { url: 'https://cdn.example/manifest.mpd' },
     { url: 'http://cdn.example/movie.mp4' },
     { url: '' },
@@ -503,17 +593,28 @@ test('extractPlayableSources filters, deduplicates across seen URLs and enforces
       { name: 'One 1080p', url: 'https://cdn.example/one.m3u8' },
       { name: 'One dup', url: 'https://cdn.example/one.m3u8' },
       { name: 'Two 720p', url: 'https://cdn.example/two.mp4' },
+      { name: 'Page dup', url: 'https://pengu.uk/play/abc123' },
+      { name: 'Page', url: 'https://pengu.uk/play/abc123' },
     ],
   };
   const result = extractPlayableSources(payload, addon, { seenUrls: seen });
-  assert.equal(result.scanned, 6);
+  assert.equal(result.scanned, 8);
   assert.equal(result.rejected, 4);
   assert.equal(result.truncated, false);
   assert.deepEqual(
     result.sources.map((s) => s.url),
-    ['https://cdn.example/one.m3u8', 'https://cdn.example/two.mp4'],
+    [
+      'https://cdn.example/movie.mkv',
+      'https://cdn.example/one.m3u8',
+      'https://cdn.example/two.mp4',
+      'https://pengu.uk/play/abc123',
+    ],
   );
+  assert.equal(result.sources[0].kind, 'mkv');
+  assert.equal(result.sources[3].needsResolve, true);
+  assert.equal(result.sources[3].resolver, 'pengu');
   assert.ok(seen.has('https://cdn.example/one.m3u8'));
+  assert.ok(seen.has('https://pengu.uk/play/abc123'));
 
   const limited = extractPlayableSources(payload, addon, {
     seenUrls: new Set(['https://cdn.example/already.mp4']),
@@ -521,7 +622,7 @@ test('extractPlayableSources filters, deduplicates across seen URLs and enforces
     maxScan: 4,
   });
   assert.equal(limited.sources.length, 1);
-  assert.equal(limited.scanned, 4);
+  assert.equal(limited.scanned, 3);
   assert.equal(limited.truncated, true);
 
   // Default caps: 100 accepted per addon and 300 scanned per payload.
@@ -535,7 +636,7 @@ test('extractPlayableSources filters, deduplicates across seen URLs and enforces
 
   // Rejected links keep scanning until the 300-link scan cap trips.
   const unscannable = Array.from({ length: STREMIO_MAX_STREAM_SCAN + 10 }, () => ({
-    url: 'https://cdn.example/not-playable.mkv',
+    url: 'https://cdn.example/not-playable.mpd',
   }));
   const scanCapped = extractPlayableSources({ streams: unscannable }, addon, { seenUrls: new Set() });
   assert.equal(scanCapped.sources.length, 0);
@@ -720,6 +821,199 @@ test('fetchStreamsFromAddon distinguishes timeout aborts from cancellations', as
   assert.equal(cancelled.ok, false);
   assert.equal(cancelled.aborted, true);
   assert.equal(cancelled.code, 'aborted');
+});
+
+/* ------------------------------------------------------------------ */
+/* Link enrichment                                                     */
+/* ------------------------------------------------------------------ */
+
+test('enrichStremioSources validates proxy results and preserves source identity', async () => {
+  const calls = [];
+  const sources = [
+    {
+      id: 'a',
+      url: 'https://cdn.example/movie.mkv',
+      kind: 'mkv',
+      needsResolve: false,
+      headers: { referer: 'https://ref.example/\nX-Evil: 1', Cookie: 'drop-me' },
+      providerId: 'stremio-abc12345',
+    },
+    {
+      id: 'b',
+      url: 'https://pengu.uk/play/abc',
+      kind: 'page',
+      needsResolve: true,
+      resolver: 'pengu',
+      headers: {},
+      providerId: 'stremio-abc12345',
+    },
+    { id: 'c', url: 'https://cdn.example/dead.mp4', kind: 'mp4', needsResolve: false },
+    { id: 'd', url: 'https://cdn.example/evil.mp4', kind: 'mp4', needsResolve: false },
+    { id: 'e', url: 'https://cdn.example/nonproxy.mp4', kind: 'mp4', needsResolve: false },
+    { id: 'f', url: 'https://cdn.example/extraparam.mp4', kind: 'mp4', needsResolve: false },
+    { id: 'g', url: 'https://cdn.example/badkind.mp4', kind: 'mp4', needsResolve: false },
+    null,
+    { url: '' },
+  ];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, init, body: JSON.parse(init.body) });
+    return jsonResponse({
+      results: [
+        { ok: true, url: '/api/proxy?t=dG9rMQ.sig1', kind: 'mkv' },
+        { ok: true, url: '/api/proxy?t=dG9rMg.sig2', kind: 'hls' },
+        { ok: false, error: 'Upstream responded 403.' },
+        { ok: true, url: 'https://evil.example/api/proxy?t=dG9rMw.sig3', kind: 'mp4' },
+        { ok: true, url: '/api/other?t=dG9rNA.sig4', kind: 'mp4' },
+        { ok: true, url: '/api/proxy?t=dG9rNQ.sig5&extra=1', kind: 'mp4' },
+        { ok: true, url: '/api/proxy?t=dG9rNg.sig6', kind: 'exe' },
+      ],
+    });
+  };
+  const out = await enrichStremioSources(sources, { fetchImpl });
+  assert.equal(out.ok, true);
+  assert.equal(out.dropped, 7);
+  assert.equal(out.sources.length, 2);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, '/api/stremio/proxy');
+  assert.equal(calls[0].init.method, 'POST');
+  assert.equal(calls[0].init.credentials, 'same-origin');
+  assert.equal(calls[0].init.headers['Content-Type'], 'application/json');
+  assert.deepEqual(calls[0].body.items, [
+    {
+      url: 'https://cdn.example/movie.mkv',
+      resolve: false,
+      headers: { Referer: 'https://ref.example/ X-Evil: 1' },
+    },
+    { url: 'https://pengu.uk/play/abc', resolve: true },
+    { url: 'https://cdn.example/dead.mp4', resolve: false },
+    { url: 'https://cdn.example/evil.mp4', resolve: false },
+    { url: 'https://cdn.example/nonproxy.mp4', resolve: false },
+    { url: 'https://cdn.example/extraparam.mp4', resolve: false },
+    { url: 'https://cdn.example/badkind.mp4', resolve: false },
+  ]);
+
+  const first = out.sources[0];
+  assert.equal(first.id, 'a');
+  assert.equal(first.providerId, 'stremio-abc12345');
+  assert.equal(first.url, '/api/proxy?t=dG9rMQ.sig1');
+  assert.equal(first.kind, 'mkv');
+  assert.equal(first.needsResolve, false);
+  assert.equal(first.resolvedFrom, 'https://cdn.example/movie.mkv');
+  assert.deepEqual(first.headers, { referer: 'https://ref.example/\nX-Evil: 1', Cookie: 'drop-me' });
+
+  const second = out.sources[1];
+  assert.equal(second.id, 'b');
+  assert.equal(second.url, '/api/proxy?t=dG9rMg.sig2');
+  assert.equal(second.kind, 'hls');
+  assert.equal(second.needsResolve, false);
+  assert.equal(second.resolvedFrom, 'https://pengu.uk/play/abc');
+  assert.equal(sources[0].url, 'https://cdn.example/movie.mkv', 'input sources are not mutated');
+});
+
+test('enrichStremioSources batches at 20 in parallel and keeps order', async () => {
+  const count = STREMIO_ENRICH_BATCH_SIZE * 2 + 3;
+  const sources = Array.from({ length: count }, (_, i) => ({
+    id: `src-${i}`,
+    url: `https://cdn.example/movie-${i}.mp4`,
+    kind: 'mp4',
+    needsResolve: false,
+  }));
+  const batchSizes = [];
+  let started = 0;
+  let maxStarted = 0;
+  const out = await enrichStremioSources(sources, {
+    fetchImpl: async (_url, init) => {
+      started += 1;
+      maxStarted = Math.max(maxStarted, started);
+      const { items } = JSON.parse(init.body);
+      batchSizes.push(items.length);
+      await Promise.resolve();
+      return jsonResponse({
+        results: items.map((item) => ({
+          ok: true,
+          url: `/api/proxy?t=dG9r-${item.url.split('movie-')[1].split('.')[0]}.sig`,
+          kind: 'mp4',
+        })),
+      });
+    },
+  });
+  assert.equal(out.ok, true);
+  assert.equal(out.dropped, 0);
+  assert.deepEqual(batchSizes, [20, 20, 3]);
+  assert.equal(maxStarted, 3, 'batches are posted concurrently');
+  assert.equal(out.sources.length, count);
+  for (let i = 0; i < count; i++) {
+    assert.equal(out.sources[i].id, `src-${i}`);
+    assert.ok(out.sources[i].url.startsWith('/api/proxy?t=dG9r-'));
+    assert.equal(out.sources[i].resolvedFrom, `https://cdn.example/movie-${i}.mp4`);
+  }
+  assert.deepEqual(await enrichStremioSources([], { fetchImpl: async () => assert.fail('no fetch expected') }), {
+    ok: true,
+    sources: [],
+    dropped: 0,
+  });
+});
+
+test('enrichStremioSources reports HTTP, JSON, shape, network, timeout and cancel failures', async () => {
+  const sources = [
+    { id: 'a', url: 'https://cdn.example/movie.mp4', kind: 'mp4' },
+    { id: 'b', url: 'https://cdn.example/other.mp4', kind: 'mp4' },
+  ];
+
+  const http = await enrichStremioSources(sources, {
+    fetchImpl: async () => new Response('{"error":"down"}', { status: 503, headers: { 'Content-Type': 'application/json' } }),
+  });
+  assert.equal(http.ok, false);
+  assert.deepEqual(http.sources, []);
+  assert.equal(http.dropped, 2);
+  assert.equal(http.code, 'http');
+  assert.equal(http.aborted, false);
+  assert.match(http.error, /HTTP 503/);
+
+  const badJson = await enrichStremioSources(sources, {
+    fetchImpl: async () => new Response('not json', { status: 200 }),
+  });
+  assert.equal(badJson.ok, false);
+  assert.equal(badJson.code, 'bad_json');
+
+  const badShape = await enrichStremioSources(sources, {
+    fetchImpl: async () => jsonResponse({ results: [{ ok: true, url: '/api/proxy?t=one', kind: 'mp4' }] }),
+  });
+  assert.equal(badShape.ok, false);
+  assert.equal(badShape.code, 'bad_response');
+
+  const network = await enrichStremioSources(sources, {
+    fetchImpl: async () => {
+      throw new TypeError('Failed to fetch');
+    },
+  });
+  assert.equal(network.ok, false);
+  assert.equal(network.code, 'network');
+  assert.equal(network.aborted, false);
+
+  const timeoutController = new AbortController();
+  const timedOut = await enrichStremioSources(sources, {
+    signal: timeoutController.signal,
+    fetchImpl: (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+        queueMicrotask(() => timeoutController.abort('stremio-timeout'));
+      }),
+  });
+  assert.equal(timedOut.ok, false);
+  assert.equal(timedOut.code, 'timeout');
+  assert.equal(timedOut.aborted, false);
+
+  const cancelController = new AbortController();
+  cancelController.abort();
+  const cancelled = await enrichStremioSources(sources, {
+    signal: cancelController.signal,
+    fetchImpl: async () => assert.fail('already aborted'),
+  });
+  assert.equal(cancelled.ok, false);
+  assert.equal(cancelled.code, 'aborted');
+  assert.equal(cancelled.aborted, true);
+  assert.equal(cancelled.dropped, 2);
 });
 
 test('catalogMeta normalizes ids, years, posters and ratings for cards', () => {

@@ -742,6 +742,61 @@ test('Stremio resolve maps catalog ids to local titles and validates input', asy
   }
 });
 
+test('Stremio proxy route signs direct links and keeps per-item failures', async () => {
+  const s = new Session(srv.base);
+
+  for (const body of [
+    {},
+    { items: [] },
+    { items: 'nope' },
+    { items: null },
+    { items: Array.from({ length: 21 }, (_, i) => ({ url: `https://93.184.216.34/${i}.mp4` })) },
+  ]) {
+    const res = await s.post('/api/stremio/proxy', body);
+    assert.equal(res.status, 400);
+    assert.equal(res.json.error.code, 'bad_request');
+  }
+
+  const res = await s.post('/api/stremio/proxy', {
+    items: [
+      {
+        url: 'https://93.184.216.34/movie.mkv',
+        headers: { Referer: 'https://ref.example/\r\nX-Evil: 1', Cookie: 'drop', 'User-Agent': 'Agent/1.0' },
+      },
+      { url: 'https://93.184.216.34/master.m3u8', resolve: false },
+      { url: 'ftp://93.184.216.34/file.mp4' },
+      { url: 'https://93.184.216.34/stream.avi' },
+      { url: 'https://93.184.216.34/arch.mp4', resolve: false, headers: { Origin: 'https://site.example' } },
+    ],
+  });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.results.length, 5);
+
+  const [mkv, hls, badScheme, unsupported, mp4] = res.json.results;
+  assert.equal(mkv.ok, true);
+  assert.equal(mkv.kind, 'mkv');
+  const mkvPayload = decodeProxyToken(mkv.url);
+  assert.equal(mkvPayload.u, 'https://93.184.216.34/movie.mkv');
+  assert.equal(mkvPayload.x, 1);
+  assert.deepEqual(mkvPayload.h, { Referer: 'https://ref.example/  X-Evil: 1', 'User-Agent': 'Agent/1.0' });
+
+  assert.equal(hls.ok, true);
+  assert.equal(hls.kind, 'hls');
+  const hlsPayload = decodeProxyToken(hls.url);
+  assert.equal(hlsPayload.u, 'https://93.184.216.34/master.m3u8');
+  assert.equal(hlsPayload.x, 1);
+  assert.deepEqual(hlsPayload.h, {});
+
+  assert.deepEqual(badScheme, { ok: false, error: 'Invalid stream link.' });
+  assert.deepEqual(unsupported, { ok: false, error: 'Unsupported stream link.' });
+
+  assert.equal(mp4.ok, true);
+  assert.equal(mp4.kind, 'mp4');
+  const mp4Payload = decodeProxyToken(mp4.url);
+  assert.deepEqual(mp4Payload.h, { Origin: 'https://site.example' });
+  assert.equal(mp4Payload.x, 1);
+});
+
 test('proxy route is mounted on the public API and rejects unsigned requests', async () => {
   const s = new Session(srv.base);
   const res = await s.get('/api/proxy?t=unsigned');

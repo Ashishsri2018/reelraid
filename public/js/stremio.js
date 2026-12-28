@@ -20,12 +20,22 @@ export const STREMIO_CATALOG_BODY_LIMIT = 2 * 1024 * 1024;
 export const STREMIO_MANIFEST_BODY_LIMIT = 512 * 1024;
 export const STREMIO_CATALOG_TIMEOUT_MS = 15000;
 export const STREMIO_MANIFEST_TIMEOUT_MS = 15000;
+export const STREMIO_ENRICH_BATCH_SIZE = 20;
 
 const MEDIA_EXTENSIONS = new Map([
   ['.m3u8', 'hls'],
   ['.mp4', 'mp4'],
   ['.m4v', 'mp4'],
   ['.webm', 'webm'],
+  ['.mkv', 'mkv'],
+]);
+
+const MEDIA_KINDS = new Set(['hls', 'mp4', 'webm', 'mkv']);
+const UPSTREAM_HEADER_NAMES = new Map([
+  ['referer', 'Referer'],
+  ['user-agent', 'User-Agent'],
+  ['origin', 'Origin'],
+  ['accept-language', 'Accept-Language'],
 ]);
 
 // Stream URLs without an extension are only accepted when the path names a manifest
@@ -383,7 +393,7 @@ export function catalogUrl(base, type, catalogId) {
 
 /* ------------------------------ playable filtering ------------------------------ */
 
-/** Classifies a stream URL as browser-playable HLS/MP4/WebM, or null when unsupported. */
+/** Classifies a direct stream URL as browser-playable HLS/MP4/WebM/MKV, or null. */
 export function classifyMediaUrl(raw) {
   const url = parseAllowedUrl(typeof raw === 'string' ? raw : '', { allowLocalHttp: true });
   if (!url) return null;
@@ -396,6 +406,44 @@ export function classifyMediaUrl(raw) {
   }
   if (HLS_PATH_HINT.test(path)) return { url: url.href, kind: 'hls' };
   return null;
+}
+
+/**
+ * Recognizes known redirect/file pages that the server can resolve into direct media:
+ * PenguPlay `/play/<token>`, PixelDrain `/api/file/<id>`, HubCloud `/drive|file/...`,
+ * HubDrive `/file/...`.
+ */
+export function classifyResolvableUrl(raw) {
+  const url = parseAllowedUrl(typeof raw === 'string' ? raw : '', { allowLocalHttp: true });
+  if (!url) return null;
+  const host = url.hostname.toLowerCase();
+  const path = url.pathname;
+  if ((host === 'pengu.uk' || host.endsWith('.pengu.uk')) && /^\/play\/[^/]+/i.test(path)) {
+    return { url: url.href, resolver: 'pengu' };
+  }
+  if (/(^|\.)pixeldrain\.(?:dev|com)$/i.test(host) && /^\/api\/file\/[A-Za-z0-9]+/i.test(path)) {
+    return { url: url.href, resolver: 'pixeldrain' };
+  }
+  if (/(^|\.)hubcloud\.[a-z]+$/i.test(host) && /^\/(?:drive|file)\/(?!admin(?:\/|$))/i.test(path)) {
+    return { url: url.href, resolver: 'hubcloud' };
+  }
+  if (/(^|\.)hubdrive\.[a-z]+$/i.test(host) && /^\/file\//i.test(path)) {
+    return { url: url.href, resolver: 'hubdrive' };
+  }
+  return null;
+}
+
+/** Keeps only the provider request headers the proxy accepts, stripping control characters. */
+export function sanitizeStreamHeaders(input) {
+  const out = {};
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return out;
+  for (const [key, value] of Object.entries(input)) {
+    const canonical = UPSTREAM_HEADER_NAMES.get(String(key).toLowerCase());
+    if (!canonical || typeof value !== 'string') continue;
+    const clean = value.replace(/[\r\n]/g, ' ').trim().slice(0, 600);
+    if (clean) out[canonical] = clean;
+  }
+  return out;
 }
 
 export function detectQuality(text) {
@@ -422,32 +470,38 @@ function primaryIncludes(primary, secondary) {
 }
 
 /**
- * Converts one Stremio stream into a Reelraid direct source, or null when the link is not
- * browser-playable. Torrents (`infoHash`), external links, YouTube ids, MKV/MPD and non-HTTPS
- * URLs are rejected. `behaviorHints.notWebReady` is ignored on purpose: proxy HLS links are
- * still playable and `proxyHeaders` cannot be applied to browser media requests.
+ * Converts one Stremio stream into a Reelraid source, or null when the link is neither direct
+ * media nor a known resolvable page. Torrents (`infoHash`), external links, YouTube ids, MPD
+ * and unsupported URLs are rejected. `behaviorHints.notWebReady` is ignored on purpose:
+ * proxied HLS links are still playable. Provider request headers are kept for the proxy;
+ * resolvable pages are marked `needsResolve` and only become playable after enrichment.
  */
 export function sourceFromStream(stream, addon) {
   if (!stream || typeof stream !== 'object' || Array.isArray(stream)) return null;
   if (!addon || typeof addon !== 'object') return null;
   if (typeof stream.url !== 'string' || !stream.url.trim()) return null;
   const media = classifyMediaUrl(stream.url);
-  if (!media) return null;
+  const page = media ? null : classifyResolvableUrl(stream.url);
+  if (!media && !page) return null;
+  const target = media || page;
   const providerId = stremioProviderId(addon);
   const providerName = cleanText(addon.name, 80) || 'Stremio addon';
   const quality = detectQuality([stream.name, stream.title, stream.description].map((v) => cleanText(v, 200)).join(' '));
   return {
-    id: `stremio:${providerId.slice('stremio-'.length)}:${fnv1a(media.url)}`,
+    id: `stremio:${providerId.slice('stremio-'.length)}:${fnv1a(target.url)}`,
     providerId,
     providerName,
     mode: 'direct',
-    kind: media.kind,
+    kind: media ? media.kind : 'page',
     label: streamLabel(stream),
     quality,
     language: '',
     subtitleLanguages: [],
-    url: media.url,
+    url: target.url,
     origin: 'stremio',
+    needsResolve: !media,
+    ...(page ? { resolver: page.resolver } : {}),
+    headers: sanitizeStreamHeaders(stream.behaviorHints?.proxyHeaders?.request),
   };
 }
 
@@ -643,6 +697,140 @@ export async function fetchStreamsFromAddon(addon, { type, id, signal, fetchImpl
       error: err?.message || 'Addon request failed.',
       code: err?.code || 'error',
       aborted: false,
+    };
+  }
+}
+
+/* ------------------------------ link enrichment ------------------------------ */
+
+function isEnrichedProxyUrl(raw) {
+  // Relative same-origin token URL only: no host, extra params, fragment or percent escapes.
+  return typeof raw === 'string' && raw.length <= 8192 && /^\/api\/proxy\?t=[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(raw);
+}
+
+function enrichmentErrorForAbort(signal) {
+  if (signal?.reason === 'stremio-timeout') {
+    return new StremioFetchError('Timed out preparing the stream links.', 'timeout');
+  }
+  return new StremioFetchError('Request cancelled.', 'aborted', { aborted: true });
+}
+
+async function postStremioBatch(items, { signal, fetchImpl, endpoint }) {
+  const doFetch = fetchImpl || globalThis.fetch;
+  if (typeof doFetch !== 'function') {
+    throw new StremioFetchError('Fetch is not available in this browser.', 'network');
+  }
+  if (signal?.aborted) throw enrichmentErrorForAbort(signal);
+  let res;
+  try {
+    res = await doFetch(endpoint, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ items }),
+      signal,
+    });
+  } catch (err) {
+    if (signal?.aborted) throw enrichmentErrorForAbort(signal);
+    if (err?.name === 'TimeoutError') {
+      throw new StremioFetchError('Timed out preparing the stream links.', 'timeout');
+    }
+    throw new StremioFetchError('Could not reach the stream link service.', 'network');
+  }
+  if (!res || !res.ok) {
+    try {
+      await res?.body?.cancel?.();
+    } catch {
+      /* body already consumed */
+    }
+    throw new StremioFetchError(
+      `Stream link service answered HTTP ${res?.status ?? 'error'}.`,
+      'http',
+    );
+  }
+  let payload;
+  try {
+    payload = await res.json();
+  } catch {
+    throw new StremioFetchError('Stream link service returned invalid JSON.', 'bad_json');
+  }
+  if (!payload || !Array.isArray(payload.results) || payload.results.length !== items.length) {
+    throw new StremioFetchError('Stream link service returned an unexpected response.', 'bad_response');
+  }
+  return payload.results;
+}
+
+/**
+ * Turns browser-fetched Stremio sources into playable proxy sources. Direct media links are
+ * signed by `POST /api/stremio/proxy`; known pages are resolved there first. Sources are sent in
+ * batches of at most 20, failed links are dropped, and surviving sources keep their id/order with
+ * `resolvedFrom` pointing at the original stream URL.
+ */
+export async function enrichStremioSources(
+  sources,
+  { signal, fetchImpl, endpoint = '/api/stremio/proxy' } = {},
+) {
+  const rawList = Array.isArray(sources) ? sources : [];
+  const list = rawList.filter((src) => src && typeof src === 'object' && typeof src.url === 'string' && src.url);
+  const invalidCount = rawList.length - list.length;
+  if (!list.length) return { ok: true, sources: [], dropped: invalidCount };
+
+  const batches = [];
+  for (let i = 0; i < list.length; i += STREMIO_ENRICH_BATCH_SIZE) {
+    batches.push(list.slice(i, i + STREMIO_ENRICH_BATCH_SIZE));
+  }
+  const bodies = batches.map((batch) =>
+    batch.map((src) => {
+      const headers = sanitizeStreamHeaders(src.headers);
+      const item = {
+        url: src.url,
+        resolve: src.needsResolve === true,
+      };
+      if (Object.keys(headers).length) item.headers = headers;
+      return item;
+    }),
+  );
+
+  try {
+    const responses = await Promise.all(
+      bodies.map((items) => postStremioBatch(items, { signal, fetchImpl, endpoint })),
+    );
+    const enriched = [];
+    let dropped = invalidCount;
+    for (let b = 0; b < batches.length; b++) {
+      const batch = batches[b];
+      const results = responses[b];
+      for (let i = 0; i < batch.length; i++) {
+        const src = batch[i];
+        const item = results[i];
+        if (
+          !item ||
+          item.ok !== true ||
+          !MEDIA_KINDS.has(item.kind) ||
+          !isEnrichedProxyUrl(item.url)
+        ) {
+          dropped += 1;
+          continue;
+        }
+        enriched.push({
+          ...src,
+          url: item.url,
+          kind: item.kind,
+          needsResolve: false,
+          resolvedFrom: src.url,
+        });
+      }
+    }
+    return { ok: true, sources: enriched, dropped };
+  } catch (err) {
+    const code = err?.code === 'aborted' ? 'aborted' : err?.code || 'error';
+    return {
+      ok: false,
+      sources: [],
+      dropped: rawList.length,
+      error: err?.message || 'Could not prepare stream links.',
+      code,
+      aborted: code === 'aborted',
     };
   }
 }
