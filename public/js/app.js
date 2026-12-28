@@ -70,7 +70,8 @@ function navigate(url, { replace = false } = {}) {
     return;
   }
   if (target.origin !== location.origin) {
-    location.href = target.href;
+    // Only ever hard-navigate to http(s) (L28): javascript:/data: targets are dropped.
+    if (target.protocol === 'http:' || target.protocol === 'https:') location.href = target.href;
     return;
   }
   const next = target.pathname + target.search + target.hash;

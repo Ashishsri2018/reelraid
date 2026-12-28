@@ -513,11 +513,6 @@ export async function readBodyCapped(res, maxBytes) {
 /* Nested HLS URLs: same site (or allowlisted) + public host only      */
 /* ------------------------------------------------------------------ */
 
-function coarseDomain(host) {
-  const parts = host.split('.');
-  return parts.length <= 2 ? host : parts.slice(-2).join('.');
-}
-
 const MULTI_LABEL_SUFFIXES = new Set([
   'ac.uk', 'co.uk', 'gov.uk', 'me.uk', 'net.uk', 'org.uk', 'police.uk', 'sch.uk',
   'asn.au', 'com.au', 'edu.au', 'gov.au', 'id.au', 'net.au', 'org.au',

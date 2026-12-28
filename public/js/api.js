@@ -26,7 +26,20 @@ export function setAdminToken(token) {
   }
 }
 
-async function request(path, { method = 'GET', body, admin = false, signal } = {}) {
+const REQUEST_TIMEOUT_MS = 30_000;
+
+function withTimeoutSignal(signal, timeoutMs = REQUEST_TIMEOUT_MS) {
+  if (typeof AbortSignal === 'undefined' || typeof AbortSignal.timeout !== 'function') return signal;
+  const timed = AbortSignal.timeout(timeoutMs);
+  if (!signal) return timed;
+  // AbortSignal.any is widely available; fall back to manual chaining otherwise.
+  if (typeof AbortSignal.any === 'function') {
+    try { return AbortSignal.any([signal, timed]); } catch { return signal; }
+  }
+  return signal;
+}
+
+async function request(path, { method = 'GET', body, admin = false, signal, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
   const headers = {};
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   if (admin) {
@@ -40,7 +53,7 @@ async function request(path, { method = 'GET', body, admin = false, signal } = {
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
       credentials: 'same-origin',
-      signal,
+      signal: withTimeoutSignal(signal, timeoutMs),
     });
   } catch (err) {
     if (err?.name === 'AbortError') throw err;
@@ -79,7 +92,7 @@ export const api = {
   search: (q, signal) => request(`/api/search${qs({ q })}`, { signal }),
   title: (slug, signal) => request(`/api/titles/${encodeURIComponent(slug)}`, { signal }),
   season: (slug, season, signal) =>
-    request(`/api/titles/${encodeURIComponent(slug)}/season/${season}`, { signal }),
+    request(`/api/titles/${encodeURIComponent(slug)}/season/${encodeURIComponent(season)}`, { signal }),
   sources: (slug, params, signal) =>
     request(`/api/titles/${encodeURIComponent(slug)}/sources${qs(params)}`, { signal }),
   resolveStremio: (payload, signal) =>
@@ -99,7 +112,7 @@ export const api = {
     testProvider: (payload) => request('/api/admin/providers/test', { method: 'POST', body: payload, admin: true }),
     testProviderById: (id) => request(`/api/admin/providers/${encodeURIComponent(id)}/test`, { method: 'POST', body: {}, admin: true }),
     reports: () => request('/api/admin/reports', { admin: true }),
-    resolveReport: (id) => request(`/api/admin/reports/${id}/resolve`, { method: 'POST', body: {}, admin: true }),
+    resolveReport: (id) => request(`/api/admin/reports/${encodeURIComponent(id)}/resolve`, { method: 'POST', body: {}, admin: true }),
     sync: () => request('/api/admin/sync', { method: 'POST', body: {}, admin: true }),
     tmdbSearch: (q) => request(`/api/admin/tmdb/search${qs({ q })}`, { admin: true }),
     importTitle: (payload) => request('/api/admin/import', { method: 'POST', body: payload, admin: true }),

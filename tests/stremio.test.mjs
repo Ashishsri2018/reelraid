@@ -102,7 +102,7 @@ test('manifest URLs normalize, preserve config paths, and only allow https or lo
   assert.equal(normalizeManifestUrl('not a url'), '');
   assert.equal(normalizeManifestUrl(''), '');
 
-  assert.equal(baseFromManifestUrl('https://addon.example/config/manifest.json?x=1#h'), 'https://addon.example/config');
+  assert.equal(baseFromManifestUrl('https://addon.example/config/manifest.json?x=1#h'), 'https://addon.example/config?x=1'); // query config preserved (M8)
   assert.equal(baseFromManifestUrl('https://addon.example/manifest.json'), 'https://addon.example');
   assert.equal(baseFromManifestUrl('http://127.0.0.1:7000/cfg/manifest.json'), 'http://127.0.0.1:7000/cfg');
   assert.equal(baseFromManifestUrl('http://addon.example/manifest.json'), '');
@@ -260,8 +260,8 @@ test('activeStremioAddons requires the master switch and each addon toggle', () 
 test('provider ids are stable lowercase stremio- hashes of the addon base', () => {
   const id = stremioProviderId({ base: 'https://Addon.Example/cfg/' });
   assert.match(id, /^stremio-[0-9a-f]{8}$/);
-  assert.equal(id, `stremio-${fnv1a('https://addon.example/cfg')}`);
-  assert.equal(stremioProviderId('https://addon.example/cfg'), id);
+  assert.equal(id, `stremio-${fnv1a('https://Addon.Example/cfg')}`); // case-preserved (L32)
+  assert.notEqual(stremioProviderId('https://addon.example/cfg'), id); // path case differs
   assert.notEqual(stremioProviderId({ base: 'https://addon.example/other' }), id);
   assert.match(stremioProviderId(''), /^stremio-[0-9a-f]{8}$/);
 });

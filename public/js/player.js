@@ -10,6 +10,14 @@ const HLS_NETWORK_ERROR_LIMIT = 4;
  * optional embed iframes, automatic failover across sources, resume, progress reports,
  * keyboard shortcuts, Picture-in-Picture, fullscreen and OS media controls (MediaSession).
  */
+/** Defence-in-depth (L28): only http(s)/relative/blob URLs may reach media sinks. */
+export function isSafeMediaUrl(raw) {
+  if (typeof raw !== 'string' || !raw) return false;
+  if (/^javascript:/i.test(raw) || /^data:/i.test(raw) || /^vbscript:/i.test(raw)) return false;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) return /^(https?|blob):/i.test(raw);
+  return true; // relative or protocol-relative
+}
+
 export function createPlayer({
   mount,
   sources,
@@ -643,6 +651,7 @@ export function createPlayer({
     if (mode !== 'embed' || !currentSource?.url) return;
     const index = currentIndex;
     const a = document.createElement('a');
+    if (!isSafeMediaUrl(currentSource.url)) return;
     a.href = currentSource.url;
     a.target = '_blank';
     a.rel = 'noopener noreferrer';
@@ -859,8 +868,9 @@ export function createPlayer({
     if (loadSeekDone) return;
     const d = Number(video.duration);
     const target = loadResume;
+    if (!Number.isFinite(d) || d <= 0) return; // wait for a real duration; don't latch (L27)
     loadSeekDone = true;
-    if (!Number.isFinite(d) || target <= 5 || target >= d - 8) return;
+    if (target <= 5 || target >= d - 8) return;
     try {
       video.currentTime = target;
       resumeText.textContent = `Resumed from ${fmtTime(target)}`;
@@ -969,11 +979,11 @@ export function createPlayer({
         if (loose >= 0) return loose;
         return -1;
       }
-      if (Number.isInteger(choice.index) && choice.index >= 0 && choice.index < tracks.length) return choice.index;
       if (choice.label) {
         const byLabel = tracks.findIndex((t, i) => subtitleLabelFor(t, i) === choice.label);
         if (byLabel >= 0) return byLabel;
       }
+      if (Number.isInteger(choice.index) && choice.index >= 0 && choice.index < tracks.length) return choice.index;
       return -1;
     }
     if (choice.lang) {
@@ -1388,6 +1398,7 @@ export function createPlayer({
         },
         { once: true },
       );
+      if (!isSafeMediaUrl(currentSource.url)) { failCurrent('unsafe source URL'); return; }
       iframe.src = currentSource.url;
       applyProbeUi(currentSource);
       return;
@@ -1443,6 +1454,8 @@ export function createPlayer({
         });
         instance.on(Hls.Events.ERROR, (_evt, data) => {
           if (hls !== instance || destroyed || !data) return;
+          // Hidden tabs: never count/fail over (M2) — stall clock + counters reset on return.
+          if (isPageHidden()) { resetStallClock(); return; }
           if (!data.fatal) {
             // Non-fatal network errors can repeat forever while hls.js retries; cut over to the
             // next source once the burst outlasts a couple of retry cycles without a loaded fragment.
@@ -1468,15 +1481,18 @@ export function createPlayer({
           }
           failCurrent(data.details || 'HLS error');
         });
+        if (!isSafeMediaUrl(currentSource.url)) { failCurrent('unsafe source URL'); return; }
         instance.attachMedia(video);
         instance.loadSource(currentSource.url);
       } else if (nativeHls) {
+        if (!isSafeMediaUrl(currentSource.url)) { failCurrent('unsafe source URL'); return; }
         video.src = currentSource.url;
       } else {
         // Let the async failover path run after this call stack.
         setTimeout(() => failCurrent('HLS is not supported in this browser'), 0);
       }
     } else {
+      if (!isSafeMediaUrl(currentSource.url)) { failCurrent('unsafe source URL'); return; }
       video.src = currentSource.url;
     }
   }
@@ -1622,6 +1638,7 @@ export function createPlayer({
     'pause',
     () => {
       root.classList.remove('is-playing');
+      if (mode === 'video') setLoading(false); // pause during buffering must not leave the spinner up (L19)
       updatePlayButton();
       if (root.classList.contains('is-failed')) return;
       if (mode === 'video') {
@@ -1690,6 +1707,7 @@ export function createPlayer({
         nextOverlay.classList.remove('hidden');
         clearInterval(countdownTimer);
         countdownTimer = setInterval(() => {
+          if (isPageHidden()) return; // don't auto-advance an unseen tab (L20)
           countdownLeft -= 1;
           if (countdownLeft <= 0) {
             clearInterval(countdownTimer);
@@ -1713,7 +1731,13 @@ export function createPlayer({
       if (currentSource.kind === 'hls' && hls) return;
       if (!video.getAttribute('src')) return;
       const code = video.error?.code;
-      failCurrent(code === 4 ? 'format not supported' : 'source unreachable');
+      const failedSource = currentSource;
+      // Defer one tick and re-validate identity (L18): a rapid A->B switch must not
+      // let A's queued error fail B. Source objects are stable per load.
+      queueMicrotask(() => {
+        if (destroyed || currentSource !== failedSource) return;
+        failCurrent(code === 4 ? 'format not supported' : 'source unreachable');
+      });
     },
     sig,
   );
@@ -2031,7 +2055,15 @@ export function createPlayer({
     Number.isInteger(startIndex) && startIndex >= 0 && startIndex < sources.length
       ? startIndex
       : Math.max(0, sources.findIndex((s) => s.mode === 'direct'));
-  loadSource(preferredStart);
+  try {
+    loadSource(preferredStart);
+  } catch (err) {
+    // Abort listeners + timers so a partial init can't leak document handlers (L17).
+    try { ac.abort(new Error('player init failed')); } catch { /* ignore */ }
+    destroyed = true;
+    try { teardownMedia({ keepResume: false, blankEmbed: false }); } catch { /* ignore */ }
+    throw err;
+  }
   stallCheckTimer = setInterval(checkStallWatchdog, STALL_TICK_MS);
 
   return {

@@ -119,7 +119,7 @@ test('classifyStremioMedia recognizes direct media kinds and rejects non-media U
     'https://cdn.example/file.avi',
     'ftp://cdn.example/movie.mp4',
     'https://user:pass@cdn.example/movie.mp4',
-    `https://cdn.example/${'a'.repeat(4100)}.mp4`,
+    `https://cdn.example/${'a'.repeat(8200)}.mp4`, // over the shared 8192 cap (L38)
     '',
     null,
   ]) {

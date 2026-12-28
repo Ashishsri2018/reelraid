@@ -14,7 +14,7 @@ export const STREMIO_PROXY_MAX_ITEMS = 20;
 export const STREMIO_RESOLVE_TIMEOUT_MS = 9000;
 export const STREMIO_RESOLVE_CONCURRENCY = 4;
 
-const MAX_URL_LENGTH = 4096;
+const MAX_URL_LENGTH = 8192; // aligned with the browser classifier cap (L38)
 const RESOLVE_BODY_LIMIT = 384 * 1024;
 const RESOLVE_CACHE_TTL_MS = 60_000;
 const RESOLVE_CACHE_MAX = 256;

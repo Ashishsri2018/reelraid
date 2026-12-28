@@ -138,15 +138,26 @@ export function readPrefs(storage) {
 
 export function writePrefs(prefs, storage) {
   const normalized = normalizePrefs(prefs);
+  let persisted = true;
   const store = resolveStorage(storage);
   if (store) {
     try {
       store.setItem(PREFS_KEY, JSON.stringify(normalized));
     } catch {
-      /* storage blocked or full — settings still apply for this page load */
+      /* storage blocked or full — settings still apply for this page load (L34) */
+      persisted = false;
     }
+  } else {
+    persisted = false;
   }
+  // Non-enumerable so deep-equal/JSON round-trips stay clean (L34).
+  Object.defineProperty(normalized, '_persisted', { value: persisted, enumerable: false, writable: true, configurable: true });
   return normalized;
+}
+
+/** True when the last writePrefs/savePrefs actually reached storage. */
+export function prefsPersisted(prefs) {
+  return prefs?._persisted !== false;
 }
 
 export function loadPrefs() {
@@ -166,10 +177,12 @@ export function savePrefs(patch) {
 export function toggleFavoriteProvider(providerId, prefs = readPrefs()) {
   const id = String(providerId ?? '').trim().toLowerCase();
   const favorites = [...normalizePrefs(prefs).favoriteProviders];
-  if (!id) return favorites;
+  // Validate + cap here (L36) so the in-memory toggle never diverges from what
+  // normalizePrefs/cleanFavorites would keep on save.
+  if (!id || !PROVIDER_ID_RE.test(id)) return favorites;
   const at = favorites.indexOf(id);
   if (at >= 0) favorites.splice(at, 1);
-  else favorites.push(id);
+  else if (favorites.length < 100) favorites.push(id);
   return favorites;
 }
 

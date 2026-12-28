@@ -117,8 +117,24 @@ function isLocalHostname(hostname) {
   return h === 'localhost' || h === '127.0.0.1' || h === '[::1]' || h === '::1';
 }
 
+function isPrivateIpLiteral(hostname) {
+  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])];
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  }
+  if (h === '::1' || h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe8') || h.startsWith('fe9') || h.startsWith('fea') || h.startsWith('feb')) return true;
+  return false;
+}
+
 function parseAllowedUrl(raw, { allowLocalHttp = true } = {}) {
-  if (typeof raw !== 'string' || !raw.trim()) return null;
+  if (typeof raw !== 'string' || !raw.trim() || raw.length > 8192) return null; // aligned with server cap (L38)
   let url;
   try {
     url = new URL(raw.trim());
@@ -126,7 +142,14 @@ function parseAllowedUrl(raw, { allowLocalHttp = true } = {}) {
     return null;
   }
   if (url.username || url.password) return null;
-  if (url.protocol === 'https:') return url;
+  if (url.protocol === 'https:') {
+    // Refuse private/loopback/link-local HTTPS targets (L29); hostname resolution
+    // is still the browser's business (CORS/PNA), but literal LAN targets are never addons.
+    const host = url.hostname.toLowerCase();
+    if (host.endsWith('.local') || host.endsWith('.internal')) return null;
+    if (isPrivateIpLiteral(host)) return null;
+    return url;
+  }
   // Plain http only for loopback development; an https page blocks mixed content anyway.
   if (allowLocalHttp && url.protocol === 'http:' && isLocalHostname(url.hostname)) return url;
   return null;
@@ -143,11 +166,11 @@ export function normalizeManifestUrl(input) {
   return url.href;
 }
 
-/** Strips the trailing `/manifest.json` while keeping config path segments intact. */
+/** Strips the trailing `/manifest.json` while keeping config path segments + query intact (M8). */
 export function baseFromManifestUrl(manifestUrl) {
   const url = parseAllowedUrl(manifestUrl);
   if (!url) return '';
-  url.search = '';
+  url.searchParams.delete('_rr_retry');
   url.hash = '';
   url.pathname = url.pathname.replace(/\/manifest\.json$/i, '') || '/';
   return url.href.replace(/\/+$/, '');
@@ -170,24 +193,34 @@ export function normalizeStremioTimeout(value) {
 
 /* ---------------------------------- manifests ---------------------------------- */
 
+const MAX_RESOURCE_ENTRIES = 64;
+
 function normalizeResources(raw) {
   const entries = [];
-  const list = Array.isArray(raw) ? raw : [];
+  const byName = new Map();
+  const list = Array.isArray(raw) ? raw.slice(0, 4096) : []; // hard scan bound (L30)
   for (const item of list) {
+    // Past the cap, only merges into existing entries pass through below.
     if (typeof item === 'string') {
       const name = cleanText(item, 40).toLowerCase();
-      if (name && !entries.some((e) => e.name === name)) entries.push({ name, types: null, idPrefixes: null });
+      if (name && !byName.has(name) && entries.length < MAX_RESOURCE_ENTRIES) {
+        const entry = { name, types: null, idPrefixes: null };
+        byName.set(name, entry);
+        entries.push(entry);
+      }
     } else if (item && typeof item === 'object') {
       const name = cleanText(item.name, 40).toLowerCase();
       if (!name) continue;
       const types = Array.isArray(item.types) ? cleanStringList(item.types, { max: 20, maxLen: 40, lower: true }) : null;
       const idPrefixes = Array.isArray(item.idPrefixes) ? cleanStringList(item.idPrefixes, { max: 40, maxLen: 40 }) : null;
-      const existing = entries.find((e) => e.name === name);
+      const existing = byName.get(name);
       if (existing) {
         if (types) existing.types = types;
         if (idPrefixes) existing.idPrefixes = idPrefixes;
-      } else {
-        entries.push({ name, types, idPrefixes });
+      } else if (entries.length < MAX_RESOURCE_ENTRIES) {
+        const entry = { name, types, idPrefixes };
+        byName.set(name, entry);
+        entries.push(entry);
       }
     }
   }
@@ -315,10 +348,11 @@ export function activeStremioAddons(value, masterEnabled = false) {
 
 /* ---------------------------------- matching ---------------------------------- */
 
-/** Favorite-compatible provider id (`[a-z0-9][a-z0-9._-]{0,63}`) derived from the addon base URL. */
+/** Favorite-compatible provider id (`[a-z0-9][a-z0-9._-]{0,63}`) derived from the addon base URL.
+ *  Case-preserved hashing (L32): paths differing only by case are different addons. */
 export function stremioProviderId(addon) {
   const raw = typeof addon === 'string' ? addon : addon?.base || addon?.url || '';
-  const text = String(raw || '').trim().replace(/\/+$/, '').toLowerCase();
+  const text = String(raw || '').trim().replace(/\/+$/, '');
   return `stremio-${fnv1a(text)}`;
 }
 
@@ -378,19 +412,25 @@ export function planStremioStreams(addons, { type, imdbId = '', tmdbId = null, s
   };
 }
 
-export function streamUrl(base, type, id) {
+function addonResourceUrl(base, segments) {
   const root = String(base || '').replace(/\/+$/, '');
+  const q = root.indexOf('?');
+  const pathRoot = q >= 0 ? root.slice(0, q) : root;
+  const query = q >= 0 ? root.slice(q) : '';
+  return `${pathRoot}${segments}${query}`;
+}
+
+export function streamUrl(base, type, id) {
   // Keep ':' separators readable for Stremio ids like `tmdb:550` and `tt0944947:1:1`.
   const idPath = String(id || '')
     .split(':')
     .map((part) => encodeURIComponent(part))
     .join(':');
-  return `${root}/stream/${encodeURIComponent(type)}/${idPath}.json`;
+  return addonResourceUrl(base, `/stream/${encodeURIComponent(type)}/${idPath}.json`);
 }
 
 export function catalogUrl(base, type, catalogId) {
-  const root = String(base || '').replace(/\/+$/, '');
-  return `${root}/catalog/${encodeURIComponent(type)}/${encodeURIComponent(catalogId)}.json`;
+  return addonResourceUrl(base, `/catalog/${encodeURIComponent(type)}/${encodeURIComponent(catalogId)}.json`);
 }
 
 /* ------------------------------ playable filtering ------------------------------ */
@@ -715,7 +755,12 @@ async function fetchAddonJson(
     }
     throw new StremioFetchError(`Addon answered HTTP ${res?.status ?? 'error'}.`, 'http');
   }
-  return readJsonCapped(res, maxBytes);
+  try {
+    return await readJsonCapped(res, maxBytes);
+  } catch (err) {
+    if (err instanceof StremioFetchError) throw err;
+    throw mapAddonFetchFailure(err, signal, combined);
+  }
 }
 
 /** Fetches and validates an addon manifest from its URL. */
@@ -741,7 +786,7 @@ export async function fetchManifest(
  */
 export async function fetchStreamsFromAddon(
   addon,
-  { type, id, signal, fetchImpl, maxBytes, maxStreams, seenUrls, retryDelaysMs } = {},
+  { type, id, signal, fetchImpl, maxBytes, maxStreams, seenUrls, retryDelaysMs, timeoutMs = STREMIO_CATALOG_TIMEOUT_MS } = {},
 ) {
   if (!addon || typeof addon !== 'object' || !addon.base) {
     return { ok: false, error: 'Addon is missing a base URL.', code: 'bad_addon' };
@@ -750,7 +795,7 @@ export async function fetchStreamsFromAddon(
   try {
     const payload = await fetchAddonJson(url, {
       signal,
-      timeoutMs: 0,
+      timeoutMs,
       maxBytes: maxBytes ?? STREMIO_STREAM_BODY_LIMIT,
       fetchImpl,
       retryDelaysMs,
@@ -925,10 +970,22 @@ export function catalogMeta(raw, fallbackType = 'movie') {
   const imdbId = IMDB_ID_RE.test(id) ? id : IMDB_ID_RE.test(String(raw.imdb_id || '')) ? String(raw.imdb_id) : '';
   let tmdbId = null;
   const fromId = /^tmdb:(\d+)$/.exec(id);
-  if (fromId) tmdbId = Number(fromId[1]);
-  else {
-    const candidate = Number(raw.moviedb_id ?? raw.tmdb_id ?? NaN);
-    if (Number.isInteger(candidate) && candidate > 0) tmdbId = candidate;
+  const safeTmdb = (v) => {
+    const n = Number(v);
+    return Number.isSafeInteger(n) && n > 0 && n <= 2147483647 ? n : null;
+  };
+  if (fromId) tmdbId = safeTmdb(fromId[1]);
+  if (tmdbId === null) {
+    // Try each known field; a malformed moviedb_id must not mask a valid tmdb_id (L33).
+    for (const candidate of [raw.moviedb_id, raw.tmdb_id]) {
+      tmdbId = safeTmdb(candidate);
+      if (tmdbId !== null) break;
+      const m = /^tmdb:(\d+)$/.exec(String(candidate ?? ''));
+      if (m) {
+        tmdbId = safeTmdb(m[1]);
+        if (tmdbId !== null) break;
+      }
+    }
   }
   if (!id && !imdbId && !tmdbId) return null;
   const yearMatch = /\b((?:19|20)\d{2})\b/.exec(String(raw.releaseInfo ?? raw.release_info ?? raw.year ?? ''));

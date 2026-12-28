@@ -6,6 +6,7 @@ import {
   RESOLUTION_OPTIONS,
   languageLabel,
   loadPrefs,
+  prefsPersisted,
   savePrefs,
   toggleFavoriteProvider,
 } from './prefs.js';
@@ -14,6 +15,7 @@ import {
   STREMIO_TIMEOUT_MAX,
   STREMIO_TIMEOUT_MIN,
   fetchManifest,
+  STREMIO_MAX_ADDONS,
   normalizeManifestUrl,
   normalizeStremioTimeout,
   stremioProviderId,
@@ -296,6 +298,10 @@ export function openSettingsModal() {
       setAddonStatus('That addon is already configured.', 'error');
       return;
     }
+    if (addons.length >= STREMIO_MAX_ADDONS) {
+      setAddonStatus(`You already have the maximum of ${STREMIO_MAX_ADDONS} addons. Remove one first.`, 'error');
+      return;
+    }
     if (pendingAdd) pendingAdd.abort();
     const ac = new AbortController();
     pendingAdd = ac;
@@ -439,7 +445,7 @@ export function openSettingsModal() {
           class: 'btn btn-primary',
           type: 'button',
           onclick: () => {
-            savePrefs({
+            const saved = savePrefs({
               streamLanguage: streamSelect.value,
               subtitleLanguage: subtitleSelect.value,
               preferredResolution: resolutionSelect.value,
@@ -449,8 +455,12 @@ export function openSettingsModal() {
               stremioAddons: addons,
               stremioTimeoutSec: normalizeStremioTimeout(timeoutInput.value),
             });
-            modal.close();
-            toast('Settings saved.', 'ok');
+            if (prefsPersisted(saved)) {
+              modal.close();
+              toast('Settings saved.', 'ok');
+            } else {
+              toast('Could not save settings — browser storage is full or blocked. Changes apply for this visit only.', 'error');
+            }
           },
         },
         'Save settings',

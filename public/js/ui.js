@@ -6,6 +6,7 @@ export function h(tag, props, ...children) {
     for (const [key, value] of Object.entries(props)) {
       if (value === null || value === undefined || value === false) continue;
       if (key === 'class') el.className = value;
+      else if ((key === 'src' || key === 'poster' || key === 'href') && value === '') continue; // '' would fetch the page URL (L22)
       else if (key === 'dataset') Object.assign(el.dataset, value);
       else if (key === 'style') {
         if (typeof value === 'string') el.style.cssText = value;
@@ -81,7 +82,9 @@ export function icon(name, size = 20, className = '') {
   const span = document.createElement('span');
   span.className = `icon ${className}`.trim();
   span.setAttribute('aria-hidden', 'true');
-  span.innerHTML = `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ICONS[name] || ''}</svg>`;
+  const n = Number(size);
+  const dim = Number.isFinite(n) && n > 0 ? String(Math.round(n)) : '20'; // coerce: never interpolate raw input (L28)
+  span.innerHTML = `<svg viewBox="0 0 24 24" width="${dim}" height="${dim}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ICONS[name] || ''}</svg>`;
   return span;
 }
 
@@ -227,7 +230,10 @@ export function openModal({ title, body, footer, wide = false, onClose }) {
   );
   const backdrop = h('div', { class: 'modal-backdrop' }, modal);
 
+  let closing = false;
   const close = () => {
+    if (closing) return; // double-close within the fade window must not re-fire onClose (L25)
+    closing = true;
     document.removeEventListener('keydown', onKey, true);
     backdrop.classList.remove('show');
     setTimeout(() => backdrop.remove(), 160);

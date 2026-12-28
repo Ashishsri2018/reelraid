@@ -163,6 +163,7 @@ export function adminView(el, ctx) {
     }
   }
 
+  /** Returns true when fresh data rendered; false leaves callers to re-enable their controls (L37). */
   async function refreshData() {
     try {
       const [overview, providersRes, reportsRes] = await Promise.all([
@@ -170,18 +171,20 @@ export function adminView(el, ctx) {
         api.admin.providers(),
         api.admin.reports(),
       ]);
-      if (disposed) return;
+      if (disposed) return false;
       state.overview = overview;
       state.providers = providersRes.providers || [];
       state.reports = reportsRes.reports || [];
       renderDashboard();
+      return true;
     } catch (err) {
-      if (disposed) return;
+      if (disposed) return false;
       if (err?.status === 401) {
         handle401();
-        return;
+        return false;
       }
       toast(err.message || 'Could not refresh admin data.', 'error');
+      return false;
     }
   }
 
@@ -352,7 +355,10 @@ export function adminView(el, ctx) {
                 const res = await api.admin.sync();
                 if (disposed) return;
                 toast(`TMDB sync done — ${res.succeeded} collection${res.succeeded === 1 ? '' : 's'} refreshed.`, 'ok');
-                await refreshData();
+                if (!(await refreshData())) {
+                  syncBtn.disabled = false;
+                  syncBtn.replaceChildren(icon('refresh', 18), 'Sync TMDB collections');
+                }
               } catch (err) {
                 if (err?.status === 401) return handle401();
                 toast(err.message || 'TMDB sync failed.', 'error');
@@ -502,7 +508,7 @@ export function adminView(el, ctx) {
       try {
         await api.admin.saveProvider({ id: p.id, enabled: !p.enabled });
         toast(`${p.name} ${p.enabled ? 'disabled' : 'enabled'}.`, 'ok');
-        await refreshData();
+        if (!(await refreshData())) toggleBtn.disabled = false;
       } catch (err) {
         if (err?.status === 401) {
           handle401();
@@ -593,7 +599,7 @@ export function adminView(el, ctx) {
                 await api.admin.deleteProvider(p.id);
                 modal.close();
                 toast(`Deleted provider “${p.name}”.`, 'ok');
-                await refreshData();
+                await refreshData(); // false = stale list; toast already warned
               } catch (err) {
                 if (err?.status === 401) {
                   modal.close();
@@ -845,7 +851,7 @@ export function adminView(el, ctx) {
         if (disposed) return;
         modal.close();
         toast(isEdit ? `Saved “${nameInput.value.trim() || existing.name}”.` : `Added “${nameInput.value.trim()}”.`, 'ok');
-        await refreshData();
+        if (!(await refreshData())) saveBtn.disabled = false;
       } catch (err) {
         if (err?.status === 401) {
           modal.close();
@@ -939,7 +945,7 @@ export function adminView(el, ctx) {
       try {
         await api.admin.resolveReport(r.id);
         toast(`Report #${r.id} resolved.`, 'ok');
-        await refreshData();
+        if (!(await refreshData())) resolveBtn.disabled = false;
       } catch (err) {
         if (err?.status === 401) {
           handle401();
@@ -1056,7 +1062,10 @@ export function adminView(el, ctx) {
                 if (disposed) return;
                 toast(`Imported “${res.title?.title || item.title}”.`, 'ok');
                 if (res.title?.slug) state.imported.set(key, res.title.slug);
-                await refreshData();
+                if (!(await refreshData())) {
+                  importBtn.disabled = false;
+                  importBtn.textContent = 'Import';
+                }
               } catch (err) {
                 if (err?.status === 401) {
                   handle401();

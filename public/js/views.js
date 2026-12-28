@@ -50,7 +50,13 @@ function watchSourceStoreKey(detail, isSeries, season, episode) {
   return `${WATCH_SOURCE_STORE_PREFIX}${detail.id}:${isSeries ? `${season}:${episode}` : 'movie'}`;
 }
 
+let reloadNavigationConsumed = false;
+
 function isReloadNavigation() {
+  // The document navigation entry stays 'reload' for the tab's lifetime (M5):
+  // consume it on first use so later SPA navigations in the same tab don't restore.
+  if (reloadNavigationConsumed) return false;
+  reloadNavigationConsumed = true;
   try {
     const entries = performance.getEntriesByType?.('navigation');
     if (entries && entries.length) return entries[0].type === 'reload';
@@ -432,10 +438,10 @@ export function homeView(el, ctx) {
           const node = cardEl(item, {
             href: watchHref(
               item,
-              item.type === 'series' ? item.progress.season : null,
-              item.type === 'series' ? item.progress.episode : null,
+              item.type === 'series' ? item.progress?.season ?? null : null,
+              item.type === 'series' ? item.progress?.episode ?? null : null,
             ),
-            progress: { percent: item.progress.percent },
+            progress: { percent: item.progress?.percent ?? 0 },
             note: progressLabel(item),
             removeLabel: 'Remove progress for',
             onRemove: async (it) => {
@@ -725,8 +731,7 @@ export function browseView(el, ctx, params = {}) {
             class: 'btn btn-ghost',
             type: 'button',
             onclick: () => {
-              state.page += 1;
-              load(false);
+              load(false, state.page + 1); // advance only on success (M7)
             },
           },
           'Load more',
@@ -737,8 +742,9 @@ export function browseView(el, ctx, params = {}) {
     }
   }
 
-  async function load(reset) {
+  async function load(reset, targetPage = null) {
     if (reset) state.page = 1;
+    else if (targetPage !== null && targetPage !== undefined) state.page = targetPage;
     const seq = ++reqSeq;
     if (currentAc) currentAc.abort();
     const ac = new AbortController();
@@ -789,6 +795,7 @@ export function browseView(el, ctx, params = {}) {
         );
       } else {
         toast(err.message || 'Could not load more titles.', 'error');
+        state.page = Math.max(1, state.page - 1); // retry the failed page, don't skip it (M7)
         renderMore();
       }
     }
@@ -2288,7 +2295,8 @@ export function watchView(el, ctx, params = {}) {
       if (player && newTop && (!activeBefore || activeBefore.id !== newTop.id)) {
         try {
           const st = player.getState();
-          if (!st || st.position < 1) {
+          // Embeds report position 0 always (hidden <video>) — never restart them (M6).
+          if (st?.mode !== 'embed' && (!st || st.position < 1)) {
             const idx = rawIndexOf(newTop.id);
             if (idx >= 0) {
               activeSourceIndex = idx;
@@ -2388,12 +2396,12 @@ export function listView(el, ctx) {
       for (const item of items) {
         const href = watchHref(
           item,
-          item.type === 'series' ? item.progress.season : null,
-          item.type === 'series' ? item.progress.episode : null,
+          item.type === 'series' ? item.progress?.season ?? null : null,
+          item.type === 'series' ? item.progress?.episode ?? null : null,
         );
         const node = cardEl(item, {
           href,
-          progress: { percent: item.progress.percent },
+          progress: { percent: item.progress?.percent ?? 0 },
           note: progressLabel(item),
           removeLabel: 'Remove progress for',
           onRemove: async (it) => {
