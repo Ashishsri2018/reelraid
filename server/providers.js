@@ -26,10 +26,13 @@ const BUILTIN_PROVIDERS = [
 
 /**
  * Free third-party embed players seeded once per database (regular editable rows, not builtin).
- * Every URL pattern was opened in headless Chrome from a localhost iframe on 2026-12-27 against
- * TMDB 550 / 1399 S1E1 (and re-checked on 693134 for the top five); priorities follow that test order.
+ * The first 12 URL patterns were opened in headless Chrome from a localhost iframe on 2026-12-27
+ * against TMDB 550 / 1399 S1E1 (and re-checked on 693134 for the top five); priorities follow that
+ * test order. The captcha-gated batch (v2) was checked the same way on 2026-12-28: AutoEmbed and
+ * VixSrc render their captcha in-frame (no frame-blocking headers), MultiEmbed sends
+ * X-Frame-Options: SAMEORIGIN so its Cloudflare check can only be solved in a new tab.
  */
-export const DEFAULT_EMBED_PROVIDERS = [
+const CORE_EMBED_PROVIDERS = [
   {
     id: 'vidfast',
     name: 'VidFast',
@@ -128,34 +131,73 @@ export const DEFAULT_EMBED_PROVIDERS = [
   },
 ];
 
-const EMBED_SEED_MARKER = 'default_embed_providers_v1';
+/**
+ * Captcha-gated free providers added in the v2 seed batch. Kept separate from the original 12 so
+ * existing databases pick them up without re-inserting original rows an admin deleted.
+ */
+const CAPTCHA_EMBED_PROVIDERS = [
+  {
+    id: 'autoembed',
+    name: 'AutoEmbed',
+    priority: 130,
+    movie_url: 'https://autoembed.me/movie/tmdb/{tmdb}',
+    series_url: 'https://autoembed.me/tv/tmdb/{tmdb}-{season}-{episode}',
+    note: 'Free embed API, no key, TMDB ids. Shows an interactive rotate-the-circle slider captcha in-frame before play (frame-ancestors *).',
+  },
+  {
+    id: 'vixsrc',
+    name: 'VixSrc',
+    priority: 140,
+    movie_url: 'https://vixsrc.to/movie/{tmdb}',
+    series_url: 'https://vixsrc.to/tv/{tmdb}/{season}/{episode}',
+    note: 'Free embed player, no key, TMDB ids. Cloudflare Turnstile "Verify you are human" checkbox; framing allowed, solve it in-frame or in a new tab.',
+  },
+  {
+    id: 'multiembed',
+    name: 'MultiEmbed',
+    priority: 150,
+    movie_url: 'https://multiembed.mov/?video_id={tmdb}&tmdb=1',
+    series_url: 'https://multiembed.mov/?video_id={tmdb}&tmdb=1&s={season}&e={episode}',
+    note: 'Free embed player, TMDB ids (tmdb=1). Cloudflare Turnstile check plus X-Frame-Options: SAMEORIGIN, so solve it in a new tab.',
+  },
+];
+
+export const DEFAULT_EMBED_PROVIDERS = [...CORE_EMBED_PROVIDERS, ...CAPTCHA_EMBED_PROVIDERS];
+
+// Separate markers let new batches seed into existing databases without reviving deleted rows.
+const EMBED_SEED_BATCHES = [
+  { marker: 'default_embed_providers_v1', providers: CORE_EMBED_PROVIDERS },
+  { marker: 'default_embed_providers_v2', providers: CAPTCHA_EMBED_PROVIDERS },
+];
 
 function seedDefaultEmbedProviders() {
-  const marker = get('SELECT value FROM meta WHERE key = ?', EMBED_SEED_MARKER);
-  if (marker) return;
   const now = Date.now();
-  for (const p of DEFAULT_EMBED_PROVIDERS) {
-    // OR IGNORE: an admin who already created a provider with this id keeps their version.
+  for (const { marker: markerKey, providers } of EMBED_SEED_BATCHES) {
+    const marker = get('SELECT value FROM meta WHERE key = ?', markerKey);
+    if (marker) continue;
+    for (const p of providers) {
+      // OR IGNORE: an admin who already created a provider with this id keeps their version.
+      run(
+        `INSERT OR IGNORE INTO providers (id, name, kind, enabled, priority, movie_url, series_url, headers, note, builtin, created_at, updated_at)
+         VALUES (?, ?, 'embed', 1, ?, ?, ?, '{}', ?, 0, ?, ?)`,
+        p.id,
+        p.name,
+        p.priority,
+        p.movie_url,
+        p.series_url,
+        p.note,
+        now,
+        now,
+      );
+    }
     run(
-      `INSERT OR IGNORE INTO providers (id, name, kind, enabled, priority, movie_url, series_url, headers, note, builtin, created_at, updated_at)
-       VALUES (?, ?, 'embed', 1, ?, ?, ?, '{}', ?, 0, ?, ?)`,
-      p.id,
-      p.name,
-      p.priority,
-      p.movie_url,
-      p.series_url,
-      p.note,
-      now,
+      `INSERT INTO meta (key, value, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      markerKey,
+      String(providers.length),
       now,
     );
   }
-  run(
-    `INSERT INTO meta (key, value, updated_at) VALUES (?, ?, ?)
-     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-    EMBED_SEED_MARKER,
-    String(DEFAULT_EMBED_PROVIDERS.length),
-    now,
-  );
 }
 
 export function seedProviders() {

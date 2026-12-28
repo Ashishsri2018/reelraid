@@ -63,7 +63,7 @@ Copy `.env.example` to `.env` and edit. Real environment variables take preceden
 | `DETAIL_TTL_HOURS` | `168` | Refresh interval for TMDB title details |
 | `SEASON_TTL_HOURS` | `168` | Refresh interval for TMDB season data |
 | `SEED_DEMO` | `true` | Seed the bundled demo catalog (`false` to skip) |
-| `SEED_EMBED_PROVIDERS` | `true` | Seed the 12 free embed providers once per database (`false` to skip) |
+| `SEED_EMBED_PROVIDERS` | `true` | Seed the 15 free embed providers (two batches, once per database; `false` to skip) |
 | `PROXY_TOKEN_TTL_HOURS` | `24` | Lifetime of signed proxy URLs |
 | `PROXY_CONNECT_TIMEOUT_MS` | `20000` | Upstream connect timeout in the proxy |
 | `PROXY_ALLOW_HOSTS` | — | Comma-separated extra hostnames allowed for cross-site nested HLS resources |
@@ -84,7 +84,7 @@ If `SECRET` is left unset, changing `data/secret.key` invalidates outstanding pr
 
 The built-in provider is `demo` ("Open Library"); it cannot be deleted or change kind, only disabled or reprioritized. Admins add providers on `/admin` → Providers.
 
-**Seeded free embed providers** (`SEED_EMBED_PROVIDERS=true`, default): on first boot of a database, 12 free no-key third-party embed players are inserted as ordinary editable `embed` rows (`builtin=0`). Each was opened in headless Chrome from a localhost iframe against TMDB movie 550 / series 1399 S1E1, and the top five were re-checked on movie 693134. Priority follows test order (lower first):
+**Seeded free embed providers** (`SEED_EMBED_PROVIDERS=true`, default): free, no-key third-party embed players are inserted as ordinary editable `embed` rows (`builtin=0`) in two seed batches. The original 12 (v1) were opened in headless Chrome from a localhost iframe against TMDB movie 550 / series 1399 S1E1, and the top five were re-checked on movie 693134. The 3 captcha-gated providers (v2) were checked on 2026-12-28 against TMDB 550 / 1399 S2E5 in a desktop Chrome session. Priority follows test order (lower first):
 
 | id | name | priority | movie URL | series URL | notes |
 |---|---|---|---|---|---|
@@ -100,8 +100,11 @@ The built-in provider is `demo` ("Open Library"); it cannot be deleted or change
 | `vidsrc` | VidSrc | 100 | `https://vidsrc.sh/embed/movie/{tmdb}` | `https://vidsrc.sh/embed/tv/{tmdb}/{season}/{episode}` | player loads; shows ads |
 | `vidlink` | VidLink | 110 | `https://vidlink.pro/movie/{tmdb}` | `https://vidlink.pro/tv/{tmdb}/{season}/{episode}` | player loads; some sources H.265/HEVC |
 | `2embed` | 2Embed | 120 | `https://www.2embed.cc/embed/{tmdb}` | `https://www.2embed.cc/embedtv/{tmdb}&s={season}&e={episode}` | player loads; expect play/ad click |
+| `autoembed` | AutoEmbed | 130 | `https://autoembed.me/movie/tmdb/{tmdb}` | `https://autoembed.me/tv/tmdb/{tmdb}-{season}-{episode}` | free embed API; in-frame interactive "rotate the circle to match the background" slider captcha before play |
+| `vixsrc` | VixSrc | 140 | `https://vixsrc.to/movie/{tmdb}` | `https://vixsrc.to/tv/{tmdb}/{season}/{episode}` | Cloudflare Turnstile "Verify you are human" checkbox; framing allowed, solve in-frame or in a new tab |
+| `multiembed` | MultiEmbed | 150 | `https://multiembed.mov/?video_id={tmdb}&tmdb=1` | `https://multiembed.mov/?video_id={tmdb}&tmdb=1&s={season}&e={episode}` | Cloudflare Turnstile check plus `X-Frame-Options: SAMEORIGIN` — solve in a new tab |
 
-Seeding is once per database: a meta marker (`default_embed_providers_v1`) records that it ran, so disabling, editing, or deleting any seeded provider in Admin → Providers sticks across restarts. Seeded rows only resolve on titles with a TMDB id, so the built-in demo titles still show only their direct streams. Set `SEED_EMBED_PROVIDERS=false` to skip seeding on a fresh database.
+Seeding is once per database per batch: meta markers `default_embed_providers_v1` (the original 12) and `default_embed_providers_v2` (the 3 captcha-gated providers) record that each ran. Existing databases pick up the v2 rows on next boot without re-inserting v1 rows an admin deleted, and disabling, editing, or deleting any seeded provider in Admin → Providers sticks across restarts. Seeded rows only resolve on titles with a TMDB id, so the built-in demo titles still show only their direct streams. Set `SEED_EMBED_PROVIDERS=false` to skip seeding on a fresh database.
 
 | | `direct` | `embed` |
 |---|---|---|
@@ -252,7 +255,7 @@ Node's built-in test runner (`node:test`) with seven suites:
 - `tests/proxy.test.mjs` — SSRF address classification, URL rejection, token sign/verify/tamper/expiry, HLS manifest rewriting, MP4 Range/HEAD passthrough, redirect handling, HLS master→variant→key/init/segment chain, bad manifests. Uses a public IP literal and a stubbed `fetch`; no external network.
 - `tests/api.test.mjs` — spawns the real server with a temp `DATA_DIR` and TMDB disabled: headers/CSP/SPA fallback/assets, art, home, browse, search, detail/seasons, sources (decode and verify signed tokens, source language metadata), `/api/providers`, watchlist isolation, progress, reports, validation.
 - `tests/admin.test.mjs` — admin auth on every route, overview counters and memory snapshot, provider validation, draft template testing (embed + direct against a local HTML server), provider CRUD with language metadata and validation, seeded provider list/order, built-in provider rules, disabling the demo provider, reports, TMDB-not-configured errors.
-- `tests/providers.test.mjs` — seeded embed resolution: priority order, movie URLs, series season/episode substitution (including 2Embed's `embedtv/&s=&e=` form), delete/disable stickiness across re-seeding, custom provider ordering, language/subtitle metadata persistence and public provider projection, demo direct sources.
+- `tests/providers.test.mjs` — seeded embed resolution: priority order, movie URLs, series season/episode substitution (including 2Embed's `embedtv/&s=&e=` form, AutoEmbed's `/tv/tmdb/{tmdb}-{s}-{e}` and MultiEmbed's query form), delete/disable stickiness across re-seeding, per-batch v2 seeding (deleted v1 rows stay gone, colliding admin ids win), custom provider ordering, language/subtitle metadata persistence and public provider projection, demo direct sources.
 - `tests/prefs.test.mjs` — preference defaults/normalization, localStorage read/write/corrupt-data recovery, favorite toggling, scoring/stable sorting, fallback notes, language labels, `savePrefs` persistence and `rr:prefs-changed` event.
 - `tests/memory.test.mjs` — `/proc/meminfo` and cgroup memory parser edge cases plus a live `getMemoryStats()` consistency check.
 - `tests/waf.test.mjs` — `X-Frame-Options` / CSP `frame-ancestors` classification, WAF/captcha page detection (Cloudflare challenge/block, Sucuri, Turnstile, reCAPTCHA), `probeEmbed()` browser headers, provider header forwarding, 64 KB body cap, timeout, cache hit/expiry, `annotateEmbedSources()` embeds-only behavior, and direct-stream/manifest WAF skip messages.
