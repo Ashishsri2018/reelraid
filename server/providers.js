@@ -534,6 +534,8 @@ function varsFor(row, season, episode) {
 /**
  * Resolves every browser-playable source for a title/episode.
  * - demo streams and streams from "direct" providers are verified, then wrapped in signed proxy URLs.
+ *   Sources that need no upstream headers also carry `directUrl`; the player asks consent before
+ *   loading it directly and falls back to the signed proxy URL on failure.
  * - "embed" providers (if an admin adds one) are returned as iframe URLs, flagged mode: "embed".
  */
 export async function resolveSources(row, { season = null, episode = null } = {}) {
@@ -557,6 +559,7 @@ export async function resolveSources(row, { season = null, episode = null } = {}
           language: p.language || s.language || '',
           subtitleLanguages: p.subtitleLanguages || [],
           url: `/api/proxy?t=${signProxyToken(s.url, {})}`,
+          directUrl: s.url,
           verified: 'demo',
         });
       });
@@ -617,6 +620,8 @@ export async function resolveSources(row, { season = null, episode = null } = {}
       language: p.language || '',
       subtitleLanguages: p.subtitleLanguages || [],
       url: `/api/proxy?t=${signProxyToken(url, p.headers)}`,
+      // Direct links are only safe when the stream needs no proxy-injected headers.
+      ...(Object.keys(p.headers || {}).length === 0 ? { directUrl: url } : {}),
       verified: 'checked',
     });
   }

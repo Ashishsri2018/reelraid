@@ -18,6 +18,62 @@ export function isSafeMediaUrl(raw) {
   return true; // relative or protocol-relative
 }
 
+export const DIRECT_CONSENT_KEY = 'rr_direct_consent_v1';
+
+/** Returns the source's direct URL when it is separate from the proxy URL and safe to load. */
+export function directPlaybackUrl(source) {
+  if (!source || typeof source !== 'object' || source.mode === 'embed') return '';
+  if (typeof source.directUrl !== 'string' || !source.directUrl) return '';
+  if (source.directUrl === source.url) return '';
+  return isSafeMediaUrl(source.directUrl) ? source.directUrl : '';
+}
+
+/** True when a source needs the viewer's approval before any directUrl request is made. */
+export function needsDirectConsent(source, consent = '') {
+  return consent !== 'allow' && consent !== 'deny' && Boolean(directPlaybackUrl(source));
+}
+
+/**
+ * Picks the URL to load for a source. Direct playback is used only after explicit viewer
+ * approval (`consent === 'allow'`) and only until that source falls back to the proxy.
+ */
+export function sourcePlaybackUrl(source, { consent = '', proxyFallback = false } = {}) {
+  if (!source || typeof source !== 'object') return '';
+  if (consent === 'allow' && !proxyFallback) {
+    const direct = directPlaybackUrl(source);
+    if (direct) return direct;
+  }
+  return typeof source.url === 'string' ? source.url : '';
+}
+
+/** True when a failed direct attempt should retry the same source through its signed proxy. */
+export function shouldFallbackToProxy(source, { consent = '', proxyFallback = false } = {}) {
+  return (
+    consent === 'allow' &&
+    !proxyFallback &&
+    typeof source?.url === 'string' &&
+    source.url.length > 0 &&
+    Boolean(directPlaybackUrl(source))
+  );
+}
+
+function readDirectConsent() {
+  try {
+    const value = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(DIRECT_CONSENT_KEY) : null;
+    return value === 'allow' || value === 'deny' ? value : '';
+  } catch {
+    return '';
+  }
+}
+
+function writeDirectConsent(value) {
+  try {
+    if (typeof sessionStorage !== 'undefined') sessionStorage.setItem(DIRECT_CONSENT_KEY, value);
+  } catch {
+    /* storage blocked — consent lasts for this player instance */
+  }
+}
+
 export function createPlayer({
   mount,
   sources,
@@ -72,6 +128,10 @@ export function createPlayer({
   let bannerDismissedFor = -1; // source id whose WAF banner was explicitly dismissed
   const suppressedProbes = new Set(); // source ids whose probe hint should not pop again during this load
   const failed = new Set();
+  let proxyFallback = new WeakSet(); // source objects that already fell back to their signed proxy URL
+  let directConsent = readDirectConsent(); // '' (ask) | 'allow' | 'deny', remembered per tab
+  let pendingConsent = null; // { index, auto, manual } while the direct-playback prompt is open
+  let mediaAttempt = 0; // invalidates stale <video> error microtasks across same-source reloads
 
   /* ------------------------------- DOM ------------------------------- */
 
@@ -158,6 +218,34 @@ export function createPlayer({
         failNextBtn,
         failRetryBtn,
         h('button', { class: 'btn btn-ghost', type: 'button', onclick: () => window.dispatchEvent(new CustomEvent('rr:report-source')) }, 'Report a problem'),
+      ),
+    ),
+  );
+
+  /* --------------------------- direct playback consent --------------------------- */
+
+  const consentText = h('p', { class: 'fail-text' }, '');
+  const consentDirectBtn = h(
+    'button',
+    { class: 'btn btn-primary', type: 'button', onclick: () => chooseDirectConsent('allow') },
+    icon('play', 18),
+    'Play direct',
+  );
+  const consentProxyBtn = h(
+    'button',
+    { class: 'btn btn-ghost', type: 'button', onclick: () => chooseDirectConsent('deny') },
+    'Use proxy',
+  );
+  const consentOverlay = h(
+    'div',
+    { class: 'player-fail direct-consent hidden', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Direct playback' },
+    h('div', { class: 'fail-card' },
+      h('div', { class: 'fail-mark direct-mark' }, icon('play', 30)),
+      h('h3', null, 'Play directly from the provider?'),
+      consentText,
+      h('div', { class: 'end-actions' },
+        consentDirectBtn,
+        consentProxyBtn,
       ),
     ),
   );
@@ -295,6 +383,7 @@ export function createPlayer({
     failOverlay,
     nextOverlay,
     replayOverlay,
+    consentOverlay,
     controls,
   );
   mount.replaceChildren(root);
@@ -754,6 +843,8 @@ export function createPlayer({
 
   function teardownMedia({ keepResume = true, blankEmbed = true } = {}) {
     if (keepResume) captureResumePoint();
+    mediaAttempt += 1;
+    hideDirectConsent();
     closeMenus({ quiet: true });
     clearTimeout(idleTimer);
     idleTimer = null;
@@ -806,9 +897,59 @@ export function createPlayer({
     resetStallClock();
   }
 
+  function hideDirectConsent() {
+    pendingConsent = null;
+    consentOverlay.classList.add('hidden');
+  }
+
+  function showDirectConsent(index, source, { auto = false, manual = false } = {}) {
+    pendingConsent = { index, auto, manual };
+    mode = 'video';
+    root.classList.remove('is-embed', 'is-failed', 'is-playing');
+    root.classList.add('is-idle');
+    root.dataset.state = 'consent';
+    video.classList.add('hidden');
+    iframe.classList.add('hidden');
+    setLoading(false);
+    showBigPlay(false);
+    hideEndOverlays();
+    setMediaSessionState('none');
+    consentText.textContent = `${source.providerName || 'This source'} offers a direct link. Direct playback loads the stream straight from the provider and saves Reelraid server bandwidth; if it is blocked, playback retries through the proxy. This choice is remembered for this tab.`;
+    consentOverlay.classList.remove('hidden');
+  }
+
+  function chooseDirectConsent(choice) {
+    if (destroyed) return;
+    const pending = pendingConsent;
+    if (!pending) return;
+    directConsent = choice === 'allow' ? 'allow' : 'deny';
+    writeDirectConsent(directConsent);
+    pendingConsent = null;
+    consentOverlay.classList.add('hidden');
+    loadSource(pending.index, { auto: pending.auto, manual: pending.manual, skipConsent: true });
+  }
+
+  function activeSourceUrl(source) {
+    return sourcePlaybackUrl(source, {
+      consent: directConsent,
+      proxyFallback: Boolean(source && proxyFallback.has(source)),
+    });
+  }
+
   function failCurrent(reason) {
     if (destroyed || currentIndex < 0) return;
     const failedSource = currentSource;
+    if (
+      shouldFallbackToProxy(failedSource, {
+        consent: directConsent,
+        proxyFallback: proxyFallback.has(failedSource),
+      })
+    ) {
+      proxyFallback.add(failedSource);
+      toast(`${failedSource?.providerName || 'Source'} direct link failed (${reason || 'unavailable'}) — retrying through the proxy`, 'warn', 3600);
+      loadSource(currentIndex, { auto: true, skipConsent: true });
+      return;
+    }
     failed.add(currentIndex);
     teardownMedia({ keepResume: true });
 
@@ -1365,7 +1506,7 @@ export function createPlayer({
     idleTimer = null;
   }
 
-  function loadSource(index, { auto = false, manual = false } = {}) {
+  function loadSource(index, { auto = false, manual = false, skipConsent = false } = {}) {
     if (destroyed || index < 0 || index >= sources.length) return;
     // Embed-to-embed switches navigate the iframe straight to the next URL (no intermediate about:blank).
     teardownMedia({ blankEmbed: sources[index]?.mode !== 'embed' });
@@ -1379,6 +1520,12 @@ export function createPlayer({
     closeMenus({ quiet: true });
     updateSubtitleUi();
     updateQualityUi();
+
+    // Direct links are never fetched before the viewer explicitly approves them.
+    if (!skipConsent && needsDirectConsent(currentSource, directConsent)) {
+      showDirectConsent(index, currentSource, { auto, manual });
+      return;
+    }
 
     if (currentSource.mode === 'embed') {
       mode = 'embed';
@@ -1406,7 +1553,16 @@ export function createPlayer({
 
     mode = 'video';
     root.dataset.state = 'loading';
-    setLoading(true, auto ? `Trying ${currentSource.providerName}…` : 'Loading stream…');
+    const playbackUrl = activeSourceUrl(currentSource);
+    const usingProxyFallback = proxyFallback.has(currentSource);
+    setLoading(
+      true,
+      usingProxyFallback
+        ? 'Direct link failed — retrying through the proxy…'
+        : auto
+          ? `Trying ${currentSource.providerName}…`
+          : 'Loading stream…',
+    );
     video.classList.remove('hidden');
     iframe.classList.add('hidden');
 
@@ -1481,31 +1637,33 @@ export function createPlayer({
           }
           failCurrent(data.details || 'HLS error');
         });
-        if (!isSafeMediaUrl(currentSource.url)) { failCurrent('unsafe source URL'); return; }
+        if (!isSafeMediaUrl(playbackUrl)) { failCurrent('unsafe source URL'); return; }
         instance.attachMedia(video);
-        instance.loadSource(currentSource.url);
+        instance.loadSource(playbackUrl);
       } else if (nativeHls) {
-        if (!isSafeMediaUrl(currentSource.url)) { failCurrent('unsafe source URL'); return; }
-        video.src = currentSource.url;
+        if (!isSafeMediaUrl(playbackUrl)) { failCurrent('unsafe source URL'); return; }
+        video.src = playbackUrl;
       } else {
         // Let the async failover path run after this call stack.
         setTimeout(() => failCurrent('HLS is not supported in this browser'), 0);
       }
     } else {
-      if (!isSafeMediaUrl(currentSource.url)) { failCurrent('unsafe source URL'); return; }
-      video.src = currentSource.url;
+      if (!isSafeMediaUrl(playbackUrl)) { failCurrent('unsafe source URL'); return; }
+      video.src = playbackUrl;
     }
   }
 
   function selectSource(index) {
     if (destroyed || index < 0 || index >= sources.length) return;
     failed.delete(index);
+    proxyFallback.delete(sources[index]);
     loadSource(index, { manual: true });
   }
 
   function retryAll() {
     const target = currentIndex >= 0 && currentIndex < sources.length ? currentIndex : preferredStart;
     failed.clear();
+    proxyFallback = new WeakSet();
     lastSentAt = 0;
     failOverlay.classList.add('hidden');
     root.classList.remove('is-failed');
@@ -1732,10 +1890,12 @@ export function createPlayer({
       if (!video.getAttribute('src')) return;
       const code = video.error?.code;
       const failedSource = currentSource;
+      const attempt = mediaAttempt;
       // Defer one tick and re-validate identity (L18): a rapid A->B switch must not
-      // let A's queued error fail B. Source objects are stable per load.
+      // let A's queued error fail B. Source objects are stable per load, so the
+      // attempt token also guards a directUrl -> proxy reload of the same source.
       queueMicrotask(() => {
-        if (destroyed || currentSource !== failedSource) return;
+        if (destroyed || mediaAttempt !== attempt || currentSource !== failedSource) return;
         failCurrent(code === 4 ? 'format not supported' : 'source unreachable');
       });
     },

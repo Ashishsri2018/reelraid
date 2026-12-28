@@ -173,11 +173,22 @@ test('resolveStremioItem signs direct media with cross-host capability and sanit
   assert.equal(payload.u, 'https://93.184.216.34/movie.mkv?sig=1');
   assert.equal(payload.x, true);
   assert.deepEqual(payload.h, { Referer: 'https://ref.example/  X-Evil: 1', 'User-Agent': 'Agent/1.0' });
+  assert.equal(Object.hasOwn(res, 'directUrl'), false);
 
   const hls = await resolveStremioItem({ url: 'https://93.184.216.34/master.m3u8', resolve: false });
   assert.equal(hls.ok, true);
   assert.equal(hls.kind, 'hls');
   assert.deepEqual(proxyPayload(hls.url).h, {});
+  assert.equal(hls.directUrl, 'https://93.184.216.34/master.m3u8');
+
+  // Disallowed headers are dropped by sanitization, so the stream needs no proxy headers.
+  const droppedHeaders = await resolveStremioItem({
+    url: 'https://93.184.216.34/open.mp4',
+    headers: { Cookie: 'drop-me', Referer: '\r\n' },
+  });
+  assert.equal(droppedHeaders.ok, true);
+  assert.equal(droppedHeaders.directUrl, 'https://93.184.216.34/open.mp4');
+  assert.deepEqual(proxyPayload(droppedHeaders.url).h, {});
   assert.equal(calls.length, 0);
 
   assert.deepEqual(await resolveStremioItem(null), { ok: false, error: 'Invalid stream link.' });
@@ -284,6 +295,7 @@ test('resolveStremioItem resolves a HubCloud HTML chain through hubcloud.php to 
   assert.equal(payload.u, direct);
   assert.equal(payload.h.Referer, 'https://hubcloud.mov/');
   assert.equal(payload.h['User-Agent'], 'Agent/1.0');
+  assert.equal(Object.hasOwn(res, 'directUrl'), false);
   assert.deepEqual(
     calls.map((c) => c.url),
     [root, hub, direct],
@@ -310,6 +322,7 @@ test('resolveStremioItem prefers direct media links on a HubCloud page over inte
   assert.equal(res.ok, true);
   assert.equal(res.kind, 'mkv');
   assert.equal(proxyPayload(res.url).u, direct);
+  assert.equal(res.directUrl, direct);
   assert.deepEqual(
     calls.map((c) => c.url),
     [root, direct],
@@ -495,12 +508,15 @@ test('resolveStremioItems keeps item order and isolates per-item failures', asyn
   assert.equal(results[0].ok, true);
   assert.equal(results[0].kind, 'mkv');
   assert.equal(proxyPayload(results[0].url).u, 'https://93.184.216.34/direct.mkv');
+  assert.equal(results[0].directUrl, 'https://93.184.216.34/direct.mkv');
   assert.equal(results[1].ok, true);
   assert.equal(results[1].kind, 'hls');
+  assert.equal(results[1].directUrl, 'https://93.184.216.34/direct.m3u8');
   assert.deepEqual(results[2], { ok: false, error: 'Invalid stream link.' });
   assert.equal(results[3].ok, true);
   assert.equal(results[3].kind, 'mkv');
   assert.equal(proxyPayload(results[3].url).u, redirectTarget);
+  assert.equal(results[3].directUrl, redirectTarget);
   assert.deepEqual(results[4], { ok: false, error: 'No playable media found at that link.' });
   assert.deepEqual(results[5], { ok: false, error: 'Unsupported stream link.' });
 

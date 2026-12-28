@@ -887,7 +887,8 @@ async function postStremioBatch(items, { signal, fetchImpl, endpoint }) {
  * Turns browser-fetched Stremio sources into playable proxy sources. Direct media links are
  * signed by `POST /api/stremio/proxy`; known pages are resolved there first. Sources are sent in
  * batches of at most 20, failed links are dropped, and surviving sources keep their id/order with
- * `resolvedFrom` pointing at the original stream URL.
+ * `resolvedFrom` pointing at the original stream URL. A server-provided `directUrl` is kept only
+ * when it passes the same public HTTPS/loopback URL rules as addon URLs.
  */
 export async function enrichStremioSources(
   sources,
@@ -935,13 +936,17 @@ export async function enrichStremioSources(
           dropped += 1;
           continue;
         }
-        enriched.push({
+        const direct = parseAllowedUrl(item.directUrl);
+        const next = {
           ...src,
           url: item.url,
           kind: item.kind,
           needsResolve: false,
           resolvedFrom: src.url,
-        });
+        };
+        if (direct) next.directUrl = direct.href;
+        else delete next.directUrl;
+        enriched.push(next);
       }
     }
     return { ok: true, sources: enriched, dropped };

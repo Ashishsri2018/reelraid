@@ -2541,6 +2541,11 @@ textarea.input {
   color: var(--warn);
 }
 
+.direct-mark {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text);
+}
+
 .waf-steps {
   text-align: left;
 }

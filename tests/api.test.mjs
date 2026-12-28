@@ -392,8 +392,10 @@ test('movie sources are signed proxy URLs for verified demo streams', async () =
   const hdPayload = decodeProxyToken(hd.url);
   assert.equal(hdPayload.u, 'https://archive.org/download/Sintel/sintel-2048-stereo.mp4');
   assert.deepEqual(hdPayload.h, {});
+  assert.equal(hd.directUrl, hdPayload.u);
   const sdPayload = decodeProxyToken(sd.url);
   assert.equal(sdPayload.u, 'https://archive.org/download/Sintel/sintel-2048-stereo_512kb.mp4');
+  assert.equal(sd.directUrl, sdPayload.u);
   assert.equal(sd.label, 'MP4 · 240p');
 
   const tos = await s.get('/api/titles/tears-of-steel-2012/sources');
@@ -406,10 +408,12 @@ test('movie sources are signed proxy URLs for verified demo streams', async () =
     decodeProxyToken(tos.json.sources[0].url).u,
     'https://demo.unified-streaming.com/k8s/features/stable/video/tears-of-steel/tears-of-steel.ism/.m3u8',
   );
+  assert.equal(tos.json.sources[0].directUrl, decodeProxyToken(tos.json.sources[0].url).u);
   assert.equal(
     decodeProxyToken(tos.json.sources[1].url).u,
     'https://archive.org/download/Tears-of-Steel/tears_of_steel_720p.mp4',
   );
+  assert.equal(tos.json.sources[1].directUrl, decodeProxyToken(tos.json.sources[1].url).u);
   assert.ok(tos.json.sources.every((s) => s.language === 'en' && Array.isArray(s.subtitleLanguages) && s.subtitleLanguages.length === 0));
 });
 
@@ -779,6 +783,7 @@ test('Stremio proxy route signs direct links and keeps per-item failures', async
   assert.equal(mkvPayload.u, 'https://93.184.216.34/movie.mkv');
   assert.equal(mkvPayload.x, 1);
   assert.deepEqual(mkvPayload.h, { Referer: 'https://ref.example/  X-Evil: 1', 'User-Agent': 'Agent/1.0' });
+  assert.equal(Object.hasOwn(mkv, 'directUrl'), false);
 
   assert.equal(hls.ok, true);
   assert.equal(hls.kind, 'hls');
@@ -786,6 +791,7 @@ test('Stremio proxy route signs direct links and keeps per-item failures', async
   assert.equal(hlsPayload.u, 'https://93.184.216.34/master.m3u8');
   assert.equal(hlsPayload.x, 1);
   assert.deepEqual(hlsPayload.h, {});
+  assert.equal(hls.directUrl, 'https://93.184.216.34/master.m3u8');
 
   assert.deepEqual(badScheme, { ok: false, error: 'Invalid stream link.' });
   assert.deepEqual(unsupported, { ok: false, error: 'Unsupported stream link.' });
@@ -795,6 +801,7 @@ test('Stremio proxy route signs direct links and keeps per-item failures', async
   const mp4Payload = decodeProxyToken(mp4.url);
   assert.deepEqual(mp4Payload.h, { Origin: 'https://site.example' });
   assert.equal(mp4Payload.x, 1);
+  assert.equal(Object.hasOwn(mp4, 'directUrl'), false);
 });
 
 test('proxy route is mounted on the public API and rejects unsigned requests', async () => {

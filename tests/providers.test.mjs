@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -12,6 +13,7 @@ process.env.TMDB_READ_TOKEN = '';
 process.env.ADMIN_TOKEN = 'test-admin-token';
 process.env.SECRET = 'test-secret';
 process.env.REELRAID_ALLOW_PRIVATE_FETCH = '1'; // probe tests target a local mock server
+process.env.FFPROBE_PATH = path.join(dataDir, 'missing-ffprobe'); // force container/content-type checks
 
 const providers = await import('../server/providers.js');
 const {
@@ -246,7 +248,58 @@ test('custom embed providers join resolution by priority and demo rows stay dire
   const demo = await resolveSources({ id: 'demo:sintel', tmdb_id: null, type: 'movie', slug: 'sintel-2010', source: 'demo' });
   assert.equal(demo.sources.length, 2);
   assert.ok(demo.sources.every((s) => s.mode === 'direct' && s.providerId === 'demo' && s.url.startsWith('/api/proxy?t=')));
+  assert.ok(demo.sources.every((s) => /^https:\/\//.test(s.directUrl) && s.directUrl !== s.url));
   assert.ok(demo.skipped.length === 16 && demo.skipped.every((s) => s.reason === 'needs a TMDB id'));
+});
+
+test('direct providers expose directUrl only when no upstream headers are required', async () => {
+  const server = http.createServer((req, res) => {
+    if (req.url.startsWith('/plain.mp4') || req.url.startsWith('/headers.mp4')) {
+      res.writeHead(206, {
+        'Content-Type': 'video/mp4',
+        'Content-Range': 'bytes 0-3/4',
+        'Content-Length': '4',
+      });
+      res.end(Buffer.from([0, 0, 0, 0]));
+      return;
+    }
+    res.writeHead(404, { 'Content-Type': 'text/plain' });
+    res.end('missing');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    saveProvider({
+      id: 'direct-plain',
+      name: 'Direct Plain',
+      kind: 'direct',
+      movieUrl: `${base}/plain.mp4?tmdb={tmdb}`,
+      priority: 5,
+    });
+    saveProvider({
+      id: 'direct-headers',
+      name: 'Direct Headers',
+      kind: 'direct',
+      movieUrl: `${base}/headers.mp4?tmdb={tmdb}`,
+      priority: 6,
+      headers: { Referer: 'https://ref.example/' },
+    });
+    const { sources, skipped } = await resolveSources(movieRow);
+    const plain = sources.find((s) => s.providerId === 'direct-plain');
+    const withHeaders = sources.find((s) => s.providerId === 'direct-headers');
+    assert.equal(skipped.some((s) => s.providerId === 'direct-plain' || s.providerId === 'direct-headers'), false);
+    assert.ok(plain && withHeaders);
+    assert.equal(plain.url.startsWith('/api/proxy?t='), true);
+    assert.equal(plain.directUrl, `${base}/plain.mp4?tmdb=550`);
+    assert.equal(withHeaders.url.startsWith('/api/proxy?t='), true);
+    assert.equal(Object.hasOwn(withHeaders, 'directUrl'), false);
+    // Direct providers sort ahead of embeds by priority.
+    assert.deepEqual(sources.slice(0, 2).map((s) => s.providerId), ['direct-plain', 'direct-headers']);
+  } finally {
+    deleteProvider('direct-plain');
+    deleteProvider('direct-headers');
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
 
 test('captcha provider batch seeds once into existing databases without reviving deleted rows', async () => {

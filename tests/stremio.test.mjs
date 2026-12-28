@@ -1009,6 +1009,40 @@ test('enrichStremioSources validates proxy results and preserves source identity
   assert.equal(sources[0].url, 'https://cdn.example/movie.mkv', 'input sources are not mutated');
 });
 
+test('enrichStremioSources keeps only validated directUrl values', async () => {
+  const sources = [
+    { id: 'a', url: 'https://cdn.example/a.mp4', kind: 'mp4' },
+    { id: 'b', url: 'https://cdn.example/b.mp4', kind: 'mp4' },
+    { id: 'c', url: 'https://cdn.example/c.mp4', kind: 'mp4' },
+    { id: 'd', url: 'https://cdn.example/d.mp4', kind: 'mp4' },
+    { id: 'e', url: 'https://cdn.example/e.mp4', kind: 'mp4', directUrl: 'https://stale.example/e.mp4' },
+    { id: 'f', url: 'https://cdn.example/f.mp4', kind: 'mp4' },
+  ];
+  const out = await enrichStremioSources(sources, {
+    fetchImpl: async () =>
+      jsonResponse({
+        results: [
+          { ok: true, url: '/api/proxy?t=a.sig', kind: 'mp4', directUrl: 'https://cdn.example/a-direct.mp4' },
+          { ok: true, url: '/api/proxy?t=b.sig', kind: 'mp4', directUrl: 'https://127.0.0.1/b.mp4' },
+          { ok: true, url: '/api/proxy?t=c.sig', kind: 'mp4', directUrl: 'https://user:pass@cdn.example/c.mp4' },
+          { ok: true, url: '/api/proxy?t=d.sig', kind: 'mp4', directUrl: 'http://cdn.example/d.mp4' },
+          { ok: true, url: '/api/proxy?t=e.sig', kind: 'mp4' },
+          { ok: true, url: '/api/proxy?t=f.sig', kind: 'mp4', directUrl: 'http://127.0.0.1:9000/f.mp4' },
+        ],
+      }),
+  });
+  assert.equal(out.ok, true);
+  assert.equal(out.dropped, 0);
+  assert.equal(out.sources.length, 6);
+  assert.equal(out.sources[0].url, '/api/proxy?t=a.sig');
+  assert.equal(out.sources[0].directUrl, 'https://cdn.example/a-direct.mp4');
+  assert.equal(out.sources[5].directUrl, 'http://127.0.0.1:9000/f.mp4');
+  for (const i of [1, 2, 3, 4]) {
+    assert.equal(Object.hasOwn(out.sources[i], 'directUrl'), false, `source ${out.sources[i].id}`);
+  }
+  assert.equal(sources[0].url, 'https://cdn.example/a.mp4', 'input sources are not mutated');
+});
+
 test('enrichStremioSources batches at 20 in parallel and keeps order', async () => {
   const count = STREMIO_ENRICH_BATCH_SIZE * 2 + 3;
   const sources = Array.from({ length: count }, (_, i) => ({

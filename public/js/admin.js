@@ -419,7 +419,7 @@ export function adminView(el, ctx) {
             { class: 'admin-list' },
             h('li', null, 'Every direct provider URL is fetched first — HTTP range check plus ffprobe codec allowlist (H.264, VP8, VP9, AV1 video; AAC, MP3, Opus, Vorbis, FLAC audio).'),
             h('li', null, 'Streams that fail the check are hidden from the site and listed under the player as skipped with a reason.'),
-            h('li', null, 'All direct streams run through the signed /api/proxy (HLS manifests rewritten, range passthrough for MP4) so hotlinking headers and CORS never block the browser.'),
+            h('li', null, 'Every source carries a signed /api/proxy URL (HLS manifests rewritten, range passthrough for MP4). Sources that need no upstream headers also offer a direct link: the player asks the viewer first, remembers the choice for the tab, and retries the same source through the proxy if the direct link fails.'),
             h('li', null, 'The bundled Open Library titles are hand-verified and always available with no extra setup.'),
           ),
         ),
@@ -650,7 +650,7 @@ export function adminView(el, ctx) {
     const kindSelect = h(
       'select',
       { class: 'select', disabled: builtin },
-      h('option', { value: 'direct', selected: (existing?.kind || 'direct') === 'direct' }, 'Direct — MP4 / WebM / HLS proxied and verified'),
+      h('option', { value: 'direct', selected: (existing?.kind || 'direct') === 'direct' }, 'Direct — MP4 / WebM / HLS verified (direct when header-free, proxy fallback)'),
       h('option', { value: 'embed', selected: existing?.kind === 'embed' }, 'Embed — third-party iframe'),
     );
     const movieInput = h('input', {

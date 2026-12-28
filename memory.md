@@ -138,3 +138,29 @@ Running log of changes shipped each session.
 
 - No implementation yet. Recommended first build step if approved: Option-A direct-first + same-source proxied fallback for empty-header sources (demo/headerless direct/headerless Stremio finals), then a cached browser-condition eligibility probe, then the bundled-plugin runtime (Brellor/Jyniq tier only, per-plugin default-disabled).
 - Unproven by POC: cross-egress IP affinity (single test IP), long-form direct stability, mobile Safari native HLS.
+
+## 2026-12-28 — Approval-gated direct playback with same-source proxy fallback
+
+### What changed
+
+- **`server/providers.js`** — demo streams and direct providers whose sanitized headers are empty now attach `directUrl` alongside the existing signed proxy `url`; direct providers with configured headers remain proxy-only (no `directUrl`).
+- **`server/stremio-media.js`** — `signedMediaResult()` adds `directUrl` (the final target URL) only when sanitized headers are empty, covering direct media links and resolved pages.
+- **`public/js/stremio.js`** — `enrichStremioSources()` validates any server `directUrl` through `parseAllowedUrl`, copies valid values onto the enriched source, and deletes invalid/stale ones.
+- **`public/js/player.js`** — exported `DIRECT_CONSENT_KEY`, `directPlaybackUrl`, `needsDirectConsent`, `sourcePlaybackUrl`, `shouldFallbackToProxy`. Added the `.direct-consent` dialog (**Play direct** / **Use proxy**) that appears before any media request for sources with `directUrl`; consent is stored per tab in `sessionStorage['rr_direct_consent_v1']` (`'allow'`/`'deny'`). With `'allow'`, a direct failure retries the same source once through its signed proxy (per-player `proxyFallback` WeakSet + toast) before counting the source failed; `selectSource` clears that source's fallback mark, `retryAll` resets the WeakSet, and `mediaAttempt` guards stale video error microtasks across the reload. Selecting another source while the prompt is open clears it without storing a choice.
+- **`public/css/app.css`** — `.direct-mark` icon style for the consent dialog.
+- **`public/js/admin.js`** — updated "How playback stays browser-safe" copy and the direct-provider kind option to describe consent-gated direct playback and proxy fallback.
+- **Tests (`115/115` passing, 10 suites)** — new `tests/player.test.mjs` (helper semantics); `tests/api.test.mjs`, `tests/providers.test.mjs`, `tests/stremio-media.test.mjs`, `tests/stremio.test.mjs` assert `directUrl` presence/absence, header gating, validation and removal.
+- **Docs** — `README.md`, `architecture.md`, `known-issues.md` updated for the consent prompt, per-tab storage key, `directUrl` shape, fallback and browser-visibility tradeoff.
+- **Smoke** (`/tmp/opencode/smoke-direct-consent.cjs` against local dev server `127.0.0.1:8090`, mocked `/sources`, direct CDN and `/api/proxy` routes): no direct/proxy media request before clicking; **Use proxy** stores `'deny'` and survives reload without prompting; **Play direct** stores `'allow'`, plays direct, survives reload and applies to later sources in the tab; failing direct C retries the same source through its signed proxy without failing the source; `selectSource` clears fallback (direct retried on re-select); both direct+proxy failure shows the fail overlay and **Try again** resets fallback, retries direct then proxy successfully; proxy-only sources skip the prompt, abandoning an open prompt by switching sources hides it without writing consent.
+
+### Decisions / invariants
+
+- Direct playback happens only after explicit viewer approval; there is no direct-first auto-load path. Both consent interpretations are covered by the two buttons: **Play direct** (`'allow'`) and **Use proxy** (`'deny'`).
+- `url` is always the signed `/api/proxy?t=…` token (compatibility, restore keys, dedupe, fallback); `directUrl` is optional and only present for header-free demo/direct/Stremio results.
+- A failed approved direct attempt falls back to the same source's proxy once; proxy failure then follows normal failover. Fallback does not mark the source failed and does not change the stored consent.
+- Plugin system remains deferred; this is the direct-playback half of the feasibility plan only.
+
+### Open follow-ups
+
+- Phase 2 (optional): browser-condition eligibility probe in `server/streamcheck.js` cached in `stream_checks`.
+- Commit, push `main`, deploy Render (`srv-dcohfddckfvc738nqc6g`), verify live behavior.

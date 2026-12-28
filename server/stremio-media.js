@@ -144,6 +144,13 @@ function signedProxyUrl(target, headers) {
   return `/api/proxy?t=${token}`;
 }
 
+/** Signs the proxy URL and exposes the raw target as directUrl only when no headers are needed. */
+function signedMediaResult(target, kind, headers) {
+  const result = { ok: true, url: signedProxyUrl(target, headers), kind };
+  if (Object.keys(headers).length === 0) result.directUrl = target;
+  return result;
+}
+
 /* ------------------------------------------------------------------ */
 /* Bounded upstream probes                                             */
 /* ------------------------------------------------------------------ */
@@ -371,7 +378,7 @@ export async function resolveStremioItem(item, { signal } = {}) {
   const headers = sanitizeUpstreamHeaders(item.headers);
   const media = classifyStremioMedia(parsed.href);
   if (media) {
-    return { ok: true, url: signedProxyUrl(media.url, headers), kind: media.kind };
+    return signedMediaResult(media.url, media.kind, headers);
   }
 
   const page = classifyResolvablePage(parsed.href);
@@ -387,7 +394,7 @@ export async function resolveStremioItem(item, { signal } = {}) {
     if (timeout.signal.aborted) return { ok: false, error: 'Timed out resolving the stream link.' };
     if (signal?.aborted) return { ok: false, error: 'Cancelled.' };
     if (!resolved) return { ok: false, error: 'No playable media found at that link.' };
-    return { ok: true, url: signedProxyUrl(resolved.url, headers), kind: resolved.kind };
+    return signedMediaResult(resolved.url, resolved.kind, headers);
   } catch (err) {
     if (timeout.signal.aborted) return { ok: false, error: 'Timed out resolving the stream link.' };
     if (signal?.aborted) return { ok: false, error: 'Cancelled.' };
