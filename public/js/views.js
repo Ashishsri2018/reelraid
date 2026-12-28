@@ -1,5 +1,5 @@
 import { api, sendProgressBeacon } from './api.js';
-import { createPlayer } from './player.js';
+import { createPlayer, downloadFileName, downloadFileTarget } from './player.js';
 import {
   loadPrefs,
   sortSources,
@@ -1462,6 +1462,11 @@ export function watchView(el, ctx, params = {}) {
 
     const backHref = titleHref(detail);
     const playerMount = h('div', { class: 'player-mount' });
+    // Helper buttons and the download action live under the player so they never cover embed controls.
+    const embedToolsHost = h('div', { class: 'embed-tools-host' });
+    const downloadHost = h('div', { class: 'download-host' });
+    const underBar = h('div', { class: 'watch-underbar hidden' }, downloadHost, embedToolsHost);
+    const playerShell = h('div', { class: 'player-shell' }, playerMount, underBar);
     let activeSourceIndex = -1;
 
     function persistActiveSource(source) {
@@ -1679,6 +1684,40 @@ export function watchView(el, ctx, params = {}) {
       return `${favorite ? '★ ' : ''}${main}${tail.length ? ` · ${tail.join(' · ')}` : ''}`;
     }
 
+    function syncUnderbar() {
+      const active = sources[activeSourceIndex] || null;
+      const target = downloadFileTarget(active);
+      if (target) {
+        const filename = downloadFileName({
+          title: detail.title,
+          year: detail.year,
+          season: isSeries ? season : null,
+          episode: isSeries ? episode : null,
+          ext: target.ext,
+        });
+        const href = /^\/api\/proxy\?/i.test(target.href)
+          ? `${target.href}&fn=${encodeURIComponent(filename)}`
+          : target.href;
+        downloadHost.replaceChildren(
+          h(
+            'a',
+            {
+              class: 'btn btn-ghost btn-sm download-btn',
+              href,
+              download: filename,
+              title: `Download ${filename}`,
+              'aria-label': `Download ${filename}`,
+            },
+            icon('download', 16),
+            h('span', null, 'Download'),
+          ),
+        );
+      } else {
+        downloadHost.replaceChildren();
+      }
+      underBar.classList.toggle('hidden', !target && active?.mode !== 'embed');
+    }
+
     function syncSourceMenus(active) {
       if (active && active.origin !== 'stremio') sourceSelect.value = active.id;
       else sourceSelect.selectedIndex = -1;
@@ -1739,6 +1778,7 @@ export function watchView(el, ctx, params = {}) {
       const notes = preferenceNotes(sources, prefs, active);
       prefNote.textContent = notes.join(' ');
       prefNote.classList.toggle('hidden', notes.length === 0);
+      syncUnderbar();
     }
 
     function rebuildSourceOptions() {
@@ -1915,7 +1955,7 @@ export function watchView(el, ctx, params = {}) {
       for (const src of accepted) sources.push(src);
       rebuildSourceOptions();
       if (player) {
-        if (stage.firstElementChild !== playerMount) stage.replaceChildren(playerMount);
+        if (stage.firstElementChild !== playerShell) stage.replaceChildren(playerShell);
         const restoreSrc = pendingRestore
           ? accepted.find((src) => sourceMatchesWatchRestore(src, pendingRestore))
           : null;
@@ -2078,7 +2118,7 @@ export function watchView(el, ctx, params = {}) {
 
     function ensurePlayer() {
       if (player || disposed || !sources.length) return player;
-      if (stage.firstElementChild !== playerMount) stage.replaceChildren(playerMount);
+      if (stage.firstElementChild !== playerShell) stage.replaceChildren(playerShell);
       try {
         prefs = loadPrefs();
         orderedSources = sortSources(sources, prefs);
@@ -2095,6 +2135,7 @@ export function watchView(el, ctx, params = {}) {
         }
         player = createPlayer({
           mount: playerMount,
+          embedToolsHost,
           sources: sources.slice(),
           startIndex: initialRawIndex,
           poster: detail.backdrop || '',
@@ -2208,7 +2249,7 @@ export function watchView(el, ctx, params = {}) {
     );
 
     const stage = h('div', { class: 'watch-stage' });
-    if (sources.length) stage.appendChild(playerMount);
+    if (sources.length) stage.appendChild(playerShell);
 
     const layout = h(
       'div',

@@ -71,6 +71,42 @@ export function safeDirectUrl(raw) {
   return '';
 }
 
+const DOWNLOADABLE_KINDS = new Set(['mp4', 'webm', 'mkv']);
+
+/**
+ * Returns `{ href, ext }` when the source is a single-file direct stream that can be
+ * downloaded; null for embeds, HLS manifests and unknown kinds. Proxy URLs get `dl=1`
+ * so the server answers with an attachment disposition.
+ */
+export function downloadFileTarget(source) {
+  if (!source || typeof source !== 'object' || source.mode === 'embed') return null;
+  if (typeof source.url !== 'string' || !source.url || !isSafeMediaUrl(source.url)) return null;
+  const kind = String(source.kind || '').toLowerCase();
+  if (!DOWNLOADABLE_KINDS.has(kind)) return null;
+  let href = source.url;
+  if (/^\/api\/proxy(?:\?|$)/i.test(href)) href += `${href.includes('?') ? '&' : '?'}dl=1`;
+  return { href, ext: kind };
+}
+
+/** Builds a safe suggested filename for a downloaded movie or episode. */
+export function downloadFileName({ title, year, season, episode, ext } = {}) {
+  const clean =
+    String(title || 'download')
+      .normalize('NFKC')
+      .replace(/[\\/:*?"<>|\u0000-\u001f\u007f]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 120)
+      .replace(/[. ]+$/g, '') || 'download';
+  const hasEpisode = Number.isInteger(season) && Number.isInteger(episode);
+  const suffix = hasEpisode
+    ? ` S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}`
+    : year
+      ? ` (${year})`
+      : '';
+  return `${clean}${suffix}.${ext}`;
+}
+
 /** Returns the source's direct URL when it is separate from the proxy URL and safe to load. */
 export function directPlaybackUrl(source) {
   if (!source || typeof source !== 'object' || source.mode === 'embed') return '';
@@ -152,6 +188,7 @@ export function createPlayer({
   next = null, // { label: 'S1 E2 · Name', onPlay: fn }
   prev = null, // { label: 'S1 E0 · Name', onPlay: fn }
   media = null, // { title, artist, album, artwork: [{ src, sizes, type }] } → OS lock-screen / media keys
+  embedToolsHost = null, // optional element outside the player where embed helper buttons mount
   onProgress = null, // (position, duration, {final}) => void
   onSourceChange = null, // (index, source) => void
   onAllFailed = null, // (failures) => void
@@ -441,12 +478,14 @@ export function createPlayer({
     ),
   );
 
+  if (embedToolsHost) embedToolsHost.replaceChildren(embedTools);
+
   const root = h(
     'div',
     { class: 'player', tabindex: '0', 'data-state': 'idle' },
     video,
     iframe,
-    embedTools,
+    embedToolsHost ? null : embedTools,
     wafBanner,
     loading,
     bigPlay,
@@ -2607,6 +2646,7 @@ export function createPlayer({
         /* ignore */
       }
       iframe.src = 'about:blank';
+      embedTools.remove();
       mount.replaceChildren();
     },
     getState() {

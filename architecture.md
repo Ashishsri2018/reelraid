@@ -19,7 +19,7 @@ Reelraid is a single Node process serving a static, no-build SPA and a JSON API.
 | `server/tmdb.js` | TMDB client (`find`, search, trending/popular/top-rated, discover, details, seasons); base URL from `config.tmdbApiBase` (`TMDB_API_BASE`). |
 | `server/streamcheck.js` | Browser-playable gate for direct streams + WAF skip reasons. |
 | `server/waf.js` | Advisory embed WAF/framing probe and classification. |
-| `server/proxy.js` | Signed upstream proxy, SSRF guard, HLS rewriting, byte/tail caches. |
+| `server/proxy.js` | Signed upstream proxy, SSRF guard, HLS rewriting, byte/tail caches, `dl=1` attachment responses. |
 | `server/stremio-media.js` | Stremio link preparation: direct signing plus bounded resolution of PenguPlay, PixelDrain, HubCloud and HubDrive pages. |
 | `server/memory.js` | cgroup/host memory snapshot for admin overview. |
 
@@ -31,7 +31,7 @@ Reelraid is a single Node process serving a static, no-build SPA and a JSON API.
 | `public/js/api.js` | Fetch wrapper for `/api/*`. |
 | `public/js/ui.js` | DOM helper `h()`, icons, toasts, modals. |
 | `public/js/views.js` | Home, browse (`BROWSE_SECTIONS`: movie/series/anime), search, title, list, watch views; watch-source reload persistence and pending Stremio restore. |
-| `public/js/player.js` | `<video>` + hls.js + embed iframe player, direct-playback consent gate and same-source proxy fallback, failover, stall watchdog, resume, Media Session, WAF overlays, subtitle/quality menus, visibility handling. |
+| `public/js/player.js` | `<video>` + hls.js + embed iframe player, direct-playback consent gate and same-source proxy fallback, download target/filename helpers, optional outside embed-tools host, failover, stall watchdog, resume, Media Session, WAF overlays, subtitle/quality menus, visibility handling. |
 | `public/js/prefs.js` | `rr_prefs_v1` defaults/normalization/persistence and source ranking. |
 | `public/js/settings.js` | Settings modal: prefs, favorite providers, Stremio addons. |
 | `public/js/stremio.js` | Pure Stremio helpers: URL/manifest handling, catalog/stream fetches with bounded network retry, playable/resolvable filters, header sanitizing, source conversion, planning, link enrichment. |
@@ -106,6 +106,7 @@ No server code fetches addon manifests, catalogs or streams.
 ## Player controls, menus and tab visibility
 
 - **Controls:** The control bar keeps play/pause, ±10 s, volume/mute, seek, caption and quality buttons, PiP and fullscreen. `showControls()` removes `is-idle`; while actively playing it re-idles after 4 s unless a subtitle/quality menu is open, scrubbing is in progress, or the player is paused/failed. Pointer movement or key presses bring controls back; pointer leave hides them only during playback.
+- **Under-player bar and download:** the watch view wraps `playerMount` and `.watch-underbar` in `.player-shell`. `createPlayer` accepts `embedToolsHost`; when provided, the **New tab / Reload / Captcha?** `.embed-tools` node mounts there instead of inside `.player` so the buttons sit below the player and never cover embedded controls. `syncUnderbar()` runs from `paintSourceMeta()` on every source change: `downloadFileTarget(source)` returns `{ href, ext }` only for mode `direct` sources of kind `mp4`, `webm` or `mkv` (proxy URLs get `&dl=1`), and `downloadFileName()` builds the `download` attribute label; otherwise the download host is emptied and the bar hides unless an embed is active. `destroy()` removes the embed-tools node from its external host.
 - **Captions menu:** `btnSubs` / `.pc-subs` opens `.pc-menu[aria-label="Subtitles"]` with Off plus `hls.subtitleTracks` when hls.js is active or native `video.textTracks` (`subtitles`/`captions`) otherwise. Selecting Off sets `hls.subtitleDisplay = false`, `subtitleTrack = -1` or disables native tracks; selecting a track sets `manualSubtitleChoice = { mode: 'track', lang, label, index }`, enables it, and persists that manual choice across source switches for the player instance without calling `savePrefs()`. Without a manual choice the viewer preference (`subtitleLanguage`) is applied.
 - **Quality menu:** `btnQuality` / `.pc-quality` opens `.pc-menu[aria-label="Quality"]`. When hls.js exposes `hls.levels`, it lists Auto (sets `hls.currentLevel = -1`) plus each level sorted by height (sets `hls.currentLevel = index`); the button shows `Quality: Auto` or the selected level height/bitrate. Otherwise it lists direct-source qualities grouped by normalized `quality` (plus unlabeled direct sources) and calls `selectSourceForQuality` / `selectSource` to switch source, preferring the same provider and language.
 - **Menu lifecycle:** only one menu is open at a time (`openMenuName = 'subtitles' | 'quality'`). Opening toggles `hidden`/`aria-expanded`; selecting an item runs its action then closes the menu; `pointerdown` outside `.pc-menu-wrap` or `Escape` closes it (Escape returns focus to its button); outside pointerdown does not pause. `showControls` and the idle timer check `openMenuName`.

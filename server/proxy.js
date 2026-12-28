@@ -725,6 +725,53 @@ function looksLikeManifest(upstream, finalUrl) {
   return false;
 }
 
+/** Strips path separators, control characters and header-injection characters from a filename. */
+function cleanDownloadName(raw) {
+  return String(raw || '')
+    .replace(/[\u0000-\u001f\u007f"\\/:*?<>|]+/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[. ]+$/g, '')
+    .slice(0, 120);
+}
+
+/** Extension for the downloaded body, taken from the relayed content type first. */
+function downloadExtension(url, contentType) {
+  if (contentType === 'video/webm') return 'webm';
+  if (contentType === 'video/x-matroska') return 'mkv';
+  if (contentType === 'video/quicktime') return 'mov';
+  if (contentType === 'video/mp4') return 'mp4';
+  let pathExt = '';
+  try {
+    pathExt = ((new URL(url).pathname.match(/\.([a-z0-9]{2,5})$/i) || [])[1] || '').toLowerCase();
+  } catch {
+    /* bad URL: fall through */
+  }
+  return ['mp4', 'webm', 'mkv', 'mov'].includes(pathExt) ? pathExt : 'mp4';
+}
+
+/** Attachment header for `?dl=1`; prefers the viewer's `fn`, then the upstream path name. */
+function attachmentDisposition(url, contentType, requested = '') {
+  const ext = downloadExtension(url, contentType);
+  let name = '';
+  const wantedBase = cleanDownloadName(requested).replace(/\.[a-z0-9]{2,5}$/i, '');
+  if (wantedBase) {
+    name = `${wantedBase}.${ext}`;
+  } else {
+    try {
+      const last = new URL(url).pathname.split('/').pop() || '';
+      name = cleanDownloadName(decodeURIComponent(last));
+    } catch {
+      name = '';
+    }
+    if (!name || !/\.[a-z0-9]{2,5}$/i.test(name)) name = `download.${ext}`;
+  }
+  const ascii = name.replace(/[^\x20-\x7e]/g, '_');
+  // RFC 5987 attr-char: encodeURIComponent leaves ' ( ) * bare, which some parsers reject.
+  const encoded = encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encoded}`;
+}
+
 export async function proxyHandler(req, res) {
   const token = typeof req.query.t === 'string' ? req.query.t : '';
   const payload = verifyProxyToken(token);
@@ -732,6 +779,7 @@ export async function proxyHandler(req, res) {
     return res.status(403).json({ error: { code: 'bad_token', message: 'Stream link is invalid or expired. Reload the page.' } });
   }
 
+  const asAttachment = req.query.dl === '1';
   const clientAbort = new AbortController();
   let finished = false;
   res.on('close', () => {
@@ -742,13 +790,14 @@ export async function proxyHandler(req, res) {
   const cacheKey = cacheKeyFor(payload);
 
   // Repeat HLS segment / small file request: answer from the bounded byte cache.
-  if (!requestRange && (req.method === 'GET' || req.method === 'HEAD')) {
+  // Downloads skip the cache so the full response always carries an attachment header.
+  if (!asAttachment && !requestRange && (req.method === 'GET' || req.method === 'HEAD')) {
     const cached = lookupSegment(cacheKey);
     if (cached) return sendCachedSegment(req, res, cached);
   }
 
   // MP4 tail probe (e.g. moov atom at end of a non-faststart file): serve from the prefetched tail.
-  const rangeStart = openRangeStart(requestRange);
+  const rangeStart = asAttachment ? null : openRangeStart(requestRange);
   if (rangeStart !== null) {
     const tail = lookupTail(cacheKey, rangeStart);
     if (tail) {
@@ -833,6 +882,10 @@ export async function proxyHandler(req, res) {
     const contentRange = upstream.headers.get('content-range');
     if (contentLength) headers['Content-Length'] = contentLength;
     if (contentRange) headers['Content-Range'] = contentRange;
+    if (asAttachment) {
+      const fn = typeof req.query.fn === 'string' ? req.query.fn : '';
+      headers['Content-Disposition'] = attachmentDisposition(finalUrl || payload.u, contentType, fn);
+    }
 
     if (req.method === 'HEAD' || !upstream.body) {
       upstream.body?.cancel().catch(() => {});
@@ -843,7 +896,7 @@ export async function proxyHandler(req, res) {
     // Warm the last-window cache for progressive video so the browser's tail seek is instant.
     const isSegmentType = contentType === 'video/mp2t' || contentType === 'video/iso.segment';
     const contentSpan = parseContentRange(contentRange);
-    if (req.method === 'GET' && contentType.startsWith('video/') && !isSegmentType) {
+    if (!asAttachment && req.method === 'GET' && contentType.startsWith('video/') && !isSegmentType) {
       const total = contentSpan ? contentSpan.total : Number(contentLength);
       if (Number.isFinite(total) && (rangeStart === null || rangeStart === 0)) {
         scheduleTailPrefetch(cacheKey, finalUrl, payload.h, total, contentType);
@@ -853,6 +906,7 @@ export async function proxyHandler(req, res) {
     // Cache complete small 200 bodies (HLS segments, keys, init parts, small files) while relaying.
     const declaredLength = Number(contentLength);
     const cacheable =
+      !asAttachment &&
       cacheBudgetBytes() > 0 &&
       req.method === 'GET' &&
       !requestRange &&

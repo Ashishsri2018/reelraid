@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {
   DIRECT_CONSENT_KEY,
   directPlaybackUrl,
+  downloadFileName,
+  downloadFileTarget,
   isSafeMediaUrl,
   needsDirectConsent,
   resolvePendingConsent,
@@ -43,6 +45,40 @@ test('directPlaybackUrl accepts only safe, separate direct URLs on direct source
   assert.equal(directPlaybackUrl(null), '');
   assert.equal(isSafeMediaUrl('https://cdn.example/a.mp4'), true);
   assert.equal(isSafeMediaUrl('vbscript:msgbox(1)'), false);
+});
+
+test('downloadFileTarget exposes only single-file direct sources and adds dl=1 to proxy URLs', () => {
+  assert.deepEqual(downloadFileTarget(directSource), { href: '/api/proxy?t=signed-token&dl=1', ext: 'mp4' });
+  assert.deepEqual(downloadFileTarget({ ...directSource, kind: 'webm' }), {
+    href: '/api/proxy?t=signed-token&dl=1',
+    ext: 'webm',
+  });
+  assert.deepEqual(downloadFileTarget({ ...directSource, kind: 'mkv' }), {
+    href: '/api/proxy?t=signed-token&dl=1',
+    ext: 'mkv',
+  });
+  assert.equal(downloadFileTarget({ ...directSource, kind: 'hls' }), null);
+  assert.equal(downloadFileTarget({ ...directSource, mode: 'embed', kind: 'embed' }), null);
+  assert.equal(downloadFileTarget({ ...directSource, kind: '' }), null);
+  assert.equal(downloadFileTarget({ ...directSource, url: 'javascript:alert(1)' }), null);
+  assert.equal(downloadFileTarget({ ...directSource, url: '' }), null);
+  assert.equal(downloadFileTarget(null), null);
+  // Non-proxy URLs pass through unchanged (the watch view only adds dl/fn to signed proxy URLs).
+  assert.deepEqual(downloadFileTarget({ ...directSource, url: 'https://cdn.example/movie.mp4' }), {
+    href: 'https://cdn.example/movie.mp4',
+    ext: 'mp4',
+  });
+});
+
+test('downloadFileName builds safe movie and episode filenames', () => {
+  assert.equal(
+    downloadFileName({ title: 'Show: Part 1/2?', season: 1, episode: 5, ext: 'mp4' }),
+    'Show Part 1 2 S01E05.mp4',
+  );
+  assert.equal(downloadFileName({ title: 'My Film', year: 2024, ext: 'mkv' }), 'My Film (2024).mkv');
+  assert.equal(downloadFileName({ title: '   ', ext: 'webm' }), 'download.webm');
+  assert.equal(downloadFileName({ title: 'Trailing...', ext: 'mp4' }), 'Trailing.mp4');
+  assert.equal(downloadFileName({ title: 'Padding', season: 12, episode: 3, ext: 'mp4' }), 'Padding S12E03.mp4');
 });
 
 test('sourcePlaybackUrl uses directUrl only after approval and never after fallback', () => {

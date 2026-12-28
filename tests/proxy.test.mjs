@@ -56,8 +56,8 @@ function stubUpstream(handler) {
   return calls;
 }
 
-async function requestProxy(token, { method = 'GET', headers = {} } = {}) {
-  const query = token === undefined ? '' : `?t=${encodeURIComponent(token)}`;
+async function requestProxy(token, { method = 'GET', headers = {}, extraQuery = '' } = {}) {
+  const query = token === undefined ? '' : `?t=${encodeURIComponent(token)}${extraQuery}`;
   const res = await realFetch(`${baseUrl}/api/proxy${query}`, { method, headers });
   const buf = Buffer.from(await res.arrayBuffer());
   let json = null;
@@ -437,6 +437,81 @@ test('proxy infers video/mp4 from the path when upstream sends octet-stream and 
     assert.equal(calls.length, 1);
   } finally {
     globalThis.fetch = realFetch;
+  }
+});
+
+test('proxy dl=1 answers with an attachment disposition and filename, without touching the segment cache', async () => {
+  const calls = stubUpstream(({ url }) => {
+    if (url.endsWith('/Holiday%20Clip.mp4')) {
+      return new Response(bytes(1, 2, 3, 4), {
+        status: 200,
+        headers: { 'Content-Type': 'video/mp4', 'Content-Length': '4' },
+      });
+    }
+    return new Response(bytes(5, 6, 7), {
+      status: 200,
+      headers: { 'Content-Type': 'video/mp4', 'Content-Length': '3' },
+    });
+  });
+  try {
+    const named = signProxyToken(`http://${PUBLIC_IP}/Holiday%20Clip.mp4`);
+    const inline = await requestProxy(named);
+    assert.equal(inline.status, 200);
+    assert.equal(inline.headers.get('content-disposition'), null);
+
+    const download = await requestProxy(named, { extraQuery: '&dl=1' });
+    assert.equal(download.status, 200);
+    assert.equal(download.headers.get('content-type'), 'video/mp4');
+    assert.equal(
+      download.headers.get('content-disposition'),
+      `attachment; filename="Holiday Clip.mp4"; filename*=UTF-8''Holiday%20Clip.mp4`,
+    );
+    assert.deepEqual([...download.buf], [1, 2, 3, 4]);
+    assert.equal(calls.length, 2); // download bypasses the cached inline body
+
+    const namedByViewer = await requestProxy(named, {
+      extraQuery: `&dl=1&fn=${encodeURIComponent('Movie (2024).mp4')}`,
+    });
+    assert.equal(
+      namedByViewer.headers.get('content-disposition'),
+      `attachment; filename="Movie (2024).mp4"; filename*=UTF-8''Movie%20%282024%29.mp4`,
+    );
+    const wrongExt = await requestProxy(named, { extraQuery: `&dl=1&fn=${encodeURIComponent('page.html')}` });
+    assert.equal(
+      wrongExt.headers.get('content-disposition'),
+      `attachment; filename="page.mp4"; filename*=UTF-8''page.mp4`,
+      'requested names keep the relayed media extension',
+    );
+
+    const unnamed = signProxyToken(`http://${PUBLIC_IP}/download?id=42`);
+    const fallback = await requestProxy(unnamed, { extraQuery: '&dl=1' });
+    assert.equal(fallback.status, 200);
+    assert.equal(fallback.headers.get('content-disposition'), `attachment; filename="download.mp4"; filename*=UTF-8''download.mp4`);
+    assert.deepEqual([...fallback.buf], [5, 6, 7]);
+
+    const quoted = signProxyToken(`http://${PUBLIC_IP}/evil%22%0D%0AX-Injected:%201.txt.mp4`);
+    const sanitized = await requestProxy(quoted, { extraQuery: '&dl=1' });
+    assert.equal(sanitized.status, 200);
+    const disposition = sanitized.headers.get('content-disposition') || '';
+    assert.equal(
+      disposition,
+      `attachment; filename="evil_X-Injected_ 1.txt.mp4"; filename*=UTF-8''evil_X-Injected_%201.txt.mp4`,
+    );
+    assert.ok(!/[\r\n]/.test(disposition), 'filename must not inject headers');
+    assert.ok(!disposition.includes('evil"'), 'quotes and separators are replaced');
+
+    const injectedFn = await requestProxy(named, {
+      extraQuery: `&dl=1&fn=${encodeURIComponent('evil"\r\nX-Injected: yes.html')}`,
+    });
+    const fnDisposition = injectedFn.headers.get('content-disposition') || '';
+    assert.equal(
+      fnDisposition,
+      `attachment; filename="evil_X-Injected_ yes.mp4"; filename*=UTF-8''evil_X-Injected_%20yes.mp4`,
+    );
+    assert.ok(!/[\r\n]/.test(fnDisposition));
+  } finally {
+    globalThis.fetch = realFetch;
+    clearProxyCache();
   }
 });
 
