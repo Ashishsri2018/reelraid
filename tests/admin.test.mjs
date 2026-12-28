@@ -101,6 +101,25 @@ test('overview reports catalog, provider, report and client counters', async () 
   assert.equal(res.json.progressEntries, 0);
   assert.equal(res.json.collectionsSyncedAt, null);
 
+  // Memory snapshot powers the admin overview cards and System rows.
+  const mem = res.json.memory;
+  assert.ok(mem && typeof mem === 'object');
+  for (const key of ['rss', 'heapTotal', 'heapUsed', 'external', 'arrayBuffers']) {
+    assert.equal(typeof mem.process[key], 'number');
+    assert.ok(mem.process[key] >= 0);
+  }
+  for (const key of ['total', 'free', 'available', 'used']) {
+    assert.equal(typeof mem.system[key], 'number');
+    assert.ok(mem.system[key] >= 0);
+  }
+  assert.ok(mem.system.total > 0);
+  assert.equal(mem.system.used, mem.system.total - mem.system.available);
+  assert.ok(mem.container === null || typeof mem.container === 'object');
+  assert.ok(['system', 'container'].includes(mem.effective.scope));
+  assert.ok(mem.effective.total > 0 && mem.effective.used >= 0 && mem.effective.available >= 0);
+  assert.equal(typeof mem.effective.percentUsed, 'number');
+  assert.ok(Math.abs(mem.sampledAt - Date.now()) < 60_000);
+
   const list = await admin.get('/api/admin/providers');
   assert.equal(list.status, 200);
   assert.equal(list.json.providers.length, 13);
@@ -114,6 +133,8 @@ test('overview reports catalog, provider, report and client counters', async () 
   assert.equal(demo.movieUrl, '');
   assert.equal(demo.seriesUrl, '');
   assert.deepEqual(demo.headers, {});
+  assert.equal(demo.language, 'en');
+  assert.deepEqual(demo.subtitleLanguages, []);
   assert.ok(demo.note.length > 0);
 
   const seeded = list.json.providers.slice(1);
@@ -139,6 +160,8 @@ test('overview reports catalog, provider, report and client counters', async () 
     assert.match(p.seriesUrl, /\{tmdb\}/);
     assert.match(p.seriesUrl, /\{season\}/);
     assert.match(p.seriesUrl, /\{episode\}/);
+    assert.equal(p.language, '');
+    assert.deepEqual(p.subtitleLanguages, []);
     assert.ok(p.note.length > 0);
   }
 });
@@ -232,6 +255,8 @@ test('embed providers can be added, updated in place and deleted with sanitized 
     priority: 20,
     note: '  mirror one  ',
     enabled: true,
+    language: ' ES ',
+    subtitleLanguages: 'EN, es, pt-BR, es',
   });
   assert.equal(created.status, 201);
   const p = created.json.provider;
@@ -240,6 +265,8 @@ test('embed providers can be added, updated in place and deleted with sanitized 
   assert.equal(p.kind, 'embed');
   assert.equal(p.enabled, true);
   assert.equal(p.priority, 20);
+  assert.equal(p.language, 'es');
+  assert.deepEqual(p.subtitleLanguages, ['en', 'es', 'pt-br']);
   assert.equal(p.movieUrl, 'https://embed.example.com/movie/{tmdb}');
   assert.equal(p.seriesUrl, 'https://embed.example.com/series/{tmdb}/{season}/{episode}');
   // CR and LF each collapse to a space, so header injection cannot survive.
@@ -289,6 +316,8 @@ test('embed providers can be added, updated in place and deleted with sanitized 
   assert.equal(updated.json.provider.priority, 5);
   assert.equal(updated.json.provider.enabled, false);
   assert.equal(updated.json.provider.note, 'mirror one');
+  assert.equal(updated.json.provider.language, 'es');
+  assert.deepEqual(updated.json.provider.subtitleLanguages, ['en', 'es', 'pt-br']);
   assert.deepEqual(updated.json.provider.headers, {
     Referer: 'https://embed.example.com/  X-Injected: 1',
     'User-Agent': 'ReelraidTest/1.0',
@@ -299,17 +328,48 @@ test('embed providers can be added, updated in place and deleted with sanitized 
   overview = await admin.get('/api/admin/overview');
   assert.deepEqual(overview.json.providers, { total: 14, enabled: 13, direct: 0, embed: 13 });
 
+  // Disabled providers disappear from the public settings list, then return with updated metadata.
+  const pubSession = new Session(srv.base);
+  let publicProviders = await pubSession.get('/api/providers');
+  assert.equal(publicProviders.json.providers.length, 13);
+  assert.ok(!publicProviders.json.providers.some((x) => x.id === 'my-embeds'));
+  assert.ok(!('headers' in publicProviders.json.providers[0]) && !('movieUrl' in publicProviders.json.providers[0]));
+
   // Updating with a partial body keeps the existing fields it did not mention.
-  const partial = await admin.post('/api/admin/providers', { id: 'my-embeds', enabled: true });
+  const partial = await admin.post('/api/admin/providers', {
+    id: 'my-embeds',
+    enabled: true,
+    language: 'FR',
+    subtitleLanguages: ['fr', 'en', 'fr'],
+  });
   assert.equal(partial.status, 201);
   assert.equal(partial.json.provider.name, 'My Embeds v2');
   assert.equal(partial.json.provider.movieUrl, 'https://embed.example.com/v2/movie/{id}');
   assert.equal(partial.json.provider.enabled, true);
+  assert.equal(partial.json.provider.language, 'fr');
+  assert.deepEqual(partial.json.provider.subtitleLanguages, ['fr', 'en']);
 
-  // Validation failures never persist anything.
+  publicProviders = await pubSession.get('/api/providers');
+  assert.equal(publicProviders.json.providers.length, 14);
+  const publicMine = publicProviders.json.providers.find((x) => x.id === 'my-embeds');
+  assert.deepEqual(publicMine, { id: 'my-embeds', name: 'My Embeds v2', kind: 'embed', priority: 5, language: 'fr', subtitleLanguages: ['fr', 'en'] });
+  assert.deepEqual(Object.keys(publicMine).sort(), ['id', 'kind', 'language', 'name', 'priority', 'subtitleLanguages']);
+
+  // Validation failures never persist anything — including bad language codes.
   const bad = await admin.post('/api/admin/providers', { name: 'Bad', kind: 'embed', movieUrl: 'not-a-url' });
   assert.equal(bad.status, 400);
-  assert.equal((await admin.get('/api/admin/providers')).json.providers.length, 14);
+  const badLanguage = await admin.post('/api/admin/providers', { id: 'my-embeds', language: 'english!' });
+  assert.equal(badLanguage.status, 400);
+  assert.match(badLanguage.json.error.message, /^Language must be a language code/);
+  const badSubtitles = await admin.post('/api/admin/providers', { id: 'my-embeds', subtitleLanguages: 'en, not a code!' });
+  assert.equal(badSubtitles.status, 400);
+  assert.match(badSubtitles.json.error.message, /^Subtitle languages must be/);
+  const still = await admin.get('/api/admin/providers');
+  assert.equal(still.json.providers.length, 14);
+  const stillMine = still.json.providers.find((x) => x.id === 'my-embeds');
+  assert.equal(stillMine.language, 'fr');
+  assert.deepEqual(stillMine.subtitleLanguages, ['fr', 'en']);
+  assert.equal(stillMine.name, 'My Embeds v2');
 
   const removed = await admin.del('/api/admin/providers/my-embeds');
   assert.equal(removed.status, 200);

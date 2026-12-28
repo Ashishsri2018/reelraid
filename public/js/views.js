@@ -1,6 +1,14 @@
 import { api, sendProgressBeacon } from './api.js';
 import { createPlayer } from './player.js';
 import {
+  loadPrefs,
+  sortSources,
+  preferenceNotes,
+  savePrefs,
+  toggleFavoriteProvider,
+  languageLabel,
+} from './prefs.js';
+import {
   h,
   icon,
   toast,
@@ -1021,6 +1029,7 @@ export function watchView(el, ctx, params = {}) {
   let disposed = false;
   let player = null;
   let reportHandler = null;
+  let prefsHandler = null;
   ctx.setSearchInput('');
   mountKids(el, loadingEl('Preparing player…'));
 
@@ -1324,47 +1333,107 @@ export function watchView(el, ctx, params = {}) {
 
     /* ------------------------------- sources block ------------------------------- */
 
-    const sourceBtns = [];
-    const sourceList = h('div', { class: 'source-list', role: 'group', 'aria-label': 'Playback sources' });
-    sources.forEach((s, i) => {
-      const btn = h(
-        'button',
-        {
-          class: 'source-btn',
-          type: 'button',
-          'aria-pressed': 'false',
-          onclick: () => {
-            if (player) player.selectSource(i);
-          },
-        },
-        h('span', { class: 'source-radio', 'aria-hidden': 'true' }),
-        h(
-          'span',
-          { class: 'source-main' },
-          h('span', { class: 'source-name' }, s.providerName),
+    let prefs = loadPrefs();
+    let orderedSources = sortSources(sources, prefs);
+    const rawIndexOf = (sourceId) => sources.findIndex((s) => s.id === sourceId);
+
+    const sourceSelect = h('select', { class: 'select source-select', 'aria-label': 'Playback source' });
+    const favoriteBtn = h(
+      'button',
+      { class: 'star-btn source-fav-btn', type: 'button', 'aria-label': 'Favorite provider', disabled: true },
+      icon('star', 18),
+    );
+    const sourceMeta = h('div', { class: 'source-meta' });
+    const prefNote = h('p', { class: 'source-pref-note hidden' });
+    const sourcePicker = h(
+      'div',
+      { class: 'source-picker' },
+      h('div', { class: 'source-select-row' }, sourceSelect, favoriteBtn),
+      sourceMeta,
+      prefNote,
+    );
+
+    function sourceOptionText(s, favorite) {
+      const label = String(s.label || '');
+      const extra = s.quality && s.quality !== 'Auto' && !label.includes(s.quality) ? ` · ${s.quality}` : '';
+      let main = s.providerName || 'Source';
+      if (label) main += ` — ${label}${extra}`;
+      const tail = [];
+      if (s.mode === 'embed') tail.push('Embed');
+      if (s.language) tail.push(languageLabel(s.language));
+      return `${favorite ? '★ ' : ''}${main}${tail.length ? ` · ${tail.join(' · ')}` : ''}`;
+    }
+
+    function paintSourceMeta() {
+      const active = sources[activeSourceIndex] || null;
+      if (!active) {
+        favoriteBtn.disabled = true;
+        favoriteBtn.classList.remove('is-fav');
+        favoriteBtn.setAttribute('aria-pressed', 'false');
+        favoriteBtn.title = 'Mark provider as favorite';
+        sourceMeta.replaceChildren();
+      } else {
+        const favorite = prefs.favoriteProviders.includes(String(active.providerId || '').toLowerCase());
+        favoriteBtn.disabled = false;
+        favoriteBtn.classList.toggle('is-fav', favorite);
+        favoriteBtn.setAttribute('aria-pressed', favorite ? 'true' : 'false');
+        favoriteBtn.setAttribute(
+          'aria-label',
+          `${favorite ? 'Remove' : 'Add'} ${active.providerName} ${favorite ? 'from' : 'to'} favorites`,
+        );
+        favoriteBtn.title = favorite ? 'Favorite provider — loads first' : 'Mark provider as favorite';
+        const badges = [
           h(
             'span',
-            { class: 'source-label' },
-            s.quality && s.quality !== 'Auto' && !String(s.label || '').includes(s.quality)
-              ? `${s.label} · ${s.quality}`
-              : s.label,
+            { class: `badge ${active.mode === 'embed' ? 'badge-soft' : 'badge-ok'}` },
+            active.mode === 'embed' ? 'Embed' : String(active.kind || 'direct').toUpperCase(),
+          ),
+        ];
+        if (active.quality) badges.push(h('span', { class: 'badge' }, active.quality === 'Auto' ? 'Auto quality' : active.quality));
+        if (active.language) badges.push(h('span', { class: 'badge' }, languageLabel(active.language)));
+        for (const sub of active.subtitleLanguages || []) {
+          badges.push(h('span', { class: 'badge badge-soft' }, `Subs ${languageLabel(sub)}`));
+        }
+        sourceMeta.replaceChildren(...badges);
+      }
+      if (active && sourceSelect.value !== active.id) sourceSelect.value = active.id;
+      const notes = preferenceNotes(sources, prefs, active);
+      prefNote.textContent = notes.join(' ');
+      prefNote.classList.toggle('hidden', notes.length === 0);
+    }
+
+    function rebuildSourceOptions() {
+      prefs = loadPrefs();
+      orderedSources = sortSources(sources, prefs);
+      const active = sources[activeSourceIndex] || null;
+      sourceSelect.replaceChildren(
+        ...orderedSources.map((s) =>
+          h(
+            'option',
+            { value: s.id, selected: active ? s.id === active.id : false },
+            sourceOptionText(s, prefs.favoriteProviders.includes(String(s.providerId || '').toLowerCase())),
           ),
         ),
-        s.mode === 'embed'
-          ? h('span', { class: 'badge badge-soft' }, 'Embed')
-          : h('span', { class: 'badge badge-ok' }, String(s.kind || 'direct').toUpperCase()),
       );
-      sourceBtns.push(btn);
-      sourceList.appendChild(btn);
+      if (active) sourceSelect.value = active.id;
+      paintSourceMeta();
+    }
+
+    sourceSelect.addEventListener('change', () => {
+      const idx = rawIndexOf(sourceSelect.value);
+      if (idx < 0) return;
+      activeSourceIndex = idx;
+      if (player) player.selectSource(idx);
+      paintSourceMeta();
     });
 
-    function paintSources(idx) {
-      sourceBtns.forEach((b, i) => {
-        const on = i === idx;
-        b.classList.toggle('is-active', on);
-        b.setAttribute('aria-pressed', on ? 'true' : 'false');
-      });
-    }
+    favoriteBtn.addEventListener('click', () => {
+      const active = sources[activeSourceIndex];
+      if (!active) return;
+      savePrefs({ favoriteProviders: toggleFavoriteProvider(active.providerId, prefs) });
+    });
+
+    rebuildSourceOptions();
 
     const aboutBits = [];
     if (detail.year) aboutBits.push(String(detail.year));
@@ -1402,13 +1471,13 @@ export function watchView(el, ctx, params = {}) {
                 { class: 'form-hint' },
                 sources.some((s) => s.mode === 'embed')
                   ? sources.some((s) => s.mode === 'direct')
-                    ? 'Direct sources passed the playability check; embeds load in your browser.'
-                    : 'Embeds load in your browser from third-party providers.'
-                  : 'Every direct source passed the browser-playability check.',
+                    ? 'Direct sources passed the playability check; embeds load in your browser. Favorites load first.'
+                    : 'Embeds load in your browser from third-party providers. Favorites load first.'
+                  : 'Every direct source passed the browser-playability check. Favorites load first.',
               )
             : null,
         ),
-        sources.length ? sourceList : null,
+        sources.length ? sourcePicker : null,
       ),
       isSeries && currentEpisode
         ? h(
@@ -1483,9 +1552,11 @@ export function watchView(el, ctx, params = {}) {
 
     if (sources.length) {
       try {
+        const initialRawIndex = rawIndexOf(orderedSources[0]?.id);
         player = createPlayer({
           mount: playerMount,
           sources,
+          startIndex: initialRawIndex,
           poster: detail.backdrop || '',
           startAt,
           next: nextEp
@@ -1509,7 +1580,7 @@ export function watchView(el, ctx, params = {}) {
           },
           onSourceChange: (idx) => {
             activeSourceIndex = idx;
-            paintSources(idx);
+            paintSourceMeta();
           },
         });
       } catch (err) {
@@ -1528,6 +1599,27 @@ export function watchView(el, ctx, params = {}) {
 
     reportHandler = () => openReport();
     window.addEventListener('rr:report-source', reportHandler);
+
+    prefsHandler = () => {
+      const activeBefore = sources[activeSourceIndex] || null;
+      rebuildSourceOptions();
+      const newTop = orderedSources[0];
+      if (player && newTop && (!activeBefore || activeBefore.id !== newTop.id)) {
+        try {
+          const st = player.getState();
+          if (!st || st.position < 1) {
+            const idx = rawIndexOf(newTop.id);
+            if (idx >= 0) {
+              activeSourceIndex = idx;
+              player.selectSource(idx);
+            }
+          }
+        } catch {
+          /* player gone */
+        }
+      }
+    };
+    window.addEventListener('rr:prefs-changed', prefsHandler);
   })();
 
   return () => {
@@ -1536,6 +1628,10 @@ export function watchView(el, ctx, params = {}) {
     if (reportHandler) {
       window.removeEventListener('rr:report-source', reportHandler);
       reportHandler = null;
+    }
+    if (prefsHandler) {
+      window.removeEventListener('rr:prefs-changed', prefsHandler);
+      prefsHandler = null;
     }
     if (player) {
       try {

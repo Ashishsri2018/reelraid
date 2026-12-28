@@ -1,4 +1,5 @@
 import { h, icon, fmtTime, toast } from './ui.js';
+import { loadPrefs } from './prefs.js';
 
 /**
  * Custom video player: MP4/WebM through <video>, HLS through hls.js (or native HLS),
@@ -8,6 +9,7 @@ import { h, icon, fmtTime, toast } from './ui.js';
 export function createPlayer({
   mount,
   sources,
+  startIndex = null,
   poster = '',
   startAt = 0,
   next = null, // { label: 'S1 E2 · Name', onPlay: fn }
@@ -39,6 +41,9 @@ export function createPlayer({
   let countdownLeft = 0;
   let navigated = false;
   let destroyed = false;
+  let clickTimer = null;
+  let failNextIndex = -1;
+  let preferredStart = 0;
   const failed = new Set();
 
   /* ------------------------------- DOM ------------------------------- */
@@ -102,6 +107,18 @@ export function createPlayer({
 
   const failText = h('p', { class: 'fail-text' }, 'None of the sources would play here.');
   const failDetails = h('div', { class: 'fail-details' });
+  const failNextBtn = h(
+    'button',
+    { class: 'btn btn-primary hidden', type: 'button', onclick: () => tryNextFailed() },
+    icon('arrowRight', 18),
+    'Try next source',
+  );
+  const failRetryBtn = h(
+    'button',
+    { class: 'btn btn-primary', type: 'button', onclick: () => retryAll() },
+    icon('refresh', 18),
+    'Try again',
+  );
   const failOverlay = h(
     'div',
     { class: 'player-fail hidden' },
@@ -111,7 +128,8 @@ export function createPlayer({
       failText,
       failDetails,
       h('div', { class: 'end-actions' },
-        h('button', { class: 'btn btn-primary', type: 'button', onclick: retryAll }, icon('refresh', 18), 'Try again'),
+        failNextBtn,
+        failRetryBtn,
         h('button', { class: 'btn btn-ghost', type: 'button', onclick: () => window.dispatchEvent(new CustomEvent('rr:report-source')) }, 'Report a problem'),
       ),
     ),
@@ -189,10 +207,13 @@ export function createPlayer({
   function showControls() {
     root.classList.remove('is-idle');
     clearTimeout(idleTimer);
+    idleTimer = null;
     if (mode === 'video' && !video.paused && !video.ended && !root.classList.contains('is-failed')) {
       idleTimer = setTimeout(() => {
-        if (!video.paused && !video.ended && !scrubbing) root.classList.add('is-idle');
-      }, 2800);
+        if (mode === 'video' && !video.paused && !video.ended && !scrubbing && !root.classList.contains('is-failed')) {
+          root.classList.add('is-idle');
+        }
+      }, 4000);
     }
   }
 
@@ -252,6 +273,10 @@ export function createPlayer({
   function teardownMedia({ keepResume = true } = {}) {
     if (keepResume) captureResumePoint();
     clearTimeout(idleTimer);
+    idleTimer = null;
+    clearTimeout(clickTimer);
+    clickTimer = null;
+    failNextIndex = -1;
     if (hls) {
       try {
         hls.destroy();
@@ -275,6 +300,8 @@ export function createPlayer({
     iframe.classList.add('hidden');
     video.classList.remove('hidden');
     hideEndOverlays();
+    failOverlay.classList.add('hidden');
+    failNextBtn.classList.add('hidden');
     resumeNotice.classList.add('hidden');
     root.classList.remove('is-failed', 'is-embed', 'is-idle');
     showBigPlay(false);
@@ -304,26 +331,46 @@ export function createPlayer({
         break;
       }
     }
-    if (nextIndex >= 0) {
+
+    if (nextIndex >= 0 && loadPrefs().autoSwitchOnFail) {
       const ns = sources[nextIndex];
       toast(`${failedSource?.providerName || 'Source'} failed (${reason || 'unavailable'}) — trying ${ns.providerName}`, 'warn', 4200);
       loadSource(nextIndex, { auto: true });
       return;
     }
 
-    // Every source is exhausted.
+    // Either every source is exhausted, or auto-switch is off and the viewer chooses.
+    failNextIndex = nextIndex;
     root.classList.add('is-failed');
     root.dataset.state = 'failed';
     setLoading(false);
     showBigPlay(false);
     hideEndOverlays();
-    failOverlay.classList.remove('hidden');
+    failText.textContent =
+      nextIndex >= 0
+        ? `${failedSource?.providerName || 'This source'} failed (${reason || 'unavailable'}). Auto-switch is off — try the next source or pick one from Sources.`
+        : 'None of the sources would play here.';
+    failNextBtn.classList.toggle('hidden', nextIndex < 0);
+    failNextBtn.classList.toggle('btn-primary', nextIndex >= 0);
+    failNextBtn.classList.toggle('btn-ghost', nextIndex < 0);
+    failRetryBtn.classList.toggle('btn-primary', nextIndex < 0);
+    failRetryBtn.classList.toggle('btn-ghost', nextIndex >= 0);
     const list = [...failed].map((i) => {
       const s = sources[i];
       return h('div', { class: 'fail-row' }, h('strong', null, s?.providerName || 'Source'), ` · ${s?.label || ''}`);
     });
     failDetails.replaceChildren(...list);
-    if (typeof onAllFailed === 'function') onAllFailed([...failed]);
+    failOverlay.classList.remove('hidden');
+    if (nextIndex < 0 && typeof onAllFailed === 'function') onAllFailed([...failed]);
+  }
+
+  function tryNextFailed() {
+    if (destroyed || failNextIndex < 0 || failNextIndex >= sources.length) return;
+    const index = failNextIndex;
+    failNextIndex = -1;
+    failOverlay.classList.add('hidden');
+    root.classList.remove('is-failed');
+    loadSource(index, { auto: true });
   }
 
   function applyResumeIfNeeded() {
@@ -358,6 +405,26 @@ export function createPlayer({
         }
         // AbortError means a newer load()/pause() superseded this attempt — ignore it.
       });
+    }
+  }
+
+  function applySubtitlePreference(instance) {
+    const wanted = loadPrefs().subtitleLanguage;
+    const tracks = Array.isArray(instance.subtitleTracks) ? instance.subtitleTracks : [];
+    if (wanted === 'off') {
+      instance.subtitleDisplay = false;
+      instance.subtitleTrack = -1;
+      return;
+    }
+    if (!wanted || wanted === 'any') return; // keep whatever the manifest marks as default
+    const base = wanted.split('-')[0];
+    const index = tracks.findIndex((track) => {
+      const lang = String(track?.lang || '').trim().toLowerCase();
+      return lang === wanted || lang === base || lang.split('-')[0] === base;
+    });
+    if (index >= 0) {
+      instance.subtitleDisplay = true;
+      instance.subtitleTrack = index;
     }
   }
 
@@ -408,6 +475,7 @@ export function createPlayer({
         hls = instance;
         instance.on(Hls.Events.MANIFEST_PARSED, () => {
           if (hls !== instance || destroyed) return;
+          applySubtitlePreference(instance);
           setLoading(false);
           tryAutoplay();
         });
@@ -450,7 +518,7 @@ export function createPlayer({
     lastSentAt = 0;
     failOverlay.classList.add('hidden');
     root.classList.remove('is-failed');
-    loadSource(0);
+    loadSource(preferredStart);
   }
 
   function startOver() {
@@ -553,9 +621,19 @@ export function createPlayer({
     () => {
       root.classList.remove('is-playing');
       updatePlayButton();
-      if (mode === 'video' && !video.ended && !root.classList.contains('is-failed') && currentSource?.mode === 'direct' && video.readyState >= 2) {
+      if (root.classList.contains('is-failed')) return;
+      // Paused viewers always keep the controls; only active playback goes idle.
+      showControls();
+      const state = root.dataset.state;
+      if (
+        mode === 'video' &&
+        !video.ended &&
+        video.readyState >= 2 &&
+        (state === 'playing' || state === 'paused') &&
+        currentSource?.mode === 'direct'
+      ) {
+        root.dataset.state = 'paused';
         showBigPlay(true);
-        showControls();
         emitProgress(true);
       }
     },
@@ -612,7 +690,9 @@ export function createPlayer({
   video.addEventListener(
     'error',
     () => {
-      if (mode !== 'video' || !currentSource || currentSource.mode === 'embed' || currentSource.kind === 'hls') return;
+      if (mode !== 'video' || !currentSource || currentSource.mode === 'embed') return;
+      // hls.js reports its own fatal errors; native HLS players surface them here.
+      if (currentSource.kind === 'hls' && hls) return;
       if (!video.getAttribute('src')) return;
       const code = video.error?.code;
       failCurrent(code === 4 ? 'format not supported' : 'source unreachable');
@@ -728,14 +808,28 @@ export function createPlayer({
   root.addEventListener('pointermove', showControls, sig);
   root.addEventListener('pointerdown', showControls, sig);
   root.addEventListener('pointerleave', () => {
-    if (mode === 'video' && !video.paused && !scrubbing) root.classList.add('is-idle');
+    if (mode === 'video' && !video.paused && !video.ended && !scrubbing) root.classList.add('is-idle');
   }, sig);
   root.addEventListener('focusin', () => {
     clearTimeout(idleTimer);
     root.classList.remove('is-idle');
   }, sig);
 
-  video.addEventListener('dblclick', toggleFullscreen, sig);
+  // A single tap toggles playback after the double-click window; a double tap goes fullscreen.
+  video.addEventListener('click', (e) => {
+    if (mode !== 'video' || root.classList.contains('is-failed') || root.classList.contains('is-ended')) return;
+    if (e.target !== video) return;
+    if (clickTimer) return;
+    clickTimer = setTimeout(() => {
+      clickTimer = null;
+      togglePlay();
+    }, 180);
+  }, sig);
+  video.addEventListener('dblclick', () => {
+    clearTimeout(clickTimer);
+    clickTimer = null;
+    toggleFullscreen();
+  }, sig);
 
   document.addEventListener(
     'fullscreenchange',
@@ -815,9 +909,12 @@ export function createPlayer({
   updatePlayButton();
   updateProgressUi();
 
-  // Start on the first direct source when there is one; otherwise just the first source.
-  const first = Math.max(0, sources.findIndex((s) => s.mode === 'direct'));
-  loadSource(first);
+  // Preferences pick a starting source; without one, keep the old first-direct default.
+  preferredStart =
+    Number.isInteger(startIndex) && startIndex >= 0 && startIndex < sources.length
+      ? startIndex
+      : Math.max(0, sources.findIndex((s) => s.mode === 'direct'));
+  loadSource(preferredStart);
 
   return {
     selectSource,
@@ -828,6 +925,8 @@ export function createPlayer({
       destroyed = true;
       clearTimeout(idleTimer);
       clearTimeout(resumeTimer);
+      clearTimeout(clickTimer);
+      clickTimer = null;
       clearInterval(countdownTimer);
       ac.abort();
       if (hls) {

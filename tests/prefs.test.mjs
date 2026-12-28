@@ -1,0 +1,225 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  DEFAULT_PREFS,
+  LANGUAGE_OPTIONS,
+  PREFS_KEY,
+  languageLabel,
+  normalizePrefs,
+  preferenceNotes,
+  readPrefs,
+  savePrefs,
+  scoreSource,
+  sortSources,
+  toggleFavoriteProvider,
+  writePrefs,
+} from '../public/js/prefs.js';
+
+class MemoryStorage {
+  constructor() {
+    this.map = new Map();
+  }
+  getItem(key) {
+    return this.map.has(key) ? this.map.get(key) : null;
+  }
+  setItem(key, value) {
+    this.map.set(key, String(value));
+  }
+  removeItem(key) {
+    this.map.delete(key);
+  }
+}
+
+const sampleSources = [
+  { id: 'a', providerId: 'alpha', providerName: 'Alpha', language: 'en', quality: '1080p', subtitleLanguages: ['en'] },
+  { id: 'b', providerId: 'beta', providerName: 'Beta', language: 'es', quality: '720p', subtitleLanguages: ['es'] },
+  { id: 'c', providerId: 'gamma', providerName: 'Gamma', language: 'en', quality: '720p', subtitleLanguages: ['fr'] },
+  { id: 'd', providerId: 'delta', providerName: 'Delta', language: 'fr', quality: '1080p', subtitleLanguages: [] },
+];
+
+test('defaults and normalization keep valid fields and repair invalid ones per field', () => {
+  assert.equal(PREFS_KEY, 'rr_prefs_v1');
+  assert.deepEqual(DEFAULT_PREFS, {
+    streamLanguage: 'any',
+    subtitleLanguage: 'any',
+    preferredResolution: 'auto',
+    favoriteProviders: [],
+    autoSwitchOnFail: true,
+  });
+  assert.ok(Object.isFrozen(DEFAULT_PREFS));
+
+  const cleaned = normalizePrefs({
+    streamLanguage: ' EN ',
+    subtitleLanguage: 'OFF',
+    preferredResolution: '720P',
+    favoriteProviders: ['Demo', 'demo', 'bad id!', '', null, 'vidfast'],
+    autoSwitchOnFail: false,
+  });
+  assert.deepEqual(cleaned, {
+    streamLanguage: 'en',
+    subtitleLanguage: 'off',
+    preferredResolution: '720p',
+    favoriteProviders: ['demo', 'vidfast'],
+    autoSwitchOnFail: false,
+  });
+
+  // Garbage in every field falls back to each field's own default.
+  assert.deepEqual(normalizePrefs('nope'), DEFAULT_PREFS);
+  assert.deepEqual(normalizePrefs({ streamLanguage: 'english!', subtitleLanguage: '??', preferredResolution: '4k' }), DEFAULT_PREFS);
+  assert.deepEqual(normalizePrefs({ favoriteProviders: 'vidfast', autoSwitchOnFail: 'yes' }), DEFAULT_PREFS);
+  assert.equal(normalizePrefs({ preferredResolution: '1080p' }).preferredResolution, '1080p');
+  assert.equal(normalizePrefs({ streamLanguage: 'pt-br' }).streamLanguage, 'pt-br');
+  assert.equal(normalizePrefs({ subtitleLanguage: 'zh' }).subtitleLanguage, 'zh');
+  assert.equal(normalizePrefs({ autoSwitchOnFail: false }).autoSwitchOnFail, false);
+});
+
+test('storage round-trips normalized prefs and survives missing, corrupt or partial data', () => {
+  const storage = new MemoryStorage();
+  assert.deepEqual(readPrefs(storage), DEFAULT_PREFS);
+
+  storage.setItem(PREFS_KEY, '{not valid json');
+  assert.deepEqual(readPrefs(storage), DEFAULT_PREFS);
+
+  // Valid fields survive even when a sibling field is broken.
+  storage.setItem(
+    PREFS_KEY,
+    JSON.stringify({ streamLanguage: 'fr', preferredResolution: 'nope', favoriteProviders: 'x', autoSwitchOnFail: false }),
+  );
+  assert.deepEqual(readPrefs(storage), {
+    streamLanguage: 'fr',
+    subtitleLanguage: 'any',
+    preferredResolution: 'auto',
+    favoriteProviders: [],
+    autoSwitchOnFail: false,
+  });
+
+  const written = writePrefs({ streamLanguage: 'ES', favoriteProviders: ['vidfast', 'vidfast', 'nope id'] }, storage);
+  assert.equal(written.streamLanguage, 'es');
+  assert.deepEqual(written.favoriteProviders, ['vidfast']);
+  assert.deepEqual(readPrefs(storage), written);
+  assert.deepEqual(JSON.parse(storage.getItem(PREFS_KEY)), written);
+});
+
+test('favorites toggle cleanly without mutating the input array', () => {
+  const prefs = { favoriteProviders: ['vidfast'] };
+  const added = toggleFavoriteProvider('demo', prefs);
+  assert.deepEqual(added, ['vidfast', 'demo']);
+  assert.deepEqual(prefs.favoriteProviders, ['vidfast']);
+  const removed = toggleFavoriteProvider('VIDFAST', { favoriteProviders: added });
+  assert.deepEqual(removed, ['demo']);
+  assert.deepEqual(toggleFavoriteProvider('  ', { favoriteProviders: added }), ['vidfast', 'demo']);
+});
+
+test('scoring and stable sorting: favorites first, then language, resolution, subtitles, original order', () => {
+  assert.deepEqual(scoreSource(sampleSources[0], { favoriteProviders: ['ALPHA'], streamLanguage: 'en', preferredResolution: '1080p', subtitleLanguage: 'en' }), {
+    favorite: 1,
+    language: 1,
+    resolution: 1,
+    subtitle: 1,
+  });
+  assert.deepEqual(scoreSource(sampleSources[0], DEFAULT_PREFS), { favorite: 0, language: 0, resolution: 0, subtitle: 0 });
+  // String-encoded subtitle arrays are tolerated.
+  assert.equal(scoreSource({ providerId: 'x', subtitleLanguages: 'EN, fr' }, { subtitleLanguage: 'fr' }).subtitle, 1);
+
+  const ids = (list) => list.map((s) => s.id);
+  assert.deepEqual(ids(sortSources(sampleSources, DEFAULT_PREFS)), ['a', 'b', 'c', 'd']);
+  assert.deepEqual(ids(sortSources(sampleSources, { favoriteProviders: ['gamma'] })), ['c', 'a', 'b', 'd']);
+  assert.deepEqual(ids(sortSources(sampleSources, { streamLanguage: 'es' })), ['b', 'a', 'c', 'd']);
+  assert.deepEqual(ids(sortSources(sampleSources, { preferredResolution: '720p' })), ['b', 'c', 'a', 'd']);
+  assert.deepEqual(ids(sortSources(sampleSources, { subtitleLanguage: 'fr' })), ['c', 'a', 'b', 'd']);
+  // Favorite wins over every other preference; remaining criteria still apply among the rest.
+  assert.deepEqual(
+    ids(sortSources(sampleSources, { favoriteProviders: ['delta'], streamLanguage: 'en', preferredResolution: '720p' })),
+    ['d', 'c', 'a', 'b'],
+  );
+  assert.deepEqual(
+    ids(sortSources(sampleSources, { streamLanguage: 'fr', preferredResolution: '1080p', subtitleLanguage: 'fr' })),
+    ['d', 'a', 'c', 'b'],
+  );
+
+  // Never drops sources, never mutates the input, handles bad input.
+  const before = sampleSources.map((s) => s.id);
+  const sorted = sortSources(sampleSources, { streamLanguage: 'de', preferredResolution: '480p', subtitleLanguage: 'ja' });
+  assert.equal(sorted.length, sampleSources.length);
+  assert.deepEqual(ids(sampleSources), before);
+  assert.deepEqual(ids(sorted), ['a', 'b', 'c', 'd']);
+  assert.deepEqual(sortSources(null, DEFAULT_PREFS), []);
+});
+
+test('preferenceNotes explains fallbacks and stays quiet when satisfied', () => {
+  const enOnly = [{ id: 'a', providerId: 'alpha', providerName: 'Alpha', language: 'en', quality: '1080p', subtitleLanguages: ['en'] }];
+
+  const missing = preferenceNotes(enOnly, { streamLanguage: 'es', preferredResolution: '720p', subtitleLanguage: 'fr' });
+  assert.equal(missing.length, 3);
+  assert.match(missing[0], /No Spanish stream is offered/);
+  assert.match(missing[1], /No 720p source is offered/);
+  assert.match(missing[2], /No French subtitles are listed/);
+
+  // When everything is offered, a mismatching active source gets one specific note.
+  const sources = sampleSources;
+  const prefs = { streamLanguage: 'es', preferredResolution: '1080p', subtitleLanguage: 'en' };
+  assert.deepEqual(preferenceNotes(sources, prefs), []); // every preference is offered somewhere
+  assert.equal(preferenceNotes(sources, { streamLanguage: 'en' }, sources[1])[0], 'Playing Beta (Spanish) — English is your preferred stream language.');
+  assert.equal(preferenceNotes(sources, { preferredResolution: '1080p' }, sources[1])[0], 'Playing 720p — 1080p is your preferred resolution.');
+  assert.deepEqual(preferenceNotes(sources, { subtitleLanguage: 'off' }), []);
+  assert.deepEqual(preferenceNotes(sources, { subtitleLanguage: 'any' }), []);
+  assert.deepEqual(preferenceNotes([], { streamLanguage: 'es', preferredResolution: '720p', subtitleLanguage: 'fr' }).length, 3);
+});
+
+test('language labels cover listed codes, any/off and unknown custom codes', () => {
+  assert.equal(languageLabel('any'), 'Any language');
+  assert.equal(languageLabel('off'), 'Off');
+  assert.equal(languageLabel('EN'), 'English');
+  assert.equal(languageLabel('pt-br'), 'Portuguese (Brazil)');
+  assert.equal(languageLabel('xx'), 'XX');
+  assert.equal(languageLabel(''), 'Any language');
+  assert.ok(LANGUAGE_OPTIONS.some((l) => l.code === 'ja' && l.label === 'Japanese'));
+});
+
+test('savePrefs persists a partial patch and announces the change on window', () => {
+  const prevStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevCustomEvent = Object.getOwnPropertyDescriptor(globalThis, 'CustomEvent');
+  const storage = new MemoryStorage();
+  const events = [];
+  try {
+    Object.defineProperty(globalThis, 'localStorage', { value: storage, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'CustomEvent', {
+      value: class CustomEvent {
+        constructor(type, init) {
+          this.type = type;
+          this.detail = init?.detail;
+        }
+      },
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(globalThis, 'window', {
+      value: { dispatchEvent: (event) => (events.push(event), true) },
+      configurable: true,
+      writable: true,
+    });
+
+    writePrefs({ streamLanguage: 'de', favoriteProviders: ['vidfast'] });
+    const saved = savePrefs({ autoSwitchOnFail: false, preferredResolution: '1080p' });
+    assert.equal(saved.streamLanguage, 'de');
+    assert.deepEqual(saved.favoriteProviders, ['vidfast']);
+    assert.equal(saved.autoSwitchOnFail, false);
+    assert.equal(saved.preferredResolution, '1080p');
+    assert.equal(events.length, 1);
+    assert.equal(events[0].type, 'rr:prefs-changed');
+    assert.deepEqual(events[0].detail, saved);
+    assert.deepEqual(readPrefs(), saved);
+    // Non-object patches are ignored rather than crashing.
+    assert.deepEqual(savePrefs(null), saved);
+  } finally {
+    for (const [key, desc] of [
+      ['localStorage', prevStorage],
+      ['window', prevWindow],
+      ['CustomEvent', prevCustomEvent],
+    ]) {
+      if (desc) Object.defineProperty(globalThis, key, desc);
+      else delete globalThis[key];
+    }
+  }
+});

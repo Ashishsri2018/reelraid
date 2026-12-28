@@ -88,6 +88,8 @@ db.exec(`
     series_url TEXT,
     headers TEXT NOT NULL DEFAULT '{}',
     note TEXT NOT NULL DEFAULT '',
+    language TEXT NOT NULL DEFAULT '',
+    subtitle_languages TEXT NOT NULL DEFAULT '[]',
     builtin INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
@@ -139,6 +141,13 @@ db.exec(`
     checked_at INTEGER NOT NULL
   );
 `);
+
+// Existing databases created before the language columns existed get them added in place.
+{
+  const providerCols = new Set(db.prepare('PRAGMA table_info(providers)').all().map((c) => c.name));
+  if (!providerCols.has('language')) db.exec("ALTER TABLE providers ADD COLUMN language TEXT NOT NULL DEFAULT ''");
+  if (!providerCols.has('subtitle_languages')) db.exec("ALTER TABLE providers ADD COLUMN subtitle_languages TEXT NOT NULL DEFAULT '[]'");
+}
 
 export function all(sql, ...params) {
   return db.prepare(sql).all(...params);

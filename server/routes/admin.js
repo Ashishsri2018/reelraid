@@ -12,6 +12,7 @@ import {
 } from '../providers.js';
 import { ApiError, toInt } from '../util.js';
 import { ffprobeAvailable } from '../streamcheck.js';
+import { getMemoryStats } from '../memory.js';
 
 export const adminApi = express.Router();
 
@@ -45,6 +46,7 @@ adminApi.get('/overview', async (_req, res) => {
     watchlistEntries: watchlist,
     progressEntries: progress,
     collectionsSyncedAt: synced?.updatedAt || null,
+    memory: getMemoryStats(),
   });
 });
 

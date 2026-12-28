@@ -1,7 +1,7 @@
 import express from 'express';
 import { config, tmdbConfigured } from '../config.js';
 import * as catalog from '../catalog.js';
-import { resolveSources } from '../providers.js';
+import { listPublicProviders, resolveSources } from '../providers.js';
 import { proxyHandler } from '../proxy.js';
 import { ApiError, toInt } from '../util.js';
 import { clientId } from '../auth.js';
@@ -22,6 +22,11 @@ api.get('/config', (_req, res) => {
     tmdb: tmdbConfigured(),
     version: config.version,
   });
+});
+
+// Enabled providers for the settings panel (favorites + language metadata). No templates or headers.
+api.get('/providers', (_req, res) => {
+  res.json({ providers: listPublicProviders() });
 });
 
 // Generated poster/backdrop art for titles without an image, and for the bundled demo catalog.

@@ -17,6 +17,8 @@ const BUILTIN_PROVIDERS = [
     movie_url: null,
     series_url: null,
     headers: '{}',
+    language: 'en',
+    subtitle_languages: '[]',
     note: 'Public open-film streams bundled with the demo catalog. Every URL is hand-verified H.264/AAC MP4 or adaptive HLS and goes through the signed proxy.',
   },
 ];
@@ -159,9 +161,17 @@ export function seedProviders() {
   const now = Date.now();
   for (const p of BUILTIN_PROVIDERS) {
     run(
-      `INSERT INTO providers (id, name, kind, enabled, priority, movie_url, series_url, headers, note, builtin, created_at, updated_at)
-       VALUES (?,?,?,?,?,?,?,?,?,1,?,?)
-       ON CONFLICT(id) DO UPDATE SET name = excluded.name, kind = 'demo', builtin = 1, note = excluded.note, enabled = 1, priority = 1`,
+      `INSERT INTO providers (id, name, kind, enabled, priority, movie_url, series_url, headers, note, language, subtitle_languages, builtin, created_at, updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,1,?,?)
+       ON CONFLICT(id) DO UPDATE SET
+         name = excluded.name,
+         kind = 'demo',
+         builtin = 1,
+         note = excluded.note,
+         enabled = 1,
+         priority = 1,
+         language = excluded.language,
+         subtitle_languages = excluded.subtitle_languages`,
       p.id,
       p.name,
       p.kind,
@@ -171,11 +181,18 @@ export function seedProviders() {
       p.series_url,
       p.headers,
       p.note,
+      p.language,
+      p.subtitle_languages,
       now,
       now,
     );
   }
   if (config.seedEmbeds) seedDefaultEmbedProviders();
+}
+
+function serializeSubtitleLanguages(raw) {
+  const parsed = parseJson(raw, []);
+  return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string' && x) : [];
 }
 
 function serializeProvider(row) {
@@ -189,6 +206,8 @@ function serializeProvider(row) {
     seriesUrl: row.series_url || '',
     headers: parseJson(row.headers, {}),
     note: row.note || '',
+    language: row.language || '',
+    subtitleLanguages: serializeSubtitleLanguages(row.subtitle_languages),
     builtin: Boolean(row.builtin),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -199,9 +218,54 @@ export function listProviders() {
   return all('SELECT * FROM providers ORDER BY priority ASC, name COLLATE NOCASE ASC').map(serializeProvider);
 }
 
+/** Public provider list for settings/favorites: enabled rows only, no templates, headers or notes. */
+export function listPublicProviders() {
+  return all(
+    'SELECT id, name, kind, priority, language, subtitle_languages FROM providers WHERE enabled = 1 ORDER BY priority ASC, name COLLATE NOCASE ASC',
+  ).map((row) => ({
+    id: row.id,
+    name: row.name,
+    kind: row.kind,
+    priority: row.priority,
+    language: row.language || '',
+    subtitleLanguages: serializeSubtitleLanguages(row.subtitle_languages),
+  }));
+}
+
 export function getProvider(id) {
   const row = get('SELECT * FROM providers WHERE id = ?', id);
   return row ? serializeProvider(row) : null;
+}
+
+const LANGUAGE_CODE_RE = /^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/;
+
+function normalizeLanguage(value, label) {
+  const code = String(value ?? '').trim().toLowerCase();
+  if (!code) return '';
+  if (!LANGUAGE_CODE_RE.test(code)) {
+    throw new ApiError(400, 'bad_request', `${label} must be a language code like "en", "es" or "pt-br".`);
+  }
+  return code;
+}
+
+function normalizeSubtitleLanguages(value, label) {
+  if (value === undefined || value === null || value === '') return [];
+  let list = value;
+  if (typeof value === 'string') {
+    list = value.split(/[,\s]+/).filter(Boolean);
+  }
+  if (!Array.isArray(list)) {
+    throw new ApiError(400, 'bad_request', `${label} must be a comma-separated list of language codes.`);
+  }
+  const out = [];
+  for (const item of list) {
+    const code = normalizeLanguage(item, label);
+    if (code && !out.includes(code)) out.push(code);
+  }
+  if (out.length > 32) {
+    throw new ApiError(400, 'bad_request', `${label} can list at most 32 languages.`);
+  }
+  return out;
 }
 
 function validateTemplate(template, { label, requiredVars = [] }) {
@@ -283,6 +347,17 @@ function validateProviderInput(input, { existing = null } = {}) {
   }
   const enabled = input.enabled === undefined ? (existing ? existing.enabled : 1) : input.enabled ? 1 : 0;
   const note = String(input.note ?? existing?.note ?? '').trim().slice(0, 300);
+  const languageRaw = input.language !== undefined ? input.language : existing?.language ?? '';
+  const subtitlesRaw =
+    input.subtitleLanguages !== undefined
+      ? input.subtitleLanguages
+      : input.subtitle_languages !== undefined
+        ? input.subtitle_languages
+        : existing
+          ? serializeSubtitleLanguages(existing.subtitle_languages)
+          : [];
+  const language = normalizeLanguage(languageRaw, 'Language');
+  const subtitleLanguages = normalizeSubtitleLanguages(subtitlesRaw, 'Subtitle languages');
 
   let id = existing?.id;
   if (!id) {
@@ -291,7 +366,19 @@ function validateProviderInput(input, { existing = null } = {}) {
     if (id === DEMO_PROVIDER_ID) throw new ApiError(400, 'bad_request', 'The id "demo" is reserved.');
   }
 
-  return { id, name: name || existing.name, kind, enabled, priority, movieUrl, seriesUrl, headers, note };
+  return {
+    id,
+    name: name || existing.name,
+    kind,
+    enabled,
+    priority,
+    movieUrl,
+    seriesUrl,
+    headers,
+    note,
+    language,
+    subtitleLanguages,
+  };
 }
 
 export function saveProvider(input) {
@@ -314,12 +401,13 @@ export function saveProvider(input) {
   const v = validateProviderInput(input, { existing });
   const now = Date.now();
   run(
-    `INSERT INTO providers (id, name, kind, enabled, priority, movie_url, series_url, headers, note, builtin, created_at, updated_at)
-     VALUES (?,?,?,?,?,?,?,?,?,0,?,?)
+    `INSERT INTO providers (id, name, kind, enabled, priority, movie_url, series_url, headers, note, language, subtitle_languages, builtin, created_at, updated_at)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,0,?,?)
      ON CONFLICT(id) DO UPDATE SET
        name = excluded.name, kind = excluded.kind, enabled = excluded.enabled, priority = excluded.priority,
        movie_url = excluded.movie_url, series_url = excluded.series_url, headers = excluded.headers,
-       note = excluded.note, updated_at = excluded.updated_at`,
+       note = excluded.note, language = excluded.language, subtitle_languages = excluded.subtitle_languages,
+       updated_at = excluded.updated_at`,
     v.id,
     v.name,
     v.kind,
@@ -329,6 +417,8 @@ export function saveProvider(input) {
     v.seriesUrl,
     JSON.stringify(v.headers),
     v.note,
+    v.language,
+    JSON.stringify(v.subtitleLanguages),
     now,
     now,
   );
@@ -392,6 +482,8 @@ export async function resolveSources(row, { season = null, episode = null } = {}
           kind: s.kind,
           label: s.label,
           quality: s.quality,
+          language: p.language || s.language || '',
+          subtitleLanguages: p.subtitleLanguages || [],
           url: `/api/proxy?t=${signProxyToken(s.url, {})}`,
           verified: 'demo',
         });
@@ -425,6 +517,8 @@ export async function resolveSources(row, { season = null, episode = null } = {}
         kind: 'embed',
         label: 'External player',
         quality: 'Auto',
+        language: p.language || '',
+        subtitleLanguages: p.subtitleLanguages || [],
         url,
         verified: 'embed',
       });
@@ -445,6 +539,8 @@ export async function resolveSources(row, { season = null, episode = null } = {}
       kind,
       label: check.kind === 'hls' ? 'HLS' : check.kind === 'webm' ? 'WebM' : 'MP4',
       quality: 'Auto',
+      language: p.language || '',
+      subtitleLanguages: p.subtitleLanguages || [],
       url: `/api/proxy?t=${signProxyToken(url, p.headers)}`,
       verified: 'checked',
     });

@@ -72,6 +72,7 @@ function qs(params) {
 
 export const api = {
   config: () => request('/api/config'),
+  providers: (signal) => request('/api/providers', { signal }),
   home: (signal) => request('/api/home', { signal }),
   genres: (type, signal) => request(`/api/genres${qs({ type })}`, { signal }),
   titles: (params, signal) => request(`/api/titles${qs(params)}`, { signal }),

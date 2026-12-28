@@ -10,6 +10,7 @@ import {
   notFoundView,
 } from './views.js';
 import { adminView } from './admin.js';
+import { openSettingsModal } from './settings.js';
 
 const appRoot = document.getElementById('app');
 
@@ -203,6 +204,14 @@ function buildShell() {
     searchInput.blur();
   });
 
+  const settingsBtn = h(
+    'button',
+    { class: 'nav-link nav-settings', type: 'button', title: 'Playback settings and favorite providers', 'aria-label': 'Settings' },
+    icon('sliders', 18),
+    h('span', { class: 'nav-settings-label' }, 'Settings'),
+  );
+  settingsBtn.addEventListener('click', () => openSettingsModal());
+
   const menuBtn = h(
     'button',
     { class: 'menu-btn icon-btn', type: 'button', 'aria-label': 'Menu', 'aria-expanded': 'false', 'aria-controls': 'primary-nav' },
@@ -233,6 +242,7 @@ function buildShell() {
         'div',
         { class: 'topbar-tools' },
         searchForm,
+        settingsBtn,
         h(
           'a',
           { class: 'nav-link nav-admin', href: '/admin', 'data-link': '', 'data-nav': '/admin', title: 'Admin' },

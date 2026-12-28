@@ -13,6 +13,21 @@ import {
   titleHref,
 } from './ui.js';
 
+function fmtBytes(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n < 0) return '—';
+  if (n < 1024) return `${Math.round(n)} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let value = n / 1024;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  const digits = value >= 100 ? 0 : value >= 10 ? 1 : 2;
+  return `${value.toFixed(digits)} ${units[unit]}`;
+}
+
 function mountKids(el, ...kids) {
   const frag = document.createDocumentFragment();
   const add = (k) => {
@@ -271,6 +286,57 @@ export function adminView(el, ctx) {
   function overviewTab() {
     const ov = state.overview;
     const c = ov.catalog;
+    const mem = ov.memory || null;
+    const memScope = mem?.effective?.scope === 'container' ? 'container limit' : 'system RAM';
+    const memCards = mem
+      ? [
+          statCard(
+            'Memory used',
+            fmtBytes(mem.effective.used),
+            `of ${fmtBytes(mem.effective.total)} ${memScope} · ${mem.effective.percentUsed}%`,
+            mem.effective.percentUsed >= 85 ? 'stat-warn' : '',
+          ),
+          statCard('Memory available', fmtBytes(mem.effective.available), `free within ${memScope}`, mem.effective.percentUsed >= 85 ? 'stat-warn' : ''),
+          statCard(
+            'Node process RSS',
+            fmtBytes(mem.process.rss),
+            `heap ${fmtBytes(mem.process.heapUsed)} / ${fmtBytes(mem.process.heapTotal)}`,
+          ),
+        ]
+      : [];
+    const memRows = [];
+    if (mem) {
+      const sysPct = mem.system.total > 0 ? (mem.system.used / mem.system.total) * 100 : 0;
+      memRows.push(
+        sysRow(
+          'System memory',
+          `${fmtBytes(mem.system.used)} used · ${fmtBytes(mem.system.available)} available / ${fmtBytes(mem.system.total)}`,
+          sysPct < 85,
+        ),
+      );
+      if (mem.container && mem.container.limit !== null) {
+        const cPct = mem.container.limit > 0 ? (mem.container.used / mem.container.limit) * 100 : 0;
+        memRows.push(
+          sysRow(
+            'Container memory',
+            `${fmtBytes(mem.container.used)} used · ${fmtBytes(mem.container.available)} available / ${fmtBytes(mem.container.limit)}`,
+            cPct < 85,
+          ),
+        );
+      } else {
+        memRows.push(sysRow('Container memory', 'No cgroup cap — host RAM applies', true));
+      }
+      memRows.push(
+        sysRow(
+          'Node process memory',
+          `RSS ${fmtBytes(mem.process.rss)} · heap ${fmtBytes(mem.process.heapUsed)} / ${fmtBytes(mem.process.heapTotal)}`,
+          true,
+        ),
+      );
+      memRows.push(
+        sysRow('Memory sampled', new Date(mem.sampledAt).toLocaleTimeString(), true),
+      );
+    }
 
     const syncBtn = ov.tmdb
       ? h(
@@ -314,6 +380,7 @@ export function adminView(el, ctx) {
         statCard('Open reports', ov.reportsOpen, 'submitted from the site', ov.reportsOpen ? 'stat-warn' : ''),
         statCard('Watchlist saves', ov.watchlistEntries, 'across all browsers'),
         statCard('Resume points', ov.progressEntries, 'stored playback positions'),
+        ...memCards,
       ),
       h(
         'div',
@@ -327,6 +394,7 @@ export function adminView(el, ctx) {
             { class: 'sys-list' },
             sysRow('TMDB metadata', ov.tmdb ? 'Connected' : 'Not configured', ov.tmdb),
             sysRow('ffprobe codec gate', ov.ffprobe ? 'Available' : 'Not found — container check only', ov.ffprobe),
+            ...memRows,
             sysRow('Admin token source', ov.adminTokenFromEnv ? 'ADMIN_TOKEN env' : 'data/admin-token.txt', true),
             sysRow(
               'Collections last synced',
@@ -465,6 +533,11 @@ export function adminView(el, ctx) {
     }
 
     const kindBadgeClass = p.kind === 'direct' ? 'badge-ok' : p.kind === 'embed' ? 'badge-soft' : 'badge-accent';
+    const languageMeta = [];
+    if (p.language) languageMeta.push(h('span', { class: 'badge' }, `Language: ${p.language}`));
+    if (Array.isArray(p.subtitleLanguages) && p.subtitleLanguages.length) {
+      languageMeta.push(h('span', { class: 'badge badge-soft' }, `Subtitles: ${p.subtitleLanguages.join(', ')}`));
+    }
 
     return h(
       'div',
@@ -481,6 +554,7 @@ export function adminView(el, ctx) {
           h('span', { class: 'provider-priority' }, `priority ${p.priority}`),
           !p.enabled ? h('span', { class: 'badge badge-soft' }, 'disabled') : null,
         ),
+        languageMeta.length ? h('div', { class: 'provider-meta' }, languageMeta) : null,
         p.note ? h('p', { class: 'provider-note' }, p.note) : null,
         p.movieUrl || p.seriesUrl
           ? h(
@@ -606,6 +680,26 @@ export function adminView(el, ctx) {
       value: String(existing?.priority ?? 100),
     });
     const enabledInput = h('input', { type: 'checkbox', checked: existing ? existing.enabled : true });
+    const languageInput = h('input', {
+      class: 'input',
+      type: 'text',
+      value: existing?.language || '',
+      placeholder: 'en',
+      maxlength: '16',
+      spellcheck: 'false',
+      autocomplete: 'off',
+      disabled: builtin,
+    });
+    const subtitlesInput = h('input', {
+      class: 'input',
+      type: 'text',
+      value: Array.isArray(existing?.subtitleLanguages) ? existing.subtitleLanguages.join(', ') : '',
+      placeholder: 'en, es, fr',
+      maxlength: '200',
+      spellcheck: 'false',
+      autocomplete: 'off',
+      disabled: builtin,
+    });
     const noteInput = h('textarea', {
       class: 'input',
       rows: '2',
@@ -635,6 +729,8 @@ export function adminView(el, ctx) {
         priority: Number(priorityInput.value),
         enabled: enabledInput.checked,
         note: noteInput.value.trim(),
+        language: languageInput.value.trim(),
+        subtitleLanguages: subtitlesInput.value.trim(),
       };
       if (!isEdit && idInput.value.trim()) payload.id = idInput.value.trim();
       return payload;
@@ -666,6 +762,20 @@ export function adminView(el, ctx) {
             'Must contain {tmdb}/{imdb}/{id} plus {season} and {episode}. Leave blank if this provider has no series.',
           ),
       builtin ? null : field('Upstream headers (JSON)', headersInput, 'Optional. Allowed keys: Referer, User-Agent, Origin, Accept-Language.'),
+      h(
+        'div',
+        { class: 'form-grid' },
+        field(
+          'Stream language',
+          languageInput,
+          builtin ? 'Built-in provider language is fixed.' : 'Optional ISO code like en or pt-br; ranks sources for viewer preferences.',
+        ),
+        field(
+          'Subtitle languages',
+          subtitlesInput,
+          builtin ? 'Built-in provider offers no subtitle tags.' : 'Optional comma-separated codes, e.g. en, es, pt-br.',
+        ),
+      ),
       h(
         'div',
         { class: 'form-grid' },

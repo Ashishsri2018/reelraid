@@ -18,6 +18,7 @@ const {
   seedProviders,
   listProviders,
   getProvider,
+  listPublicProviders,
   saveProvider,
   deleteProvider,
   resolveSources,
@@ -51,6 +52,8 @@ test('default embed providers are seeded once as editable embed rows in priority
   const list = listProviders();
   assert.equal(list[0].id, 'demo');
   assert.equal(list[0].builtin, true);
+  assert.equal(list[0].language, 'en');
+  assert.deepEqual(list[0].subtitleLanguages, []);
   const embeds = list.filter((p) => p.kind === 'embed');
   assert.equal(embeds.length, 12);
   assert.deepEqual(embeds.map((p) => p.id), DEFAULT_EMBED_PROVIDERS.map((p) => p.id));
@@ -64,7 +67,89 @@ test('default embed providers are seeded once as editable embed rows in priority
     assert.match(p.seriesUrl, /\{season\}/);
     assert.match(p.seriesUrl, /\{episode\}/);
     assert.deepEqual(p.headers, {});
+    assert.equal(p.language, '');
+    assert.deepEqual(p.subtitleLanguages, []);
   }
+});
+
+test('provider language metadata validates, persists, stays private where needed and reaches sources', async () => {
+  const created = saveProvider({
+    id: 'lang-test',
+    name: 'Language Test',
+    kind: 'embed',
+    movieUrl: 'https://lang.example.com/movie/{tmdb}',
+    seriesUrl: 'https://lang.example.com/tv/{tmdb}/{season}/{episode}',
+    priority: 35,
+    language: ' ES ',
+    subtitleLanguages: 'EN, es, pt-BR, es',
+  });
+  assert.equal(created.language, 'es');
+  assert.deepEqual(created.subtitleLanguages, ['en', 'es', 'pt-br']);
+  assert.deepEqual(getProvider('lang-test').subtitleLanguages, ['en', 'es', 'pt-br']);
+
+  // Array input, uppercase codes and empty values all normalize cleanly.
+  const updated = saveProvider({ id: 'lang-test', language: 'PT-BR', subtitleLanguages: ['FR', 'pt-br', ''] });
+  assert.equal(updated.language, 'pt-br');
+  assert.deepEqual(updated.subtitleLanguages, ['fr', 'pt-br']);
+  // Omitting language fields keeps the stored values on later updates.
+  const partial = saveProvider({ id: 'lang-test', priority: 36 });
+  assert.equal(partial.language, 'pt-br');
+  assert.deepEqual(partial.subtitleLanguages, ['fr', 'pt-br']);
+
+  const invalidLanguage = (value, field = 'language') => {
+    assert.throws(
+      () =>
+        saveProvider({
+          id: 'lang-test',
+          [field]: value,
+        }),
+      (err) =>
+        err.status === 400 &&
+        (field === 'language'
+          ? /^Language must be/.test(err.message)
+          : /^Subtitle languages (must be|can list at most)/.test(err.message)),
+    );
+  };
+  invalidLanguage('english!');
+  invalidLanguage('e');
+  invalidLanguage(['en', 'not a code!'], 'subtitleLanguages');
+  invalidLanguage({ en: true }, 'subtitleLanguages');
+  invalidLanguage(Array.from({ length: 33 }, (_, i) => `x${String.fromCharCode(97 + (i % 26))}${String.fromCharCode(97 + Math.floor(i / 26))}`).join(','), 'subtitleLanguages');
+  // Failed writes never clobber the stored row.
+  assert.equal(getProvider('lang-test').language, 'pt-br');
+
+  // Public provider list only includes enabled rows and omits templates, headers and notes.
+  const disabled = saveProvider({
+    id: 'lang-hidden',
+    name: 'Hidden Language',
+    kind: 'embed',
+    movieUrl: 'https://hidden.example.com/{tmdb}',
+    enabled: false,
+    language: 'ja',
+  });
+  assert.equal(disabled.enabled, false);
+  const pub = listPublicProviders();
+  const pubRow = pub.find((p) => p.id === 'lang-test');
+  assert.deepEqual(pubRow, { id: 'lang-test', name: 'Language Test', kind: 'embed', priority: 36, language: 'pt-br', subtitleLanguages: ['fr', 'pt-br'] });
+  for (const p of pub) {
+    for (const secret of ['movieUrl', 'seriesUrl', 'headers', 'note']) {
+      assert.equal(Object.hasOwn(p, secret), false, `public provider leaks ${secret}`);
+    }
+  }
+  assert.ok(!pub.some((p) => p.id === 'lang-hidden'));
+  assert.equal(pub.find((p) => p.id === 'demo').language, 'en');
+
+  // Resolved embed sources carry the provider's language metadata.
+  const { sources } = await resolveSources(movieRow);
+  const tagged = sources.filter((s) => s.providerId === 'lang-test');
+  assert.equal(tagged.length, 1);
+  assert.equal(tagged[0].language, 'pt-br');
+  assert.deepEqual(tagged[0].subtitleLanguages, ['fr', 'pt-br']);
+  assert.ok(!sources.some((s) => s.providerId === 'lang-hidden'));
+  assert.ok(sources.filter((s) => s.providerId === 'vidfast').every((s) => s.language === '' && Array.isArray(s.subtitleLanguages)));
+
+  deleteProvider('lang-test');
+  deleteProvider('lang-hidden');
 });
 
 test('movie sources resolve to twelve embed iframe URLs in priority order', async () => {

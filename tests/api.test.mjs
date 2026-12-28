@@ -359,9 +359,11 @@ test('movie sources are signed proxy URLs for verified demo streams', async () =
 
   const [hd, sd] = res.json.sources;
   assert.deepEqual(
-    { id: hd.id, providerId: hd.providerId, providerName: hd.providerName, mode: hd.mode, kind: hd.kind, label: hd.label, quality: hd.quality, verified: hd.verified },
-    { id: 'demo:0', providerId: 'demo', providerName: 'Open Library', mode: 'direct', kind: 'mp4', label: 'MP4 · 872p', quality: '872p', verified: 'demo' },
+    { id: hd.id, providerId: hd.providerId, providerName: hd.providerName, mode: hd.mode, kind: hd.kind, label: hd.label, quality: hd.quality, verified: hd.verified, language: hd.language, subtitleLanguages: hd.subtitleLanguages },
+    { id: 'demo:0', providerId: 'demo', providerName: 'Open Library', mode: 'direct', kind: 'mp4', label: 'MP4 · 872p', quality: '872p', verified: 'demo', language: 'en', subtitleLanguages: [] },
   );
+  assert.equal(sd.language, 'en');
+  assert.deepEqual(sd.subtitleLanguages, []);
   const hdPayload = decodeProxyToken(hd.url);
   assert.equal(hdPayload.u, 'https://archive.org/download/Sintel/sintel-2048-stereo.mp4');
   assert.deepEqual(hdPayload.h, {});
@@ -383,6 +385,24 @@ test('movie sources are signed proxy URLs for verified demo streams', async () =
     decodeProxyToken(tos.json.sources[1].url).u,
     'https://archive.org/download/Tears-of-Steel/tears_of_steel_720p.mp4',
   );
+  assert.ok(tos.json.sources.every((s) => s.language === 'en' && Array.isArray(s.subtitleLanguages) && s.subtitleLanguages.length === 0));
+});
+
+test('public providers endpoint lists enabled providers with language metadata and no private fields', async () => {
+  const s = new Session(srv.base);
+  const res = await s.get('/api/providers');
+  assert.equal(res.status, 200);
+  assert.equal(res.json.providers.length, 13);
+  const demo = res.json.providers[0];
+  assert.deepEqual(demo, { id: 'demo', name: 'Open Library', kind: 'demo', priority: 1, language: 'en', subtitleLanguages: [] });
+  const seeds = res.json.providers.slice(1);
+  assert.deepEqual(seeds.map((p) => p.id), ['vidfast', 'vidnest', 'vidrift', 'vidcine', 'cinezo', 'vidcore', 'vidy', 'videm', 'vidbolt', 'vidsrc', 'vidlink', '2embed']);
+  for (const p of res.json.providers) {
+    assert.deepEqual(Object.keys(p).sort(), ['id', 'kind', 'language', 'name', 'priority', 'subtitleLanguages']);
+    assert.ok(!('movieUrl' in p) && !('seriesUrl' in p) && !('headers' in p) && !('note' in p));
+    assert.ok(Array.isArray(p.subtitleLanguages));
+  }
+  assert.ok(seeds.every((p) => p.kind === 'embed' && p.language === '' && p.subtitleLanguages.length === 0));
 });
 
 test('series sources require season and episode and resolve per episode', async () => {
