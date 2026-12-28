@@ -138,7 +138,7 @@ export const config = {
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean),
   streamCheckTtlMs: hours(env.STREAM_CHECK_TTL_HOURS, 6),
-  embedProbeTimeoutMs: positiveInt(env.EMBED_PROBE_TIMEOUT_MS, 5000, 100, 120000),
+  embedProbeTimeoutMs: positiveInt(env.EMBED_PROBE_TIMEOUT_MS, 15000, 100, 120000),
   embedCheckTtlMs: minutes(env.EMBED_CHECK_TTL_MINUTES, 30),
   ffprobePath: env.FFPROBE_PATH || 'ffprobe',
   version: '1.0.0',

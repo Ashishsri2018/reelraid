@@ -256,3 +256,15 @@ Running log of changes shipped each session.
 
 - Cache is SPA-memory only (cleared on tab reload); TTLs (15 s home, 60 s catalogs) trade freshness for instant back navigation. Documented in `known-issues.md`.
 - No push/deploy requested; commit on `main`.
+
+## 2026-12-28 — Embed probe timeout raised to 15s
+
+### What changed
+
+- Raised the default `EMBED_PROBE_TIMEOUT_MS` from `5000` to `15000` in `server/config.js`, `.env.example` and `README.md`; noted the change in `known-issues.md`. Local testing showed `vidfast`, `vidy`, `vidprime` and `anyembed` timing out at 5 s but returning HTTP 200 within 15 s.
+- Removed the downloaded Playwright Chromium / temporary browser test install; added workspace-level `/root/iptv/machine.md` documenting this machine's constraints.
+
+### Verification
+
+- `node --no-warnings --test tests/waf.test.mjs`: 5/5 pass.
+- Fight Club (TMDB 550) all 17 embed providers probed via localhost: 12 reachable (200), 5 blocked/error (`vidrift` 403, `videm` 403, `vidbolt` 404, `vixsrc` 403 Cloudflare challenge, `multiembed` 403 Cloudflare + XFO). Demo MP4 + HLS streams verified via `/api/proxy` range requests + `ffprobe` without downloading full movies.

@@ -76,7 +76,7 @@ Copy `.env.example` to `.env` and edit. Real environment variables take preceden
 | `PROXY_CACHE_MB` | `32` | In-memory proxy byte cache budget in MiB for segments/small files plus MP4 tail prefetch (`0` disables both) |
 | `PROXY_ALLOW_HOSTS` | — | Comma-separated extra hostnames allowed for cross-site nested HLS resources |
 | `STREAM_CHECK_TTL_HOURS` | `6` | Cache lifetime for direct stream checks |
-| `EMBED_PROBE_TIMEOUT_MS` | `5000` | Timeout for the advisory WAF/framing probe of embed pages |
+| `EMBED_PROBE_TIMEOUT_MS` | `15000` | Timeout for the advisory WAF/framing probe of embed pages |
 | `EMBED_CHECK_TTL_MINUTES` | `30` | Cache lifetime for embed WAF/framing probe results |
 | `FFPROBE_PATH` | `ffprobe` | Path to the `ffprobe` binary |
 
