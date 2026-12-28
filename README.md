@@ -33,10 +33,12 @@ npm test        # run the test suite (node:test, isolated temp DATA_DIR per suit
 - **Catalog**: movies and series only. Home page with a billboard, rows (Continue Watching, TMDB collections when configured, the demo library always), browse with type/genre/sort/search filters, pagination, detail pages with seasons/episodes, similar titles, generated SVG poster/backdrop art for titles without images.
 - **Player**: one `<video>` element for progressive MP4/WebM and HLS. HLS is played natively on Safari/iOS and through the locally served `hls.js` everywhere else. Source dropdown ordered by viewer preferences, favorite-provider star, quality/source/language badges, resume prompt, "Start over", next-episode for series, explicit error overlay when nothing plays, automatic failover to the next untried direct source (toggleable), HLS subtitle-track selection, single-click play/pause and double-click fullscreen.
 - **Viewer settings**: header **Settings** dialog persisted in `localStorage` (`rr_prefs_v1`) — stream language, subtitle language, preferred resolution, favorite providers, and auto-switch on failure. Sources are stable-ranked favorites first, then language, resolution and subtitle matches; unmatched preferences keep server order and show fallback notes on the watch page. Favorites load first and are saved with the rest of the preferences.
+- **Embed tools**: embed sources get **New tab**, **Reload** and **Captcha?** controls under the player, plus a help overlay that explains whether a provider allows framing and how to solve a verification check.
 - **My List**: watchlist and progress are tied to an anonymous `HttpOnly` cookie (`rr_cid`), not accounts.
 - **Reports**: visitors can flag a title/episode/source from the player; admins see and resolve them.
 - **Admin**: Overview (catalog counts, live memory used/available cards and System rows), Providers (add/edit/test/delete, enable/disable, priority, upstream headers, stream language and subtitle-language tags), Reports, Catalog (browse local titles, search TMDB, import a title).
-- **Browser-playable gate**: direct providers are only listed when `checkStream()` says a browser can play them; failed streams are dropped and reported in `skipped` with a reason.
+- **Browser-playable gate**: direct providers are only listed when `checkStream()` says a browser can play them; failed streams are dropped and reported in `skipped` with a reason. WAF blocks and captcha pages are named in that reason (`Upstream blocked by Cloudflare check (HTTP 403)`, etc.).
+- **WAF / captcha support**: embeds get an advisory server-side probe (Cloudflare, DDoS-Guard, Sucuri, Imperva, DataDome, PerimeterX, AWS WAF, Akamai, captcha widgets, `X-Frame-Options` / CSP `frame-ancestors`, redirects, HTTP errors, timeouts). The watch page loads those hints lazily and never blocks playback on them: a captcha challenge shows a dismissible banner and a manual **Captcha?** help overlay with in-frame vs new-tab instructions; a page that blocks framing shows an overlay with **Open in new tab**, **Load frame anyway** and **Try next source**. Opening a provider in a new tab and returning to the watch page auto-reloads the embed once.
 - **Signed proxy**: every upstream stream URL is wrapped in an HMAC-signed, expiring `/api/proxy?t=...` token. The proxy guards against SSRF, follows redirects manually with re-checks, passes Range/HEAD through for MP4, and rewrites HLS manifests so every variant, key, init segment and segment is fetched through the proxy.
 
 ## Configuration
@@ -66,6 +68,8 @@ Copy `.env.example` to `.env` and edit. Real environment variables take preceden
 | `PROXY_CONNECT_TIMEOUT_MS` | `20000` | Upstream connect timeout in the proxy |
 | `PROXY_ALLOW_HOSTS` | — | Comma-separated extra hostnames allowed for cross-site nested HLS resources |
 | `STREAM_CHECK_TTL_HOURS` | `6` | Cache lifetime for direct stream checks |
+| `EMBED_PROBE_TIMEOUT_MS` | `5000` | Timeout for the advisory WAF/framing probe of embed pages |
+| `EMBED_CHECK_TTL_MINUTES` | `30` | Cache lifetime for embed WAF/framing probe results |
 | `FFPROBE_PATH` | `ffprobe` | Path to the `ffprobe` binary |
 
 If `SECRET` is left unset, changing `data/secret.key` invalidates outstanding proxy URLs (the player simply re-requests sources). Losing `data/` loses the watchlist/progress database and the generated admin token.
@@ -104,7 +108,7 @@ Seeding is once per database: a meta marker (`default_embed_providers_v1`) recor
 | What it is | A URL to an MP4/WebM/HLS file | A third-party player page URL |
 | Listed when | `checkStream()` passes (HTTP reachable, not HTML, browser-decodable codecs) | Template fills successfully |
 | In the player | Proxied through `/api/proxy?t=...` with signed, expiring tokens | Loaded in an `<iframe>` (`frame-src https:`) |
-| Verifiable server-side | Yes | No — embed pages only run in the visitor's browser |
+| Verifiable server-side | Yes — `checkStream()` | Advisory only — WAF/framing probe on the embed page HTML; playback itself only happens in the visitor's browser |
 
 A provider has a `movieUrl` template and/or a `seriesUrl` template. Placeholders: `{tmdb}`, `{imdb}`, `{id}`, `{season}`, `{episode}`, `{type}`, `{title}`.
 
@@ -140,6 +144,30 @@ Before a direct provider stream is returned by `/api/titles/:slug/sources`:
 7. Results are cached in SQLite for `STREAM_CHECK_TTL_HOURS`. The admin "Test template" button bypasses the cache.
 
 Streams that fail are omitted from `sources` and listed in `skipped` with the reason. The player shows an error overlay if nothing playable comes back.
+
+### WAF and framing support (`server/waf.js`)
+
+Embed pages often sit behind a WAF or captcha, or send framing headers. Reelraid probes each embed URL server-side with a desktop browser user-agent (64 KB body limit, `EMBED_PROBE_TIMEOUT_MS`, results cached for `EMBED_CHECK_TTL_MINUTES` in the `embed_checks` table, in-flight probes deduped) and classifies the response:
+
+| `embedProbe.status` | Meaning |
+|---|---|
+| `ok` | Expected page; no WAF challenge or framing block detected |
+| `challenge` | Captcha / verification page (Cloudflare Turnstile, reCAPTCHA, hCaptcha, Friendly Captcha, generic challenge markup) |
+| `blocked` | Explicit WAF block (403/429 block page, e.g. Cloudflare, Sucuri, Imperva, AWS WAF) |
+| `frame_blocked` | `X-Frame-Options` or CSP `frame-ancestors` stops Reelraid framing the page (this can co-exist with a WAF, e.g. `vidrift`) |
+| `http_error` | Upstream returned a non-2xx error page (e.g. 403/404) |
+| `unreachable` | Timeout or network failure during the probe |
+
+The payload is `{ status, httpStatus, finalUrl, frameBlocked, frameReason, waf, detail, checkedAt }` (or `null` for non-embeds). Probes are **advisory only**:
+
+- `GET /api/titles/:slug/sources` stays fast and unchanged; it returns no probes by default. The watch page fetches the same endpoint with `?embedProbe=1` after the initial sources/player start so playback never waits on third-party sites.
+- A probe result never hides a source. The browser can succeed where the server probe was blocked (different IP, cookies, JS challenge), and a `failed`/`blocked` probe just adds a warning badge and help copy.
+- Cross-origin iframe content cannot be read by the parent page, so Reelraid cannot detect a captcha *inside* an already-loaded frame. The help is procedural: if the provider allows framing, viewers can solve the captcha directly in the player frame; if it sends `X-Frame-Options` / `frame-ancestors` (or the frame stays blank), they must open the provider in a new tab, solve the check there, then come back.
+- Watch-page behavior: a `challenge` probe shows a dismissible `.waf-banner` above the player (with **Open in new tab** / **Reload**); a `frame_blocked` page or the manual **Captcha?** button opens a help overlay (`.waf-overlay`) explaining the cause and offering **Open in new tab**, **Reload frame** or **Load frame anyway**, and **Try next source**. Clicking **New tab** records the return; when the viewer comes back (`visibilitychange` / `focus` after 900 ms) the embed reloads once and a toast confirms it. Escape, the close button or dismissing a banner suppresses that source's hint until the source is reselected.
+- The manual **Captcha?** button is available on every embed so the new-tab + reload flow always works even when the probe came back `ok` or `http_error`.
+- On narrow screens the help overlay becomes a fixed full-viewport dialog so the card and all buttons remain reachable; the banner wraps inside the player without horizontal page overflow.
+
+`server/streamcheck.js` uses the same classifier for direct streams: an upstream WAF block or captcha page produces a named skip reason (`Upstream blocked by Cloudflare check (HTTP 403)`, `Manifest returned a Cloudflare check page, not an HLS manifest`, etc.) instead of the generic "web page, not a video" message.
 
 ## Viewer settings and failover
 
@@ -177,7 +205,7 @@ Preferences are per-browser and stored under `localStorage['rr_prefs_v1']` by `p
 Open `/admin` and enter the token. The API requires `Authorization: Bearer <ADMIN_TOKEN>`; the login form calls `POST /api/admin/auth` to check it and keeps it in `sessionStorage`.
 
 - **Overview**: catalog counts, provider counts, open reports, watchlist/progress row counts, ffprobe availability, TMDB status, last collection sync, and live memory cards: **Memory used**, **Memory available** and **Node process RSS** (`server/memory.js`). Effective memory follows a finite cgroup v2/v1 container limit when one exists below host RAM, otherwise host RAM from `/proc/meminfo` (`MemAvailable` preferred). The System panel lists system memory, container memory (or "No cgroup cap — host RAM applies"), Node process memory, and the sample timestamp.
-- **Providers**: list, add, edit, enable/disable, delete, and **Test** each. The form includes **Stream language** and **Subtitle languages** fields (displayed as badges on each provider row); built-in provider fields are locked and only priority/enabled are sent. The form has a **Test template** button that validates the draft and probes sample URLs (movie TMDB 550, series TMDB 1399 S1E1). Embed drafts just fill URLs; direct drafts actually run `checkStream()`.
+- **Providers**: list, add, edit, enable/disable, delete, and **Test** each. The form includes **Stream language** and **Subtitle languages** fields (displayed as badges on each provider row); built-in provider fields are locked and only priority/enabled are sent. The form has a **Test template** button that validates the draft and probes sample URLs (movie TMDB 550, series TMDB 1399 S1E1). Direct drafts run `checkStream()`; embed drafts fetch the sample embed page (cache bypassed) and report `OK` only when HTTP status is 2xx, framing headers allow Reelraid, and no WAF/captcha was detected. A challenge, WAF block, framing block, HTTP error or timeout is reported as `FAILED` with the specific reason (status, WAF label, frame header) and whether viewers can solve it in-frame or in a new tab.
 - **Reports**: open/resolved filters, resolve button, link to the title.
 - **Catalog**: local title list with search, plus TMDB search and one-click import when TMDB is configured; manual collection sync.
 
@@ -197,7 +225,7 @@ Public (`/api`):
 | `GET /search?q=` | Local search + TMDB (when configured), deduped |
 | `GET /titles/:slug` | Detail (seasons/episodes for series, progress, watchlist flag, similar) |
 | `GET /titles/:slug/season/:season` | Lazy-load a season's episodes |
-| `GET /titles/:slug/sources?season=&episode=` | Playable sources + skipped providers |
+| `GET /titles/:slug/sources?season=&episode=&embedProbe=1` | Playable sources + skipped providers; `embedProbe=1` lazily annotates each embed with its cached WAF/framing probe (`embedProbe`, never aborts listing on probe failure) |
 | `POST /watchlist/:id` | Toggle watchlist |
 | `GET /list` | Watchlist + continue watching for this cookie |
 | `POST /progress`, `DELETE /progress/:id` | Save/remove progress |
@@ -219,7 +247,7 @@ The front end is a no-build vanilla JS SPA (`public/js/{app,api,ui,views,player,
 npm test
 ```
 
-Node's built-in test runner (`node:test`) with six suites:
+Node's built-in test runner (`node:test`) with seven suites:
 
 - `tests/proxy.test.mjs` — SSRF address classification, URL rejection, token sign/verify/tamper/expiry, HLS manifest rewriting, MP4 Range/HEAD passthrough, redirect handling, HLS master→variant→key/init/segment chain, bad manifests. Uses a public IP literal and a stubbed `fetch`; no external network.
 - `tests/api.test.mjs` — spawns the real server with a temp `DATA_DIR` and TMDB disabled: headers/CSP/SPA fallback/assets, art, home, browse, search, detail/seasons, sources (decode and verify signed tokens, source language metadata), `/api/providers`, watchlist isolation, progress, reports, validation.
@@ -227,6 +255,7 @@ Node's built-in test runner (`node:test`) with six suites:
 - `tests/providers.test.mjs` — seeded embed resolution: priority order, movie URLs, series season/episode substitution (including 2Embed's `embedtv/&s=&e=` form), delete/disable stickiness across re-seeding, custom provider ordering, language/subtitle metadata persistence and public provider projection, demo direct sources.
 - `tests/prefs.test.mjs` — preference defaults/normalization, localStorage read/write/corrupt-data recovery, favorite toggling, scoring/stable sorting, fallback notes, language labels, `savePrefs` persistence and `rr:prefs-changed` event.
 - `tests/memory.test.mjs` — `/proc/meminfo` and cgroup memory parser edge cases plus a live `getMemoryStats()` consistency check.
+- `tests/waf.test.mjs` — `X-Frame-Options` / CSP `frame-ancestors` classification, WAF/captcha page detection (Cloudflare challenge/block, Sucuri, Turnstile, reCAPTCHA), `probeEmbed()` browser headers, provider header forwarding, 64 KB body cap, timeout, cache hit/expiry, `annotateEmbedSources()` embeds-only behavior, and direct-stream/manifest WAF skip messages.
 
 ## Docker
 
@@ -249,12 +278,13 @@ server/
   index.js        entry point, graceful shutdown, no request timeout for long video
   app.js          Express app, CSP/security headers, static files, SPA fallback, error handler
   config.js       .env loading + config
-  db.js           node:sqlite schema (titles, episodes, providers, stream_checks, watchlist, progress, reports, collections, meta)
+  db.js           node:sqlite schema (titles, episodes, providers, stream_checks, embed_checks, watchlist, progress, reports, collections, meta)
   demo.js         demo catalog + hand-verified stream URLs
   catalog.js      seeding, TMDB collection sync, home, browse, search, detail, progress, watchlist, reports, import
   tmdb.js         TMDB client + mappers
   providers.js    provider validation/CRUD, template testing, resolveSources
   streamcheck.js  browser-playable gate (HTTP + ffprobe codec allowlist, SQLite cache)
+  waf.js          advisory embed WAF/framing probe + classifier + cache (classify/build-page helpers)
   proxy.js        signed proxy, SSRF guard, Range passthrough, HLS rewriting
   memory.js       process/system/cgroup memory snapshot for admin overview
   auth.js         admin bearer check, client cookie, header sanitizing, token sign/verify
@@ -274,4 +304,4 @@ tests/            helpers.mjs + *.test.mjs
 - Favorite providers, language and resolution preferences only reorder sources; they never add a stream the server did not return. Provider language/subtitle metadata is declared by the admin, not probed from the stream.
 - Auto-switch on failure applies to direct MP4/HLS sources in the `<video>` element. Third-party embeds run cross-origin inside an iframe, so the player cannot detect their playback errors — pick another provider from the watch-page source dropdown.
 - Demo stream availability depends on archive.org and unified-streaming.com staying up.
-- Embed providers (the seeded free players and any admin-added ones) execute third-party scripts inside an iframe and cannot be checked by the server. Some seeded players show ads; disable any that misbehave in Admin → Providers (the seed marker keeps them disabled). Free embed domains move and die often — update the template in Admin or disable the row when one breaks.
+- Embed providers (the seeded free players and any admin-added ones) execute third-party scripts inside an iframe. The server can only probe the embed URL's HTML for WAF challenges and framing headers — it cannot prove the player will stream, and cross-origin rules stop the watch page from seeing a captcha inside the frame. When a provider asks for verification, either solve it in the frame (if framing is allowed) or use **Open in new tab**, solve it there, and return — the embed reloads automatically. Some seeded players show ads; disable any that misbehave in Admin → Providers (the seed marker keeps them disabled). Free embed domains move and die often — update the template in Admin or disable the row when one breaks.

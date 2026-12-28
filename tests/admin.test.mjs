@@ -9,6 +9,9 @@ let srv;
 let admin;
 let htmlServer;
 let htmlBase;
+let embedServer;
+let embedBase;
+const embedProbeLog = [];
 
 before(async () => {
   srv = await startTestServer();
@@ -21,10 +24,20 @@ before(async () => {
   });
   await new Promise((resolve) => htmlServer.listen(0, '127.0.0.1', resolve));
   htmlBase = `http://127.0.0.1:${htmlServer.address().port}`;
+
+  // Deterministic embed page that allows framing and has no WAF markers.
+  embedServer = http.createServer((req, res) => {
+    embedProbeLog.push({ url: req.url, ua: req.headers['user-agent'] });
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end('<!doctype html><html><head><title>Mock Player</title></head><body><div id="player">ready</div></body></html>');
+  });
+  await new Promise((resolve) => embedServer.listen(0, '127.0.0.1', resolve));
+  embedBase = `http://127.0.0.1:${embedServer.address().port}`;
 });
 
 after(async () => {
   await new Promise((resolve) => htmlServer.close(resolve));
+  await new Promise((resolve) => embedServer?.close(resolve));
   await srv?.stop();
 });
 
@@ -198,12 +211,12 @@ test('provider drafts fail closed with specific validation errors', async () => 
   }
 });
 
-test('embed draft template test fills sample movie and series URLs without hitting the network', async () => {
+test('embed draft template test probes the sample page and reports framing/WAF status', async () => {
   const res = await admin.post('/api/admin/providers/test', {
     name: 'Sample Embeds',
     kind: 'embed',
-    movieUrl: 'https://player.example.com/movie/{tmdb}?imdb={imdb}&slug={title}',
-    seriesUrl: 'https://player.example.com/series/{tmdb}/{season}/{episode}?type={type}',
+    movieUrl: `${embedBase}/movie/{tmdb}?imdb={imdb}&slug={title}`,
+    seriesUrl: `${embedBase}/series/{tmdb}/{season}/{episode}?type={type}`,
   });
   assert.equal(res.status, 200);
   assert.equal(res.json.ok, true);
@@ -212,12 +225,16 @@ test('embed draft template test fills sample movie and series URLs without hitti
 
   assert.equal(res.json.results[0].target, 'Movie template');
   assert.equal(res.json.results[0].ok, true);
-  assert.equal(res.json.results[0].url, 'https://player.example.com/movie/550?imdb=tt0137523&slug=fight-club-1999-m550');
-  assert.match(res.json.results[0].detail, /Embed URL built/);
+  assert.equal(res.json.results[0].url, `${embedBase}/movie/550?imdb=tt0137523&slug=fight-club-1999-m550`);
+  assert.equal(res.json.results[0].status, 'ok');
+  assert.equal(res.json.results[0].frameBlocked, false);
+  assert.match(res.json.results[0].detail, /Embed page responded 200/);
 
   assert.equal(res.json.results[1].target, 'Series template');
   assert.equal(res.json.results[1].ok, true);
-  assert.equal(res.json.results[1].url, 'https://player.example.com/series/1399/1/1?type=series');
+  assert.equal(res.json.results[1].url, `${embedBase}/series/1399/1/1?type=series`);
+  assert.ok(embedProbeLog.some((e) => e.url === '/movie/550?imdb=tt0137523&slug=fight-club-1999-m550'));
+  assert.ok(embedProbeLog.some((e) => e.url === '/series/1399/1/1?type=series'));
 });
 
 test('direct draft template test probes the URL and reports a web page as not playable', async () => {
@@ -244,8 +261,8 @@ test('embed providers can be added, updated in place and deleted with sanitized 
   const created = await admin.post('/api/admin/providers', {
     name: '  My Embeds!  ',
     kind: 'embed',
-    movieUrl: 'https://embed.example.com/movie/{tmdb}',
-    seriesUrl: 'https://embed.example.com/series/{tmdb}/{season}/{episode}',
+    movieUrl: `${embedBase}/movie/{tmdb}`,
+    seriesUrl: `${embedBase}/series/{tmdb}/{season}/{episode}`,
     headers: {
       Referer: 'https://embed.example.com/\r\nX-Injected: 1',
       'User-Agent': 'ReelraidTest/1.0',
@@ -267,8 +284,8 @@ test('embed providers can be added, updated in place and deleted with sanitized 
   assert.equal(p.priority, 20);
   assert.equal(p.language, 'es');
   assert.deepEqual(p.subtitleLanguages, ['en', 'es', 'pt-br']);
-  assert.equal(p.movieUrl, 'https://embed.example.com/movie/{tmdb}');
-  assert.equal(p.seriesUrl, 'https://embed.example.com/series/{tmdb}/{season}/{episode}');
+  assert.equal(p.movieUrl, `${embedBase}/movie/{tmdb}`);
+  assert.equal(p.seriesUrl, `${embedBase}/series/{tmdb}/{season}/{episode}`);
   // CR and LF each collapse to a space, so header injection cannot survive.
   assert.deepEqual(p.headers, {
     Referer: 'https://embed.example.com/  X-Injected: 1',
@@ -289,30 +306,34 @@ test('embed providers can be added, updated in place and deleted with sanitized 
   assert.equal(unknownTest.status, 404);
   assert.equal(unknownTest.json.error.message, 'Provider not found.');
 
-  // Testing a saved embed provider returns the built URLs.
+  // Testing a saved embed provider probes the built URLs and forwards sanitized provider headers.
+  embedProbeLog.length = 0;
   const tested = await admin.post('/api/admin/providers/my-embeds/test');
   assert.equal(tested.status, 200);
   assert.equal(tested.json.ok, true);
   assert.equal(tested.json.kind, 'embed');
   assert.deepEqual(tested.json.results.map((r) => r.url), [
-    'https://embed.example.com/movie/550',
-    'https://embed.example.com/series/1399/1/1',
+    `${embedBase}/movie/550`,
+    `${embedBase}/series/1399/1/1`,
   ]);
+  assert.ok(tested.json.results.every((r) => r.status === 'ok' && !r.frameBlocked));
+  assert.deepEqual(embedProbeLog.map((e) => e.url).sort(), ['/movie/550', '/series/1399/1/1']);
+  assert.ok(embedProbeLog.some((e) => e.ua === 'ReelraidTest/1.0'));
 
   // Updating by id edits in place; fields omitted from the body keep their stored values.
   const updated = await admin.post('/api/admin/providers', {
     id: 'my-embeds',
     name: 'My Embeds v2',
     kind: 'embed',
-    movieUrl: 'https://embed.example.com/v2/movie/{id}',
+    movieUrl: `${embedBase}/v2/movie/{id}`,
     priority: 5,
     enabled: false,
   });
   assert.equal(updated.status, 201);
   assert.equal(updated.json.provider.id, 'my-embeds');
   assert.equal(updated.json.provider.name, 'My Embeds v2');
-  assert.equal(updated.json.provider.movieUrl, 'https://embed.example.com/v2/movie/{id}');
-  assert.equal(updated.json.provider.seriesUrl, 'https://embed.example.com/series/{tmdb}/{season}/{episode}');
+  assert.equal(updated.json.provider.movieUrl, `${embedBase}/v2/movie/{id}`);
+  assert.equal(updated.json.provider.seriesUrl, `${embedBase}/series/{tmdb}/{season}/{episode}`);
   assert.equal(updated.json.provider.priority, 5);
   assert.equal(updated.json.provider.enabled, false);
   assert.equal(updated.json.provider.note, 'mirror one');
@@ -344,7 +365,7 @@ test('embed providers can be added, updated in place and deleted with sanitized 
   });
   assert.equal(partial.status, 201);
   assert.equal(partial.json.provider.name, 'My Embeds v2');
-  assert.equal(partial.json.provider.movieUrl, 'https://embed.example.com/v2/movie/{id}');
+  assert.equal(partial.json.provider.movieUrl, `${embedBase}/v2/movie/{id}`);
   assert.equal(partial.json.provider.enabled, true);
   assert.equal(partial.json.provider.language, 'fr');
   assert.deepEqual(partial.json.provider.subtitleLanguages, ['fr', 'en']);

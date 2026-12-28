@@ -44,6 +44,9 @@ export function createPlayer({
   let clickTimer = null;
   let failNextIndex = -1;
   let preferredStart = 0;
+  let externalReturn = null; // { index, openedAt } — set when "Open in new tab" is clicked for a WAF check
+  let bannerDismissedFor = -1; // source id whose WAF banner was explicitly dismissed
+  const suppressedProbes = new Set(); // source ids whose probe hint should not pop again during this load
   const failed = new Set();
 
   /* ------------------------------- DOM ------------------------------- */
@@ -135,6 +138,64 @@ export function createPlayer({
     ),
   );
 
+  /* ------------------------------ embed WAF helpers ------------------------------ */
+
+  const wafBannerText = h('span', { class: 'waf-banner-text' }, '');
+  const wafBanner = h(
+    'div',
+    { class: 'waf-banner hidden', role: 'status' },
+    icon('lock', 17),
+    wafBannerText,
+    h('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: () => openExternal() }, icon('external', 15), 'Open in new tab'),
+    h('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => reloadEmbed() }, icon('refresh', 15), 'Reload'),
+    h('button', { class: 'waf-close', type: 'button', 'aria-label': 'Dismiss verification notice', onclick: () => dismissWafBanner() }, icon('close', 16)),
+  );
+
+  const wafTitle = h('h3', null, 'Captcha or blank player?');
+  const wafText = h('p', { class: 'fail-text' }, '');
+  const wafSteps = h('div', { class: 'fail-details waf-steps' });
+  const wafRetryLabel = h('span', null, 'Reload frame');
+  const wafRetryBtn = h(
+    'button',
+    { class: 'btn btn-ghost', type: 'button', onclick: () => reloadEmbed() },
+    icon('refresh', 18),
+    wafRetryLabel,
+  );
+  const wafNextBtn = h(
+    'button',
+    { class: 'btn btn-ghost', type: 'button', onclick: () => tryNextFromWaf() },
+    icon('arrowRight', 18),
+    'Try next source',
+  );
+  const wafOverlay = h(
+    'div',
+    { class: 'player-fail waf-overlay hidden' },
+    h('div', { class: 'fail-card waf-card' },
+      h(
+        'button',
+        { class: 'waf-close waf-overlay-close', type: 'button', 'aria-label': 'Close verification help', title: 'Close', onclick: () => dismissWafOverlay() },
+        icon('close', 16),
+      ),
+      h('div', { class: 'fail-mark waf-mark' }, icon('lock', 30)),
+      wafTitle,
+      wafText,
+      wafSteps,
+      h('div', { class: 'end-actions' },
+        h('button', { class: 'btn btn-primary', type: 'button', onclick: () => openExternal() }, icon('external', 18), 'Open in new tab'),
+        wafRetryBtn,
+        wafNextBtn,
+      ),
+    ),
+  );
+
+  const embedTools = h(
+    'div',
+    { class: 'embed-tools hidden' },
+    h('button', { class: 'embed-tool', type: 'button', title: 'Open provider in a new tab', onclick: () => openExternal() }, icon('external', 14), 'New tab'),
+    h('button', { class: 'embed-tool', type: 'button', title: 'Reload the embedded player', onclick: () => reloadEmbed() }, icon('refresh', 14), 'Reload'),
+    h('button', { class: 'embed-tool', type: 'button', title: 'Captcha or blank player? Get help clearing it', onclick: () => openWafHelp() }, icon('lock', 14), 'Captcha?'),
+  );
+
   const seek = h('input', { class: 'pc-seek', type: 'range', min: '0', max: '1000', step: '1', value: '0', 'aria-label': 'Seek' });
   const curTime = h('span', { class: 'pc-cur' }, '0:00');
   const durTime = h('span', { class: 'pc-dur' }, '0:00');
@@ -169,9 +230,12 @@ export function createPlayer({
     { class: 'player', tabindex: '0', 'data-state': 'idle' },
     video,
     iframe,
+    embedTools,
+    wafBanner,
     loading,
     bigPlay,
     resumeNotice,
+    wafOverlay,
     failOverlay,
     nextOverlay,
     replayOverlay,
@@ -268,15 +332,205 @@ export function createPlayer({
     }
   }
 
+  /* ------------------------------ embed WAF helpers ------------------------------ */
+
+  function hideWafOverlay() {
+    wafOverlay.classList.add('hidden');
+    root.classList.remove('is-waf-blocked');
+  }
+
+  function hideWafBanner() {
+    wafBanner.classList.add('hidden');
+    root.classList.remove('has-waf-banner');
+  }
+
+  function dismissWafBanner() {
+    if (currentSource) {
+      bannerDismissedFor = currentSource.id;
+      suppressedProbes.add(currentSource.id);
+    }
+    hideWafBanner();
+  }
+
+  function dismissWafOverlay() {
+    if (currentSource) suppressedProbes.add(currentSource.id);
+    hideWafOverlay();
+    hideWafBanner();
+  }
+
+  function setWafRetryLabel(text, iconName = 'refresh') {
+    wafRetryLabel.textContent = text;
+    wafRetryBtn.replaceChildren(icon(iconName, 18), wafRetryLabel);
+  }
+
+  function nextOtherIndex() {
+    const n = sources.length;
+    if (n < 2) return -1;
+    for (let step = 1; step < n; step++) {
+      const i = (currentIndex + step) % n;
+      if (!failed.has(i)) return i;
+    }
+    return (currentIndex + 1) % n;
+  }
+
+  function tryNextFromWaf() {
+    const nextIndex = nextOtherIndex();
+    if (nextIndex < 0) return;
+    hideWafOverlay();
+    hideWafBanner();
+    externalReturn = null;
+    loadSource(nextIndex, { auto: false });
+  }
+
+  function showWafOverlay(probe) {
+    if (mode !== 'embed' || !currentSource) return;
+    hideWafBanner();
+    setLoading(false);
+    wafNextBtn.classList.toggle('hidden', sources.length < 2);
+    const waf = probe?.waf || null;
+    const label = waf?.label || 'verification check';
+
+    if (probe?.frameBlocked) {
+      wafTitle.textContent = waf?.captcha
+        ? `${currentSource.providerName} blocks the captcha in-frame`
+        : `${currentSource.providerName} blocks embedding`;
+      wafText.textContent = waf?.captcha
+        ? `${probe.frameReason} stops the ${label} from rendering inside Reelraid. Open ${currentSource.providerName} in a new tab to solve the captcha there.`
+        : `${probe.frameReason} stops this player from loading inside Reelraid. Open it in a new tab to watch it there.`;
+      wafSteps.replaceChildren(
+        h('div', { class: 'fail-row' }, h('strong', null, '1'), ` Open ${currentSource.providerName} in a new tab.`),
+        waf?.captcha
+          ? h('div', { class: 'fail-row' }, h('strong', null, '2'), ' Solve the captcha or verification check there.')
+          : null,
+        waf?.captcha
+          ? h('div', { class: 'fail-row' }, h('strong', null, '3'), ' Come back here — the frame reloads automatically.')
+          : h('div', { class: 'fail-row' }, h('strong', null, '2'), ' Or pick another source from the dropdown.'),
+      );
+      setWafRetryLabel('Load frame anyway');
+    } else if (waf) {
+      wafTitle.textContent = `${label} may appear`;
+      wafText.textContent = `${currentSource.providerName} is behind ${label}. ${
+        waf.captcha
+          ? 'Solve the captcha directly in the frame, or open a new tab if the frame hides it.'
+          : 'The server probe was blocked; your browser may still load it or ask for verification.'
+      }`;
+      wafSteps.replaceChildren(
+        h('div', { class: 'fail-row' }, h('strong', null, 'In-frame'), ' Solve the check inside the player.'),
+        h('div', { class: 'fail-row' }, h('strong', null, 'New tab'), ' Complete it there, come back, and the frame reloads.'),
+        h('div', { class: 'fail-row' }, h('strong', null, 'Still stuck?'), ' Try the next source from the dropdown.'),
+      );
+      setWafRetryLabel('Reload frame');
+    } else {
+      wafTitle.textContent = 'Captcha or blank player?';
+      wafText.textContent =
+        'Some providers show a Cloudflare or captcha check before the video. Reelraid cannot see inside cross-origin frames, so open the provider in a new tab to clear it, then come back.';
+      wafSteps.replaceChildren(
+        h('div', { class: 'fail-row' }, h('strong', null, '1'), ' Open the provider in a new tab and solve its check.'),
+        h('div', { class: 'fail-row' }, h('strong', null, '2'), ' Come back here — the frame reloads automatically.'),
+        h('div', { class: 'fail-row' }, h('strong', null, '3'), ' If it stays blank, pick another source from Sources.'),
+      );
+      setWafRetryLabel('Reload frame');
+    }
+    root.classList.add('is-waf-blocked');
+    wafOverlay.classList.remove('hidden');
+  }
+
+  function showWafBannerFor(probe) {
+    if (!currentSource || !probe?.waf?.captcha || probe.frameBlocked) return;
+    if (bannerDismissedFor === currentSource.id || suppressedProbes.has(currentSource.id)) return;
+    const label = probe.waf.label || 'verification check';
+    wafBannerText.textContent = `${currentSource.providerName} may ask for a ${label}. Solve it in the frame — or open a new tab, finish it there, then reload.`;
+    wafBanner.classList.remove('hidden');
+    root.classList.add('has-waf-banner');
+  }
+
+  function applyProbeUi(source) {
+    hideWafBanner();
+    hideWafOverlay();
+    const probe = source?.embedProbe;
+    if (!probe || suppressedProbes.has(source.id)) return;
+    if (probe.frameBlocked) {
+      showWafOverlay(probe);
+      return;
+    }
+    if (bannerDismissedFor === source.id) return;
+    if (probe.waf?.captcha) showWafBannerFor(probe);
+  }
+
+  function openWafHelp() {
+    if (mode !== 'embed' || !currentSource) return;
+    const p = currentSource.embedProbe;
+    showWafOverlay(p && (p.frameBlocked || p.waf) ? p : null);
+  }
+
+  function openExternal() {
+    if (mode !== 'embed' || !currentSource?.url) return;
+    const index = currentIndex;
+    const a = document.createElement('a');
+    a.href = currentSource.url;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    externalReturn = { index, openedAt: Date.now() };
+  }
+
+  function maybeReloadAfterExternal() {
+    if (destroyed || !externalReturn) return;
+    if (document.visibilityState === 'hidden') return;
+    const wait = 900 - (Date.now() - externalReturn.openedAt);
+    if (wait > 0) {
+      // Focus events can fire before the new tab takes over; re-check once the gesture has settled.
+      setTimeout(() => {
+        if (!destroyed) maybeReloadAfterExternal();
+      }, wait + 50);
+      return;
+    }
+    if (externalReturn.index !== currentIndex || mode !== 'embed' || !currentSource) {
+      externalReturn = null;
+      return;
+    }
+    const providerName = currentSource.providerName || 'Provider';
+    externalReturn = null;
+    reloadEmbed({ auto: true });
+    toast(`Welcome back — reloading ${providerName} after your check.`, 'info', 3600);
+  }
+
+  function reloadEmbed({ auto = false } = {}) {
+    if (destroyed || mode !== 'embed' || !currentSource) return;
+    const index = currentIndex;
+    const url = currentSource.url;
+    suppressedProbes.add(currentSource.id);
+    externalReturn = null;
+    hideWafOverlay();
+    hideWafBanner();
+    setLoading(true, auto ? 'Checking provider again…' : 'Reloading embed…');
+    // Re-assigning src reloads the frame without bouncing through about:blank.
+    iframe.addEventListener(
+      'load',
+      () => {
+        if (!destroyed && mode === 'embed' && currentIndex === index) setLoading(false);
+      },
+      { once: true },
+    );
+    iframe.src = url;
+  }
+
   /* ------------------------------ source loading ------------------------------ */
 
-  function teardownMedia({ keepResume = true } = {}) {
+  function teardownMedia({ keepResume = true, blankEmbed = true } = {}) {
     if (keepResume) captureResumePoint();
     clearTimeout(idleTimer);
     idleTimer = null;
     clearTimeout(clickTimer);
     clickTimer = null;
     failNextIndex = -1;
+    externalReturn = null;
+    hideWafOverlay();
+    hideWafBanner();
+    embedTools.classList.add('hidden');
     if (hls) {
       try {
         hls.destroy();
@@ -296,7 +550,7 @@ export function createPlayer({
     } catch {
       /* ignore */
     }
-    iframe.src = 'about:blank';
+    if (blankEmbed) iframe.src = 'about:blank';
     iframe.classList.add('hidden');
     video.classList.remove('hidden');
     hideEndOverlays();
@@ -430,7 +684,8 @@ export function createPlayer({
 
   function loadSource(index, { auto = false } = {}) {
     if (destroyed || index < 0 || index >= sources.length) return;
-    teardownMedia();
+    // Embed-to-embed switches navigate the iframe straight to the next URL (no intermediate about:blank).
+    teardownMedia({ blankEmbed: sources[index]?.mode !== 'embed' });
     currentIndex = index;
     currentSource = sources[index];
     failed.delete(index);
@@ -441,7 +696,10 @@ export function createPlayer({
       mode = 'embed';
       video.classList.add('hidden');
       iframe.classList.remove('hidden');
+      embedTools.classList.remove('hidden');
       root.classList.add('is-embed');
+      bannerDismissedFor = -1;
+      suppressedProbes.delete(currentSource.id);
       setLoading(true, 'Loading embed…');
       iframe.addEventListener(
         'load',
@@ -451,6 +709,7 @@ export function createPlayer({
         { once: true },
       );
       iframe.src = currentSource.url;
+      applyProbeUi(currentSource);
       return;
     }
 
@@ -849,7 +1108,10 @@ export function createPlayer({
       if (t && t.closest && t.closest('input, textarea, select, [contenteditable="true"], .modal-backdrop')) return;
       const active = document.activeElement;
       if (active && active.tagName === 'BUTTON' && (e.key === ' ' || e.key === 'Enter')) return; // let focused buttons work natively
-      if (mode === 'embed') return;
+      if (mode === 'embed') {
+        if (e.key === 'Escape' && !wafOverlay.classList.contains('hidden')) dismissWafOverlay();
+        return;
+      }
 
       const key = e.key;
       if (key === ' ' || key === 'k' || key === 'K') {
@@ -896,6 +1158,16 @@ export function createPlayer({
     sig,
   );
 
+  // Returning from "Open in new tab" (after solving a provider's captcha/check): reload the embed once.
+  document.addEventListener(
+    'visibilitychange',
+    () => {
+      if (document.visibilityState === 'visible') maybeReloadAfterExternal();
+    },
+    sig,
+  );
+  window.addEventListener('focus', maybeReloadAfterExternal, sig);
+
   /* ------------------------------ init ------------------------------ */
 
   try {
@@ -919,10 +1191,21 @@ export function createPlayer({
   return {
     selectSource,
     retryAll,
+    /** Merges server-side WAF/framing probe results by source id (called after ?embedProbe=1 answers). */
+    updateEmbedProbes(probes) {
+      if (destroyed || !probes || typeof probes !== 'object') return;
+      for (const s of sources) {
+        if (s && Object.prototype.hasOwnProperty.call(probes, s.id)) s.embedProbe = probes[s.id];
+      }
+      if (mode === 'embed' && currentSource && !suppressedProbes.has(currentSource.id)) {
+        applyProbeUi(currentSource);
+      }
+    },
     destroy() {
       if (destroyed) return;
       emitProgress(true);
       destroyed = true;
+      externalReturn = null;
       clearTimeout(idleTimer);
       clearTimeout(resumeTimer);
       clearTimeout(clickTimer);

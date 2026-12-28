@@ -301,6 +301,12 @@ p {
   color: #aab8ff;
 }
 
+.badge-warn {
+  background: var(--warn-bg);
+  border-color: rgba(255, 194, 75, 0.32);
+  color: var(--warn);
+}
+
 .chips {
   display: flex;
   flex-wrap: wrap;
@@ -2236,6 +2242,103 @@ textarea.input {
   background: #000;
 }
 
+/* embed helper tools and WAF / captcha notices */
+
+.embed-tools {
+  position: absolute;
+  z-index: 6;
+  top: 10px;
+  right: 10px;
+  display: flex;
+  gap: 6px;
+  pointer-events: none;
+}
+
+.embed-tool {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: rgba(8, 10, 15, 0.78);
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 700;
+  backdrop-filter: blur(8px);
+  transition:
+    background 0.15s,
+    border-color 0.15s;
+}
+
+.embed-tool:hover,
+.embed-tool:focus-visible {
+  background: rgba(23, 28, 41, 0.95);
+  border-color: rgba(255, 255, 255, 0.32);
+}
+
+.player.has-waf-banner .embed-tools,
+.player.is-waf-blocked .embed-tools {
+  display: none;
+}
+
+.waf-banner {
+  position: absolute;
+  z-index: 8;
+  top: 0;
+  left: 0;
+  right: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding: 8px 10px;
+  background: rgba(8, 10, 15, 0.94);
+  border-bottom: 1px solid rgba(255, 194, 75, 0.35);
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.35;
+  backdrop-filter: blur(8px);
+}
+
+.waf-banner > svg {
+  color: var(--warn);
+  flex-shrink: 0;
+}
+
+.waf-banner-text {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.waf-banner .btn-sm {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 11.5px;
+  flex-shrink: 0;
+}
+
+.waf-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.waf-close:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--text);
+}
+
 /* overlays */
 
 .player-loading {
@@ -2334,6 +2437,8 @@ textarea.input {
 .end-card,
 .fail-card {
   width: min(440px, 100%);
+  /* Auto margins center the card while it fits and keep the top reachable once it overflows a short player. */
+  margin: auto;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -2414,6 +2519,36 @@ textarea.input {
 
 .fail-row strong {
   color: var(--text);
+}
+
+.waf-overlay {
+  z-index: 9;
+}
+
+.waf-card {
+  position: relative;
+  max-width: 480px;
+}
+
+.waf-overlay-close {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+}
+
+.waf-mark {
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+
+.waf-steps {
+  text-align: left;
+}
+
+.waf-steps .fail-row strong {
+  display: inline-block;
+  margin-right: 4px;
+  color: var(--warn);
 }
 
 /* controls */
@@ -3442,6 +3577,13 @@ a.report-title:hover {
   }
   .player {
     border-radius: var(--radius);
+  }
+  /* The WAF help card is taller than a phone-width player; let it own the viewport while open. */
+  .waf-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 120;
+    padding: 16px;
   }
   .pc-volume .pc-vol {
     display: none;

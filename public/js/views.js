@@ -1394,6 +1394,16 @@ export function watchView(el, ctx, params = {}) {
         for (const sub of active.subtitleLanguages || []) {
           badges.push(h('span', { class: 'badge badge-soft' }, `Subs ${languageLabel(sub)}`));
         }
+        const probe = active.mode === 'embed' ? active.embedProbe : null;
+        if (probe?.frameBlocked) {
+          badges.push(h('span', { class: 'badge badge-warn' }, probe.waf?.captcha ? 'Check blocks embedding' : 'Blocks embedding'));
+        } else if (probe?.waf) {
+          badges.push(h('span', { class: 'badge badge-warn' }, probe.waf.label));
+        } else if (probe?.status === 'challenge' || probe?.status === 'captcha') {
+          badges.push(h('span', { class: 'badge badge-warn' }, 'Verification check'));
+        } else if (probe?.status === 'http_error') {
+          badges.push(h('span', { class: 'badge badge-warn' }, `HTTP ${probe.httpStatus ?? 'error'}`));
+        }
         sourceMeta.replaceChildren(...badges);
       }
       if (active && sourceSelect.value !== active.id) sourceSelect.value = active.id;
@@ -1471,8 +1481,8 @@ export function watchView(el, ctx, params = {}) {
                 { class: 'form-hint' },
                 sources.some((s) => s.mode === 'embed')
                   ? sources.some((s) => s.mode === 'direct')
-                    ? 'Direct sources passed the playability check; embeds load in your browser. Favorites load first.'
-                    : 'Embeds load in your browser from third-party providers. Favorites load first.'
+                    ? 'Direct sources passed the playability check; embeds load in your browser. Captcha checks can be solved in-frame or in a new tab. Favorites load first.'
+                    : 'Embeds load in your browser from third-party providers. Captcha checks can be solved in-frame or in a new tab. Favorites load first.'
                   : 'Every direct source passed the browser-playability check. Favorites load first.',
               )
             : null,
@@ -1595,6 +1605,29 @@ export function watchView(el, ctx, params = {}) {
           ),
         );
       }
+    }
+
+    // Embed WAF/framing hints load lazily so the player never waits on the probe round-trip.
+    if (sources.some((s) => s.mode === 'embed')) {
+      api
+        .sources(slug, { ...(isSeries ? { season, episode } : {}), embedProbe: 1 }, ac.signal)
+        .then((probeData) => {
+          if (disposed) return;
+          const probes = {};
+          let changed = false;
+          for (const ps of probeData.sources || []) {
+            if (ps.mode !== 'embed' || !ps.embedProbe) continue;
+            const local = sources.find((s) => s.id === ps.id);
+            if (!local) continue;
+            local.embedProbe = ps.embedProbe;
+            probes[local.id] = ps.embedProbe;
+            changed = true;
+          }
+          if (!changed) return;
+          if (player) player.updateEmbedProbes(probes);
+          paintSourceMeta();
+        })
+        .catch(() => {});
     }
 
     reportHandler = () => openReport();

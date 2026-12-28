@@ -4,6 +4,7 @@ import { sanitizeUpstreamHeaders, signProxyToken } from './auth.js';
 import { DEMO_PROVIDER_ID, demoStreams } from './demo.js';
 import { config } from './config.js';
 import { checkStream } from './streamcheck.js';
+import { describeEmbedProbe, probeEmbed } from './waf.js';
 
 const ALLOWED_PLACEHOLDERS = new Set(['tmdb', 'imdb', 'season', 'episode', 'type', 'id', 'title']);
 
@@ -509,7 +510,7 @@ export async function resolveSources(row, { season = null, episode = null } = {}
     }
 
     if (p.kind === 'embed') {
-      sources.push({
+      const source = {
         id: `${p.id}:embed`,
         providerId: p.id,
         providerName: p.name,
@@ -521,7 +522,10 @@ export async function resolveSources(row, { season = null, episode = null } = {}
         subtitleLanguages: p.subtitleLanguages || [],
         url,
         verified: 'embed',
-      });
+      };
+      // Provider headers are needed by the server-side WAF probe only; non-enumerable so JSON never leaks them.
+      Object.defineProperty(source, '_probeHeaders', { value: p.headers || {}, enumerable: false });
+      sources.push(source);
       continue;
     }
 
@@ -557,21 +561,33 @@ const SAMPLE_SERIES = { tmdb_id: 1399, imdb_id: 'tt0944947', type: 'series', id:
 /** Validates a provider draft and probes its movie + series templates with real sample URLs. */
 export async function testProviderDraft(input) {
   const v = validateProviderInput(input);
-  const results = [];
   const targets = [
     ['Movie template', v.movieUrl, SAMPLE_MOVIE, null, null],
     ['Series template', v.seriesUrl, SAMPLE_SERIES, 1, 1],
   ];
-  for (const [label, template, row, season, episode] of targets) {
-    if (!template) continue;
-    const url = fillTemplate(template, varsFor(row, season, episode));
-    if (v.kind === 'embed') {
-      results.push({ target: label, url, ok: true, detail: 'Embed URL built. Embed pages load in the visitor browser and cannot be verified from the server.' });
-      continue;
-    }
-    const check = await checkStream(url, v.headers, { useCache: false });
-    results.push({ target: label, url, ok: check.ok, detail: check.detail });
-  }
+  const results = await Promise.all(
+    targets
+      .filter(([, template]) => Boolean(template))
+      .map(async ([label, template, row, season, episode]) => {
+        const url = fillTemplate(template, varsFor(row, season, episode));
+        if (v.kind === 'embed') {
+          // Embed pages are probed for WAF challenges / framing headers; playback itself still happens in the browser.
+          const probe = await probeEmbed(url, v.headers || {}, { useCache: false });
+          return {
+            target: label,
+            url,
+            ok: probe.status === 'ok',
+            detail: describeEmbedProbe(probe),
+            status: probe.status,
+            httpStatus: probe.httpStatus,
+            frameBlocked: probe.frameBlocked,
+            waf: probe.waf,
+          };
+        }
+        const check = await checkStream(url, v.headers, { useCache: false });
+        return { target: label, url, ok: check.ok, detail: check.detail };
+      }),
+  );
   return { ok: results.every((r) => r.ok), kind: v.kind, results };
 }
 

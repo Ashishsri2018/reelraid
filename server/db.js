@@ -140,6 +140,13 @@ db.exec(`
     detail TEXT,
     checked_at INTEGER NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS embed_checks (
+    url_hash TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    checked_at INTEGER NOT NULL
+  );
 `);
 
 // Existing databases created before the language columns existed get them added in place.

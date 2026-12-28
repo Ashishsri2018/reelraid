@@ -2,6 +2,7 @@ import express from 'express';
 import { config, tmdbConfigured } from '../config.js';
 import * as catalog from '../catalog.js';
 import { listPublicProviders, resolveSources } from '../providers.js';
+import { annotateEmbedSources } from '../waf.js';
 import { proxyHandler } from '../proxy.js';
 import { ApiError, toInt } from '../util.js';
 import { clientId } from '../auth.js';
@@ -118,6 +119,8 @@ api.get('/titles/:slug/sources', async (req, res) => {
   }
   row = await catalog.ensureDetail(row);
   const result = await resolveSources(row, { season, episode });
+  // `?embedProbe=1` adds cached WAF/framing hints per embed (slow on a cold cache, so the watch page asks lazily).
+  if (req.query.embedProbe === '1') await annotateEmbedSources(result.sources);
   res.json({ titleId: row.id, type: row.type, season, episode, ...result });
 });
 

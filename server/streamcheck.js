@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import { config } from './config.js';
 import { get, run } from './db.js';
+import { detectWaf, readBodyLimited } from './waf.js';
 
 export const DEFAULT_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
@@ -153,9 +154,14 @@ async function performCheck(parsed, headers) {
   const tooBig = res.ok || res.status === 206;
 
   if (!tooBig) {
-    res.body?.cancel().catch(() => {});
+    const raw = await readBodyLimited(res, 32768);
+    const waf = detectWaf(res.status, res.headers, raw);
     // Some CDNs reject ranged GETs but accept a plain HEAD.
-    return { ok: false, kind: null, detail: `Upstream responded ${res.status}` };
+    return {
+      ok: false,
+      kind: null,
+      detail: waf ? `Upstream blocked by ${waf.label} (HTTP ${res.status})` : `Upstream responded ${res.status}`,
+    };
   }
 
   if (contentType.includes('mpegurl')) {
@@ -179,10 +185,13 @@ async function performCheck(parsed, headers) {
     return { ok: true, kind, detail: `Progressive ${kind.toUpperCase()} (${contentType || 'no content-type'}; ${prettyCodecs(probe)})` };
   }
 
-  res.body?.cancel().catch(() => {});
   if (contentType.startsWith('text/html') || contentType.includes('json')) {
+    const raw = await readBodyLimited(res, 32768);
+    const waf = detectWaf(res.status, res.headers, raw);
+    if (waf) return { ok: false, kind: null, detail: `Upstream returned a ${waf.label} page, not a video stream` };
     return { ok: false, kind: null, detail: 'URL returned a web page, not a video stream' };
   }
+  res.body?.cancel().catch(() => {});
   return { ok: false, kind: null, detail: `Unsupported content-type "${contentType}"` };
 }
 
@@ -198,11 +207,14 @@ async function checkManifest(url, reqHeaders) {
     return { ok: false, kind: 'hls', detail: `Unreachable: ${err?.name === 'TimeoutError' ? 'timed out' : err.message}` };
   }
   if (!res.ok) {
-    res.body?.cancel().catch(() => {});
-    return { ok: false, kind: 'hls', detail: `Manifest responded ${res.status}` };
+    const raw = await readBodyLimited(res, 32768);
+    const waf = detectWaf(res.status, res.headers, raw);
+    return { ok: false, kind: 'hls', detail: waf ? `Manifest blocked by ${waf.label} (HTTP ${res.status})` : `Manifest responded ${res.status}` };
   }
   const text = (await res.text()).slice(0, 262144);
   if (!text.trimStart().startsWith('#EXTM3U')) {
+    const waf = detectWaf(res.status, res.headers, text.slice(0, 32768));
+    if (waf) return { ok: false, kind: 'hls', detail: `Manifest returned a ${waf.label} page, not an HLS manifest` };
     return { ok: false, kind: 'hls', detail: 'Not an HLS manifest (missing #EXTM3U)' };
   }
   const probe = await probeCodecs(res.url || url, reqHeaders);

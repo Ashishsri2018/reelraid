@@ -565,7 +565,7 @@ export function adminView(el, ctx) {
             )
           : null,
         p.kind === 'embed'
-          ? h('p', { class: 'form-hint' }, 'Embed URLs load in the visitor browser; the server cannot verify their playability.')
+          ? h('p', { class: 'form-hint' }, 'Embed URLs load in the visitor browser. Test probes the page for WAF/captcha checks and framing headers; playback still happens in the viewer browser.')
           : null,
         resultEl,
       ),

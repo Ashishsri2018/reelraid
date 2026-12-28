@@ -37,6 +37,11 @@ function hours(value, fallback) {
   return (Number.isFinite(n) && n > 0 ? n : fallback) * 3600 * 1000;
 }
 
+function minutes(value, fallback) {
+  const n = Number.parseFloat(value ?? '');
+  return (Number.isFinite(n) && n > 0 ? n : fallback) * 60 * 1000;
+}
+
 const dataDir = path.resolve(ROOT, env.DATA_DIR || 'data');
 fs.mkdirSync(dataDir, { recursive: true });
 
@@ -82,6 +87,8 @@ export const config = {
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean),
   streamCheckTtlMs: hours(env.STREAM_CHECK_TTL_HOURS, 6),
+  embedProbeTimeoutMs: int(env.EMBED_PROBE_TIMEOUT_MS, 5000),
+  embedCheckTtlMs: minutes(env.EMBED_CHECK_TTL_MINUTES, 30),
   ffprobePath: env.FFPROBE_PATH || 'ffprobe',
   version: '1.0.0',
 };
