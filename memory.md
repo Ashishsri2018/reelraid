@@ -118,3 +118,23 @@ Running log of changes shipped each session.
 
 - Commit, push `main`, deploy Render (`srv-dcohfddckfvc738nqc6g`), verify live health/assets/JS and watch page.
 - Unified Streams upstream intermittent CORS/network failures remain mitigated by browser retry; root cause in upstream/CDN still unconfirmed.
+
+## 2026-12-28 — Client-side scraper plugins + proxy-egress feasibility (report + POC, no code changes)
+
+### What changed
+
+- **`feasibility-client-scraper-plugins.md` (new)** — consolidated report: static analysis of Unified Streams fleets (Nuvio/SA7/Vega) against Reelraid, executed browser POC results, and the data-usage/proxy-bypass feasibility with a phased plan (direct-first + proxied fallback → eligibility probe → optional manifest-only proxy → optional bundled-plugin runtime).
+- **`known-issues.md`** — short pointer entries for the plugin constraints and the measured direct-vs-proxied byte results.
+
+### POC evidence (headless Chrome on the live `https://reelraid.onrender.com` origin; scripts/results in `/tmp/opencode/poc*.cjs` + `poc*-results.json`)
+
+- Forbidden-header proof: attempted `Origin`/`Referer`/`User-Agent` spoofs were replaced by the browser (`Origin`/`Referer` = reelraid origin, UA = browser, `Cookie` dropped); custom allowed headers pass.
+- API matrix (15 fetches): archive.org + TMDB readable (`ACAO: *`); Wikimedia fails as coded, passes with `origin=*`; vidrock/vidy/wecollege/cinejoy/shegu/vidlink CORS-blocked (server curl: Cloudflare challenge, no ACAO); `api.wing.st` root readable; `enc-dec.app` timed out.
+- Real `getStreams()` runs in-browser: Brellor → 9 Archive streams (TMDB 10331); Evyrith/Rynara/Fendrix → 0 streams (550).
+- Direct playback: archive MP4, unified-streaming HLS (hls.js), Wikimedia WebM all play with 0 `/api/proxy` requests; one huge brellor serve file stalled on seek direct (file-specific).
+- CDP wire bytes (seek-to-300s + play recipe): direct MP4 = 0 Reelraid bytes vs proxied 4.31 MB (BBB) / 4.60 MB (ToS); HLS fixed-window comparison caveated (proxied delivers less in-window due to relay throughput; full-watch totals converge — the saving is who carries the bytes).
+
+### Decisions / open follow-ups
+
+- No implementation yet. Recommended first build step if approved: Option-A direct-first + same-source proxied fallback for empty-header sources (demo/headerless direct/headerless Stremio finals), then a cached browser-condition eligibility probe, then the bundled-plugin runtime (Brellor/Jyniq tier only, per-plugin default-disabled).
+- Unproven by POC: cross-egress IP affinity (single test IP), long-form direct stability, mobile Safari native HLS.
