@@ -5,9 +5,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import {
+  CRITICAL_CSS_EXTRA_MARKER,
   CRITICAL_CSS_MARKER,
   CRITICAL_CSS_PLACEHOLDER,
   criticalCssFrom,
+  shellCssFrom,
   stampCriticalCss,
 } from '../scripts/critical-css.mjs';
 import { resolvePublicDir } from '../server/app.js';
@@ -18,9 +20,18 @@ test('critical CSS is generated from app.css, never duplicated in the template',
   const css = fs.readFileSync(path.join(ROOT, 'public/css/app.css'), 'utf8');
   const html = fs.readFileSync(path.join(ROOT, 'public/index.html'), 'utf8');
   const critical = criticalCssFrom(css);
+  const shell = shellCssFrom(css);
   assert.ok(css.includes(CRITICAL_CSS_MARKER));
+  assert.ok(css.includes(CRITICAL_CSS_EXTRA_MARKER));
   assert.ok(critical.includes(':root'), 'critical block carries the theme vars');
-  assert.ok(!critical.includes('.card-poster'), 'below-fold rules stay deferred');
+  assert.ok(!critical.includes('.card-poster'), 'pre-pages block excludes deferred sections');
+  // Shell block (dev + build) also carries home essentials so content can
+  // never paint at natural image size while the deferred sheet loads.
+  assert.ok(shell.includes(':root'));
+  assert.ok(shell.includes('.card-poster'), 'shell block includes card sizing');
+  assert.ok(shell.includes('.row-track'), 'shell block includes row track sizing');
+  assert.ok(shell.includes('.grid-cards'), 'shell block includes grid sizing');
+  assert.ok(!shell.includes('.player-video'), 'below-fold player rules stay deferred');
   // Template carries the placeholder only — no pasted CSS copy.
   assert.ok(html.includes(CRITICAL_CSS_PLACEHOLDER));
   assert.ok(!html.includes(':root {'), 'index.html must not contain a CSS copy');

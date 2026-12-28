@@ -9,7 +9,7 @@ import { ApiError } from './util.js';
 import { TmdbError } from './tmdb.js';
 import { api } from './routes/api.js';
 import { adminApi } from './routes/admin.js';
-import { criticalCssFrom, stampCriticalCss, CRITICAL_CSS_PLACEHOLDER } from '../scripts/critical-css.mjs';
+import { shellCssFrom, stampCriticalCss, CRITICAL_CSS_PLACEHOLDER } from '../scripts/critical-css.mjs';
 
 const CSP = [
   "default-src 'self'",
@@ -62,7 +62,7 @@ function loadShellTemplate(publicDir) {
   const template = fs.readFileSync(templatePath, 'utf8');
   let html = template;
   if (template.includes(CRITICAL_CSS_PLACEHOLDER)) {
-    html = stampCriticalCss(template, criticalCssFrom(fs.readFileSync(cssPath, 'utf8')).trimEnd());
+    html = stampCriticalCss(template, shellCssFrom(fs.readFileSync(cssPath, 'utf8')).trimEnd());
   }
   shellCache = { dir: publicDir, templateMtime, cssMtime, html };
   return html;

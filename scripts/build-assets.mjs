@@ -19,7 +19,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
-import { criticalCssFrom, stampCriticalCss } from './critical-css.mjs';
+import { shellCssFrom, stampCriticalCss } from './critical-css.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SRC = path.join(ROOT, 'public');
@@ -55,7 +55,7 @@ async function main() {
   fs.mkdirSync(OUT, { recursive: true });
 
   const cssText = fs.readFileSync(path.join(SRC, 'css', 'app.css'), 'utf8');
-  const critical = criticalCssFrom(cssText);
+  const critical = shellCssFrom(cssText);
   const criticalMin = (
     await esbuild.build({
       stdin: { contents: critical, loader: 'css' },
