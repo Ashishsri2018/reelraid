@@ -1,5 +1,5 @@
 import { h, icon, fmtTime, toast } from './ui.js';
-import { loadPrefs } from './prefs.js';
+import { loadPrefs, languageLabel } from './prefs.js';
 
 const STALL_FAIL_MS = 20000;
 const STALL_TICK_MS = 2000;
@@ -54,9 +54,12 @@ export function createPlayer({
   let countdownLeft = 0;
   let navigated = false;
   let destroyed = false;
-  let clickTimer = null;
   let failNextIndex = -1;
   let preferredStart = 0;
+  let wasPlayingWhenHidden = false;
+  let userPaused = false;
+  let manualSubtitleChoice = null; // null → viewer prefs; { mode: 'off' } or { mode: 'track', lang, label }
+  let openMenuName = null; // 'subtitles' | 'quality' | null
   let externalReturn = null; // { index, openedAt } — set when "Open in new tab" is clicked for a WAF check
   let bannerDismissedFor = -1; // source id whose WAF banner was explicitly dismissed
   const suppressedProbes = new Set(); // source ids whose probe hint should not pop again during this load
@@ -213,12 +216,42 @@ export function createPlayer({
   const curTime = h('span', { class: 'pc-cur' }, '0:00');
   const durTime = h('span', { class: 'pc-dur' }, '0:00');
   const btnPlay = h('button', { class: 'pc-btn', type: 'button', 'aria-label': 'Play', title: 'Play (Space)' }, icon('play', 24));
-  const btnBack = h('button', { class: 'pc-btn', type: 'button', 'aria-label': 'Back 10 seconds', title: 'Back 10s (←)' }, icon('back10', 22));
-  const btnFwd = h('button', { class: 'pc-btn', type: 'button', 'aria-label': 'Forward 10 seconds', title: 'Forward 10s (→)' }, icon('fwd10', 22));
+  const btnBack = h('button', { class: 'pc-btn pc-skip', type: 'button', 'aria-label': 'Back 10 seconds', title: 'Back 10s (←)' }, icon('back10', 22));
+  const btnFwd = h('button', { class: 'pc-btn pc-skip', type: 'button', 'aria-label': 'Forward 10 seconds', title: 'Forward 10s (→)' }, icon('fwd10', 22));
   const btnMute = h('button', { class: 'pc-btn', type: 'button', 'aria-label': 'Mute', title: 'Mute (M)' }, icon('volume', 22));
   const vol = h('input', { class: 'pc-vol', type: 'range', min: '0', max: '1', step: '0.05', value: '1', 'aria-label': 'Volume' });
-  const btnPip = h('button', { class: 'pc-btn', type: 'button', 'aria-label': 'Picture in picture', title: 'Picture in picture (P)' }, icon('pip', 22));
+  const btnPip = h('button', { class: 'pc-btn pc-pip', type: 'button', 'aria-label': 'Picture in picture', title: 'Picture in picture (P)' }, icon('pip', 22));
   const btnFs = h('button', { class: 'pc-btn', type: 'button', 'aria-label': 'Fullscreen', title: 'Fullscreen (F)' }, icon('fullscreen', 22));
+
+  const btnSubs = h(
+    'button',
+    {
+      class: 'pc-btn pc-subs',
+      type: 'button',
+      'aria-label': 'Subtitles: Off',
+      title: 'Subtitles: Off',
+      'aria-haspopup': 'menu',
+      'aria-expanded': 'false',
+    },
+    icon('captions', 22),
+  );
+  const subtitleMenu = h('div', { class: 'pc-menu hidden', role: 'menu', 'aria-label': 'Subtitles' });
+  const subtitleWrap = h('div', { class: 'pc-menu-wrap' }, btnSubs, subtitleMenu);
+
+  const btnQuality = h(
+    'button',
+    {
+      class: 'pc-btn pc-quality',
+      type: 'button',
+      'aria-label': 'Quality: Auto',
+      title: 'Quality: Auto',
+      'aria-haspopup': 'menu',
+      'aria-expanded': 'false',
+    },
+    icon('hd', 22),
+  );
+  const qualityMenu = h('div', { class: 'pc-menu hidden', role: 'menu', 'aria-label': 'Quality' });
+  const qualityWrap = h('div', { class: 'pc-menu-wrap' }, btnQuality, qualityMenu);
 
   const controls = h(
     'div',
@@ -233,6 +266,8 @@ export function createPlayer({
       h('div', { class: 'pc-time' }, curTime, h('span', { class: 'pc-sep' }, ' / '), durTime),
       h('span', { class: 'pc-spacer' }),
       h('div', { class: 'pc-volume' }, btnMute, vol),
+      subtitleWrap,
+      qualityWrap,
       btnPip,
       btnFs,
     ),
@@ -325,13 +360,22 @@ export function createPlayer({
     };
     setHandler('play', () => {
       if (mode !== 'video' || root.classList.contains('is-failed') || root.classList.contains('is-ended')) return;
-      if (video.paused) togglePlay();
+      if (video.paused) {
+        userPaused = false;
+        togglePlay();
+      }
     });
     setHandler('pause', () => {
-      if (mode === 'video' && !video.paused) togglePlay();
+      if (mode === 'video' && !video.paused) {
+        userPaused = true;
+        togglePlay();
+      }
     });
     setHandler('stop', () => {
-      if (mode === 'video' && !video.paused) video.pause();
+      if (mode === 'video' && !video.paused) {
+        userPaused = true;
+        video.pause();
+      }
     });
     setHandler('seekbackward', (details) => seekBy(-(Number(details?.seekOffset) || 10)));
     setHandler('seekforward', (details) => seekBy(Number(details?.seekOffset) || 10));
@@ -381,6 +425,10 @@ export function createPlayer({
     bigPlay.classList.toggle('hidden', !show);
   }
 
+  function isPageHidden() {
+    return typeof document !== 'undefined' && document.visibilityState === 'hidden';
+  }
+
   function hideEndOverlays() {
     clearInterval(countdownTimer);
     countdownTimer = null;
@@ -395,7 +443,14 @@ export function createPlayer({
     idleTimer = null;
     if (mode === 'video' && !video.paused && !video.ended && !root.classList.contains('is-failed')) {
       idleTimer = setTimeout(() => {
-        if (mode === 'video' && !video.paused && !video.ended && !scrubbing && !root.classList.contains('is-failed')) {
+        if (
+          mode === 'video' &&
+          !video.paused &&
+          !video.ended &&
+          !scrubbing &&
+          !openMenuName &&
+          !root.classList.contains('is-failed')
+        ) {
           root.classList.add('is-idle');
         }
       }, 4000);
@@ -657,7 +712,7 @@ export function createPlayer({
   }
 
   function stallWatchActive() {
-    if (destroyed || mode !== 'video' || !currentSource || currentSource.mode === 'embed') return false;
+    if (destroyed || isPageHidden() || mode !== 'video' || !currentSource || currentSource.mode === 'embed') return false;
     if (video.ended || root.classList.contains('is-ended') || root.classList.contains('is-failed')) return false;
     const state = root.dataset.state;
     if (state === 'playing') return !video.paused;
@@ -672,7 +727,7 @@ export function createPlayer({
 
   function checkStallWatchdog() {
     if (destroyed) return;
-    if (!stallWatchActive()) {
+    if (isPageHidden() || !stallWatchActive()) {
       resetStallClock();
       return;
     }
@@ -690,11 +745,12 @@ export function createPlayer({
 
   function teardownMedia({ keepResume = true, blankEmbed = true } = {}) {
     if (keepResume) captureResumePoint();
+    closeMenus({ quiet: true });
     clearTimeout(idleTimer);
     idleTimer = null;
-    clearTimeout(clickTimer);
-    clickTimer = null;
     failNextIndex = -1;
+    wasPlayingWhenHidden = false;
+    userPaused = false;
     externalReturn = null;
     msLastPositionAt = 0;
     setMediaSessionState('none');
@@ -834,35 +890,485 @@ export function createPlayer({
     }
   }
 
-  function applySubtitlePreference(instance) {
-    const wanted = loadPrefs().subtitleLanguage;
-    const tracks = Array.isArray(instance.subtitleTracks) ? instance.subtitleTracks : [];
-    if (wanted === 'off') {
+  /* --------------------------- subtitles & quality --------------------------- */
+
+  function normalizeSubtitleLang(value) {
+    return String(value ?? '').trim().toLowerCase();
+  }
+
+  function subtitleLangMatches(trackLang, wanted) {
+    const lang = normalizeSubtitleLang(trackLang);
+    const want = normalizeSubtitleLang(wanted);
+    if (!lang || !want) return false;
+    return lang === want || lang.split('-')[0] === want.split('-')[0];
+  }
+
+  function subtitleLabelFor(track, index) {
+    const name = String(track?.name || track?.label || '').trim();
+    const rawLang = String(track?.lang || track?.language || '').trim();
+    const langLabel = rawLang ? languageLabel(rawLang) : '';
+    if (name) {
+      const lower = name.toLowerCase();
+      if (rawLang && lower !== langLabel.toLowerCase() && !lower.includes(normalizeSubtitleLang(rawLang))) {
+        return `${name} (${rawLang})`;
+      }
+      return name;
+    }
+    return langLabel || `Track ${index + 1}`;
+  }
+
+  function hlsSubtitleTracks() {
+    return hls && Array.isArray(hls.subtitleTracks) ? hls.subtitleTracks : [];
+  }
+
+  function nativeSubtitleTracks() {
+    const list = video.textTracks;
+    if (!list || typeof list.length !== 'number') return [];
+    const out = [];
+    for (let i = 0; i < list.length; i++) {
+      const track = list[i];
+      if (!track) continue;
+      if (track.kind && track.kind !== 'subtitles' && track.kind !== 'captions') continue;
+      out.push(track);
+    }
+    return out;
+  }
+
+  function currentSubtitleTracks() {
+    if (hls) return hlsSubtitleTracks();
+    return nativeSubtitleTracks();
+  }
+
+  function activeSubtitleIndex() {
+    const tracks = currentSubtitleTracks();
+    if (!tracks.length) return -1;
+    if (hls) {
+      const index = Number(hls.subtitleTrack);
+      if (hls.subtitleDisplay === false || !Number.isInteger(index) || index < 0 || index >= tracks.length) return -1;
+      return index;
+    }
+    return tracks.findIndex((track) => track.mode === 'showing');
+  }
+
+  function desiredSubtitleChoice() {
+    if (manualSubtitleChoice) return manualSubtitleChoice;
+    const wanted = normalizeSubtitleLang(loadPrefs().subtitleLanguage);
+    if (wanted === 'off') return { mode: 'off' };
+    if (!wanted || wanted === 'any') return { mode: 'auto' };
+    return { mode: 'pref', lang: wanted };
+  }
+
+  function findSubtitleTrackIndex(tracks, choice) {
+    if (!choice || !Array.isArray(tracks) || !tracks.length) return -1;
+    const langOf = (track) => track?.lang ?? track?.language ?? '';
+    if (choice.mode === 'track') {
+      if (choice.lang) {
+        const exact = tracks.findIndex((t) => normalizeSubtitleLang(langOf(t)) === normalizeSubtitleLang(choice.lang));
+        if (exact >= 0) return exact;
+        const loose = tracks.findIndex((t) => subtitleLangMatches(langOf(t), choice.lang));
+        if (loose >= 0) return loose;
+        return -1;
+      }
+      if (Number.isInteger(choice.index) && choice.index >= 0 && choice.index < tracks.length) return choice.index;
+      if (choice.label) {
+        const byLabel = tracks.findIndex((t, i) => subtitleLabelFor(t, i) === choice.label);
+        if (byLabel >= 0) return byLabel;
+      }
+      return -1;
+    }
+    if (choice.lang) {
+      const wanted = normalizeSubtitleLang(choice.lang);
+      const exact = tracks.findIndex((t) => normalizeSubtitleLang(langOf(t)) === wanted);
+      if (exact >= 0) return exact;
+      return tracks.findIndex((t) => subtitleLangMatches(langOf(t), wanted));
+    }
+    return -1;
+  }
+
+  function applyHlsSubtitleState(instance = hls) {
+    if (!instance) return;
+    const choice = desiredSubtitleChoice();
+    if (choice.mode === 'off') {
       instance.subtitleDisplay = false;
       instance.subtitleTrack = -1;
+      updateSubtitleUi();
       return;
     }
-    if (!wanted || wanted === 'any') return; // keep whatever the manifest marks as default
-    const base = wanted.split('-')[0];
-    const index = tracks.findIndex((track) => {
-      const lang = String(track?.lang || '').trim().toLowerCase();
-      return lang === wanted || lang === base || lang.split('-')[0] === base;
-    });
+    if (choice.mode === 'auto') {
+      // Keep whatever the manifest marks as default.
+      updateSubtitleUi();
+      return;
+    }
+    const tracks = Array.isArray(instance.subtitleTracks) ? instance.subtitleTracks : [];
+    const index = findSubtitleTrackIndex(tracks, choice);
     if (index >= 0) {
       instance.subtitleDisplay = true;
       instance.subtitleTrack = index;
     }
+    updateSubtitleUi();
   }
 
-  function loadSource(index, { auto = false } = {}) {
+  function applyNativeSubtitleTrack(target) {
+    const list = video.textTracks;
+    if (!list || typeof list.length !== 'number') return;
+    for (let i = 0; i < list.length; i++) {
+      const track = list[i];
+      if (!track) continue;
+      if (track.kind && track.kind !== 'subtitles' && track.kind !== 'captions') continue;
+      try {
+        track.mode = track === target ? 'showing' : 'disabled';
+      } catch {
+        /* track mode not settable yet */
+      }
+    }
+  }
+
+  function applyNativeSubtitleState() {
+    if (hls) return; // hls.js owns its subtitle tracks
+    const tracks = nativeSubtitleTracks();
+    if (!tracks.length) {
+      updateSubtitleUi();
+      return;
+    }
+    const choice = desiredSubtitleChoice();
+    if (choice.mode === 'off') {
+      for (const track of tracks) {
+        try {
+          track.mode = 'disabled';
+        } catch {
+          /* ignore */
+        }
+      }
+      updateSubtitleUi();
+      return;
+    }
+    if (choice.mode === 'auto') {
+      updateSubtitleUi();
+      return;
+    }
+    const index = findSubtitleTrackIndex(tracks, choice);
+    if (index >= 0) applyNativeSubtitleTrack(tracks[index]);
+    updateSubtitleUi();
+  }
+
+  function selectSubtitleOff() {
+    manualSubtitleChoice = { mode: 'off' };
+    if (hls) {
+      try {
+        hls.subtitleDisplay = false;
+        hls.subtitleTrack = -1;
+      } catch {
+        /* ignore */
+      }
+    } else {
+      for (const track of nativeSubtitleTracks()) {
+        try {
+          track.mode = 'disabled';
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    updateSubtitleUi();
+  }
+
+  function selectSubtitleTrack(trackIndex) {
+    const tracks = currentSubtitleTracks();
+    const track = tracks[trackIndex];
+    if (!track) return;
+    const lang = normalizeSubtitleLang(track.lang ?? track.language ?? '');
+    const label = subtitleLabelFor(track, trackIndex);
+    manualSubtitleChoice = { mode: 'track', lang, label, index: trackIndex };
+    if (hls) {
+      try {
+        hls.subtitleDisplay = true;
+        hls.subtitleTrack = trackIndex;
+      } catch {
+        /* ignore */
+      }
+    } else {
+      applyNativeSubtitleTrack(track);
+    }
+    updateSubtitleUi();
+  }
+
+  function updateSubtitleUi() {
+    const tracks = currentSubtitleTracks();
+    const active = activeSubtitleIndex();
+    const activeTrack = active >= 0 ? tracks[active] : null;
+    const status = activeTrack ? subtitleLabelFor(activeTrack, active) : 'Off';
+    btnSubs.title = `Subtitles: ${status}`;
+    btnSubs.setAttribute('aria-label', `Subtitles: ${status}`);
+    btnSubs.classList.toggle('is-active', Boolean(activeTrack));
+    if (openMenuName === 'subtitles') renderSubtitleMenu();
+  }
+
+  function normalizeSourceQuality(value) {
+    const q = String(value ?? '').trim().toLowerCase();
+    return q || 'auto';
+  }
+
+  function sourceQualityLabel(source) {
+    const q = normalizeSourceQuality(source?.quality);
+    if (q !== 'auto') return String(source.quality).trim() || q;
+    return String(source?.label || source?.providerName || 'Auto').trim() || 'Auto';
+  }
+
+  function hlsQualityAvailable() {
+    return Boolean(hls && Array.isArray(hls.levels) && hls.levels.length > 0);
+  }
+
+  function hlsLevelLabel(level, index) {
+    const height = Number(level?.height);
+    if (Number.isFinite(height) && height > 0) return `${height}p`;
+    const bitrate = Number(level?.bitrate);
+    if (Number.isFinite(bitrate) && bitrate > 0) return `${Math.round(bitrate / 1000)} kbps`;
+    return `Level ${index + 1}`;
+  }
+
+  function hlsLevelsForMenu() {
+    if (!hls || !Array.isArray(hls.levels)) return [];
+    return hls.levels
+      .map((level, index) => ({ level, index }))
+      .sort(
+        (a, b) =>
+          (Number(b.level?.height) || 0) - (Number(a.level?.height) || 0) ||
+          (Number(b.level?.bitrate) || 0) - (Number(a.level?.bitrate) || 0) ||
+          a.index - b.index,
+      );
+  }
+
+  function hlsAutoLevelHeight() {
+    if (!hls) return 0;
+    const current = Number(hls.currentLevel);
+    const loadLevel = Number(hls.loadLevel);
+    const activeIndex = current >= 0 ? current : loadLevel;
+    const level = Array.isArray(hls.levels) && activeIndex >= 0 ? hls.levels[activeIndex] : null;
+    const height = Number(level?.height);
+    return Number.isFinite(height) && height > 0 ? height : 0;
+  }
+
+  function qualityButtonStatus() {
+    if (hlsQualityAvailable()) {
+      if (hls.autoLevelEnabled) {
+        const height = hlsAutoLevelHeight();
+        return `Auto${height ? ` (${height}p)` : ''}`;
+      }
+      const manual = Number(hls.manualLevel);
+      const level = manual >= 0 ? hls.levels[manual] : null;
+      return level ? hlsLevelLabel(level, manual) : 'Auto';
+    }
+    if (currentSource?.mode === 'direct') return sourceQualityLabel(currentSource);
+    return 'Auto';
+  }
+
+  function updateQualityUi() {
+    const status = qualityButtonStatus();
+    btnQuality.title = `Quality: ${status}`;
+    btnQuality.setAttribute('aria-label', `Quality: ${status}`);
+    const manualActive = hlsQualityAvailable() && !hls.autoLevelEnabled;
+    btnQuality.classList.toggle('is-active', manualActive);
+    if (openMenuName === 'quality') renderQualityMenu();
+  }
+
+  function sourceQualityOptions() {
+    const direct = sources.filter((s) => s && s.mode === 'direct' && s.url);
+    const groups = new Map();
+    const other = new Map();
+    const resolution = (q) => {
+      const match = /^(\d{3,4})p$/.exec(q);
+      return match ? Number(match[1]) : 0;
+    };
+    for (const src of direct) {
+      const raw = String(src.quality ?? '').trim();
+      const q = normalizeSourceQuality(raw);
+      if (q !== 'auto') {
+        if (!groups.has(q)) groups.set(q, { quality: q, label: raw || q, sources: [] });
+        groups.get(q).sources.push(src);
+      } else {
+        const label = sourceQualityLabel(src);
+        const key = label.toLowerCase();
+        if (!other.has(key)) other.set(key, { label, source: src });
+      }
+    }
+    const options = [...groups.values()]
+      .sort((a, b) => resolution(b.quality) - resolution(a.quality) || a.quality.localeCompare(b.quality))
+      .map((group) => ({
+        label: group.label,
+        active:
+          currentSource?.mode === 'direct' &&
+          normalizeSourceQuality(currentSource?.quality) === group.quality,
+        onSelect: () => selectSourceForQuality(group.quality),
+      }));
+    let otherCount = 0;
+    for (const entry of other.values()) {
+      if (otherCount >= 12) break; // bound very long unlabeled stream lists; Sources still lists all
+      otherCount += 1;
+      options.push({
+        label: entry.label,
+        active: currentSource?.id === entry.source.id,
+        onSelect: () => {
+          const index = sources.indexOf(entry.source);
+          if (index >= 0 && index !== currentIndex) selectSource(index);
+        },
+      });
+    }
+    return options;
+  }
+
+  function selectSourceForQuality(quality) {
+    const matches = [];
+    for (let i = 0; i < sources.length; i++) {
+      const src = sources[i];
+      if (src && src.mode === 'direct' && src.url && normalizeSourceQuality(src.quality) === quality) matches.push(i);
+    }
+    if (!matches.length) return;
+    if (currentIndex >= 0 && matches.includes(currentIndex)) return;
+    const current = currentSource;
+    let pick = -1;
+    if (current) {
+      pick = matches.find((i) => sources[i].providerId === current.providerId && sources[i].language === current.language) ?? -1;
+      if (pick < 0) pick = matches.find((i) => sources[i].providerId === current.providerId) ?? -1;
+      if (pick < 0 && current.language) pick = matches.find((i) => sources[i].language === current.language) ?? -1;
+    }
+    if (pick < 0) pick = matches[0];
+    selectSource(pick);
+  }
+
+  function selectHlsLevel(index) {
+    if (!hls || !Array.isArray(hls.levels)) return;
+    try {
+      hls.currentLevel = index >= 0 && index < hls.levels.length ? index : -1;
+    } catch {
+      /* stream controller not ready */
+    }
+    updateQualityUi();
+  }
+
+  function menuItem({ label, active = false, onSelect, disabled = false, meta = '' }) {
+    const main = h('span', { class: 'pc-menu-main' }, h('span', { class: 'pc-menu-text' }, label));
+    if (meta) main.appendChild(h('span', { class: 'pc-menu-meta' }, meta));
+    return h(
+      'button',
+      {
+        class: `pc-menu-item ${active ? 'is-active' : ''}`,
+        type: 'button',
+        role: 'menuitemradio',
+        'aria-checked': active ? 'true' : 'false',
+        disabled,
+        onclick: () => {
+          if (disabled) return;
+          onSelect();
+          closeMenus();
+        },
+      },
+      main,
+      h('span', { class: 'pc-menu-check' }, active ? icon('check', 14) : null),
+    );
+  }
+
+  function renderSubtitleMenu() {
+    const tracks = currentSubtitleTracks();
+    const active = activeSubtitleIndex();
+    const items = [
+      h('div', { class: 'pc-menu-label' }, 'Subtitles'),
+      menuItem({ label: 'Off', active: active < 0, onSelect: selectSubtitleOff }),
+    ];
+    tracks.forEach((track, i) => {
+      items.push(
+        menuItem({
+          label: subtitleLabelFor(track, i),
+          active: active === i,
+          onSelect: () => selectSubtitleTrack(i),
+        }),
+      );
+    });
+    if (!tracks.length) items.push(h('div', { class: 'pc-menu-note' }, 'No subtitle tracks in this stream'));
+    subtitleMenu.replaceChildren(...items);
+  }
+
+  function renderQualityMenu() {
+    const items = [h('div', { class: 'pc-menu-label' }, 'Quality')];
+    if (hlsQualityAvailable()) {
+      const autoHeight = hlsAutoLevelHeight();
+      items.push(
+        menuItem({
+          label: `Auto${autoHeight ? ` (${autoHeight}p)` : ''}`,
+          active: Boolean(hls.autoLevelEnabled),
+          onSelect: () => selectHlsLevel(-1),
+        }),
+      );
+      for (const { level, index } of hlsLevelsForMenu()) {
+        const bitrate = Number(level?.bitrate);
+        const meta = Number.isFinite(bitrate) && bitrate > 0 ? `${(bitrate / 1e6).toFixed(1)} Mbps` : '';
+        items.push(
+          menuItem({
+            label: hlsLevelLabel(level, index),
+            meta,
+            active: !hls.autoLevelEnabled && Number(hls.manualLevel) === index,
+            onSelect: () => selectHlsLevel(index),
+          }),
+        );
+      }
+      qualityMenu.replaceChildren(...items);
+      return;
+    }
+    const options = sourceQualityOptions();
+    if (!options.length) {
+      items.push(h('div', { class: 'pc-menu-note' }, 'No alternative qualities available'));
+    } else {
+      for (const option of options) {
+        items.push(menuItem({ label: option.label, active: option.active, onSelect: option.onSelect }));
+      }
+    }
+    qualityMenu.replaceChildren(...items);
+  }
+
+  function closeMenus({ quiet = false } = {}) {
+    const hadOpen = Boolean(openMenuName);
+    openMenuName = null;
+    subtitleMenu.classList.add('hidden');
+    qualityMenu.classList.add('hidden');
+    btnSubs.setAttribute('aria-expanded', 'false');
+    btnQuality.setAttribute('aria-expanded', 'false');
+    if (hadOpen && !quiet) showControls();
+  }
+
+  function toggleMenu(name) {
+    if (openMenuName === name) {
+      closeMenus();
+      return;
+    }
+    closeMenus({ quiet: true });
+    openMenuName = name;
+    if (name === 'subtitles') {
+      renderSubtitleMenu();
+      subtitleMenu.classList.remove('hidden');
+      btnSubs.setAttribute('aria-expanded', 'true');
+    } else {
+      renderQualityMenu();
+      qualityMenu.classList.remove('hidden');
+      btnQuality.setAttribute('aria-expanded', 'true');
+    }
+    root.classList.remove('is-idle');
+    clearTimeout(idleTimer);
+    idleTimer = null;
+  }
+
+  function loadSource(index, { auto = false, manual = false } = {}) {
     if (destroyed || index < 0 || index >= sources.length) return;
     // Embed-to-embed switches navigate the iframe straight to the next URL (no intermediate about:blank).
     teardownMedia({ blankEmbed: sources[index]?.mode !== 'embed' });
     currentIndex = index;
     currentSource = sources[index];
     failed.delete(index);
-    if (typeof onSourceChange === 'function') onSourceChange(index, currentSource);
+    if (typeof onSourceChange === 'function') {
+      onSourceChange(index, currentSource, { auto, manual });
+    }
     root.classList.remove('is-idle');
+    closeMenus({ quiet: true });
+    updateSubtitleUi();
+    updateQualityUi();
 
     if (currentSource.mode === 'embed') {
       mode = 'embed';
@@ -909,9 +1415,26 @@ export function createPlayer({
         instance.on(Hls.Events.MANIFEST_PARSED, () => {
           if (hls !== instance || destroyed) return;
           noteStallProgress();
-          applySubtitlePreference(instance);
+          applyHlsSubtitleState(instance);
+          updateQualityUi();
           setLoading(false);
           tryAutoplay();
+        });
+        instance.on(Hls.Events.LEVEL_SWITCHED, () => {
+          if (hls !== instance || destroyed) return;
+          updateQualityUi();
+        });
+        instance.on(Hls.Events.LEVELS_UPDATED, () => {
+          if (hls !== instance || destroyed) return;
+          updateQualityUi();
+        });
+        instance.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, () => {
+          if (hls !== instance || destroyed) return;
+          updateSubtitleUi();
+        });
+        instance.on(Hls.Events.SUBTITLE_TRACK_SWITCH, () => {
+          if (hls !== instance || destroyed) return;
+          updateSubtitleUi();
         });
         instance.on(Hls.Events.FRAG_LOADED, () => {
           if (hls !== instance || destroyed) return;
@@ -923,7 +1446,9 @@ export function createPlayer({
           if (!data.fatal) {
             // Non-fatal network errors can repeat forever while hls.js retries; cut over to the
             // next source once the burst outlasts a couple of retry cycles without a loaded fragment.
+            // A hidden tab may be throttled/suspended — don't count its errors toward failover.
             if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+              if (isPageHidden()) return;
               hlsNetworkErrors += 1;
               if (hlsNetworkErrors >= HLS_NETWORK_ERROR_LIMIT) {
                 failCurrent(data.details || 'HLS network errors');
@@ -959,16 +1484,16 @@ export function createPlayer({
   function selectSource(index) {
     if (destroyed || index < 0 || index >= sources.length) return;
     failed.delete(index);
-    loadSource(index);
+    loadSource(index, { manual: true });
   }
 
   function retryAll() {
+    const target = currentIndex >= 0 && currentIndex < sources.length ? currentIndex : preferredStart;
     failed.clear();
-    resumePoint = 0;
     lastSentAt = 0;
     failOverlay.classList.add('hidden');
     root.classList.remove('is-failed');
-    loadSource(preferredStart);
+    loadSource(target);
   }
 
   function startOver() {
@@ -987,6 +1512,7 @@ export function createPlayer({
     hideEndOverlays();
     resumePoint = 0;
     loadResume = 0;
+    userPaused = false;
     try {
       video.currentTime = 0;
     } catch {
@@ -1018,6 +1544,7 @@ export function createPlayer({
     () => {
       noteStallProgress();
       applyResumeIfNeeded();
+      if (!hls) applyNativeSubtitleState();
       updateProgressUi();
       syncMediaPosition(true);
     },
@@ -1059,6 +1586,7 @@ export function createPlayer({
     'playing',
     () => {
       noteStallProgress();
+      userPaused = false;
       setLoading(false);
       showBigPlay(false);
       root.dataset.state = 'playing';
@@ -1209,6 +1737,7 @@ export function createPlayer({
   function togglePlay() {
     if (mode !== 'video' || root.classList.contains('is-failed') || root.classList.contains('is-ended')) return;
     if (video.paused) {
+      userPaused = false;
       const p = video.play();
       if (p && typeof p.catch === 'function') {
         p.catch((err) => {
@@ -1217,6 +1746,7 @@ export function createPlayer({
         });
       }
     } else {
+      userPaused = true;
       video.pause();
     }
   }
@@ -1268,6 +1798,19 @@ export function createPlayer({
   btnMute.addEventListener('click', toggleMute);
   btnPip.addEventListener('click', togglePip);
   btnFs.addEventListener('click', toggleFullscreen);
+  btnSubs.addEventListener('click', () => toggleMenu('subtitles'));
+  btnQuality.addEventListener('click', () => toggleMenu('quality'));
+
+  document.addEventListener(
+    'pointerdown',
+    (e) => {
+      if (!openMenuName) return;
+      const target = e.target;
+      if (subtitleWrap.contains(target) || qualityWrap.contains(target)) return;
+      closeMenus();
+    },
+    sig,
+  );
 
   vol.addEventListener('input', () => {
     const v = Number(vol.value);
@@ -1311,19 +1854,9 @@ export function createPlayer({
     root.classList.remove('is-idle');
   }, sig);
 
-  // A single tap toggles playback after the double-click window; a double tap goes fullscreen.
-  video.addEventListener('click', (e) => {
-    if (mode !== 'video' || root.classList.contains('is-failed') || root.classList.contains('is-ended')) return;
-    if (e.target !== video) return;
-    if (clickTimer) return;
-    clickTimer = setTimeout(() => {
-      clickTimer = null;
-      togglePlay();
-    }, 180);
-  }, sig);
+  // Playback is only paused from the pause controls; clicking the video never toggles play.
+  // Double-click still toggles fullscreen.
   video.addEventListener('dblclick', () => {
-    clearTimeout(clickTimer);
-    clickTimer = null;
     toggleFullscreen();
   }, sig);
 
@@ -1343,6 +1876,13 @@ export function createPlayer({
       if (destroyed || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
       const t = e.target;
       if (t && t.closest && t.closest('input, textarea, select, [contenteditable="true"], .modal-backdrop')) return;
+      if (e.key === 'Escape' && openMenuName) {
+        const previous = openMenuName;
+        e.preventDefault();
+        closeMenus();
+        (previous === 'subtitles' ? btnSubs : btnQuality).focus();
+        return;
+      }
       const active = document.activeElement;
       if (active && active.tagName === 'BUTTON' && (e.key === ' ' || e.key === 'Enter')) return; // let focused buttons work natively
       if (mode === 'embed') {
@@ -1395,15 +1935,80 @@ export function createPlayer({
     sig,
   );
 
-  // Returning from "Open in new tab" (after solving a provider's captcha/check): reload the embed once.
-  document.addEventListener(
-    'visibilitychange',
-    () => {
-      if (document.visibilityState === 'visible') maybeReloadAfterExternal();
-    },
-    sig,
-  );
+  // Tab switching: ignore hidden-tab wall-clock time for the stall watchdog and resume direct
+  // playback if the browser paused it on hide (unless the viewer paused it themselves).
+  function handleVisibilityChange() {
+    if (isPageHidden()) {
+      wasPlayingWhenHidden =
+        mode === 'video' &&
+        !destroyed &&
+        !video.paused &&
+        !video.ended &&
+        !root.classList.contains('is-failed') &&
+        currentSource?.mode !== 'embed';
+      return;
+    }
+    const shouldResume =
+      wasPlayingWhenHidden &&
+      mode === 'video' &&
+      !destroyed &&
+      currentSource?.mode !== 'embed' &&
+      !userPaused &&
+      !video.ended &&
+      !root.classList.contains('is-failed') &&
+      video.paused;
+    wasPlayingWhenHidden = false;
+    hlsNetworkErrors = 0;
+    resetStallClock();
+    if (shouldResume) {
+      const attempt = video.play();
+      if (attempt && typeof attempt.catch === 'function') {
+        attempt.catch((err) => {
+          if (destroyed) return;
+          if (err?.name === 'NotAllowedError') {
+            showBigPlay(true);
+            updatePlayButton();
+          } else if (err?.name === 'NotSupportedError') {
+            failCurrent('format not supported');
+          }
+        });
+      }
+    }
+    maybeReloadAfterExternal();
+  }
+
+  document.addEventListener('visibilitychange', handleVisibilityChange, sig);
   window.addEventListener('focus', maybeReloadAfterExternal, sig);
+
+  // Native <video> subtitle/caption tracks (Safari HLS, MP4 sidecar tracks).
+  try {
+    const trackList = video.textTracks;
+    if (trackList && typeof trackList.addEventListener === 'function') {
+      trackList.addEventListener(
+        'change',
+        () => {
+          if (!hls) updateSubtitleUi();
+        },
+        sig,
+      );
+      trackList.addEventListener(
+        'addtrack',
+        () => {
+          if (!hls) applyNativeSubtitleState();
+        },
+        sig,
+      );
+      trackList.addEventListener(
+        'removetrack',
+        () => {
+          if (!hls) updateSubtitleUi();
+        },
+        sig,
+      );
+    }
+  } catch {
+    /* textTracks events unavailable */
+  }
 
   /* ------------------------------ init ------------------------------ */
 
@@ -1418,6 +2023,8 @@ export function createPlayer({
   updateVolumeUi();
   updatePlayButton();
   updateProgressUi();
+  updateSubtitleUi();
+  updateQualityUi();
 
   // Preferences pick a starting source; without one, keep the old first-direct default.
   preferredStart =
@@ -1435,7 +2042,7 @@ export function createPlayer({
      * Existing playback is untouched; if nothing is playing yet or every source failed,
      * the first added source is loaded immediately.
      */
-    addSources(extra) {
+    addSources(extra, { preferredId = '' } = {}) {
       if (destroyed) return 0;
       const list = Array.isArray(extra) ? extra : [];
       const seenIds = new Set(sources.map((s) => s?.id).filter(Boolean));
@@ -1451,8 +2058,19 @@ export function createPlayer({
       }
       if (!added.length) return 0;
       const firstNew = sources.length - added.length;
+      const preferredOffset = preferredId ? added.findIndex((s) => s && s.id === preferredId) : -1;
+      const preferredIndex = preferredOffset >= 0 ? firstNew + preferredOffset : -1;
       const failedState = root.classList.contains('is-failed');
       const idle = currentIndex < 0 || !currentSource || root.dataset.state === 'idle';
+      if (preferredIndex >= 0 && (idle || failedState)) {
+        if (failedState) {
+          failOverlay.classList.add('hidden');
+          root.classList.remove('is-failed');
+          failNextIndex = -1;
+        }
+        loadSource(preferredIndex);
+        return added.length;
+      }
       if (failedState && failNextIndex < 0) {
         failNextIndex = firstNew;
         tryNextFailed();
@@ -1530,6 +2148,8 @@ export function createPlayer({
           currentIndex = -1;
           currentSource = null;
           video.classList.add('hidden');
+          updateSubtitleUi();
+          updateQualityUi();
           if (typeof onSourceChange === 'function') onSourceChange(-1, null);
           return remove.size;
         }
@@ -1574,10 +2194,10 @@ export function createPlayer({
       teardownMediaSession();
       destroyed = true;
       externalReturn = null;
+      closeMenus({ quiet: true });
+      wasPlayingWhenHidden = false;
       clearTimeout(idleTimer);
       clearTimeout(resumeTimer);
-      clearTimeout(clickTimer);
-      clickTimer = null;
       clearInterval(countdownTimer);
       clearInterval(stallCheckTimer);
       stallCheckTimer = null;

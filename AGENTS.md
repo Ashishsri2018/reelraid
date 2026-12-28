@@ -8,7 +8,7 @@ Reelraid — self-hosted movie/series streaming site. Node 22.5+ ESM, Express 5,
 - `npm start` — `node --no-warnings server/index.js`
 - `npm run dev` — same with `--watch`
 - `npm run seed` — seed providers + demo catalog without starting the server
-- `npm test` — all 8 suites (`node --test tests/*.test.mjs`, ~14 s)
+- `npm test` — all 9 suites (`node --test tests/*.test.mjs`, ~15 s)
 - Single suite: `node --no-warnings --test tests/proxy.test.mjs`
 - Single test: `node --no-warnings --test --test-name-pattern='pattern' tests/proxy.test.mjs`
 - `--no-warnings` hides Node's `node:sqlite` experimental warning.
@@ -30,6 +30,8 @@ Reelraid — self-hosted movie/series streaming site. Node 22.5+ ESM, Express 5,
 - CSP is strict for scripts/frames (`script-src 'self'`, no inline scripts or `unsafe-eval`; `frame-src https:`; `frame-ancestors 'self'`). Connect/media/images allow https (`connect-src 'self' https:`, `media-src 'self' blob: https:`, `img-src 'self' data: https:`) for browser-side Stremio addon fetches and direct streams. Keep logic in `public/js` modules, not inline handlers.
 - Stremio addons (`public/js/stremio.js`, `public/js/settings.js`, `public/js/views.js`) are fetched only in the browser, never by the server. `stremioEnabled` defaults false and each stored addon defaults `enabled: false`; use `activeStremioAddons()` for home rows and watch planning. `POST /api/stremio/resolve` only maps IMDb/TMDB ids to local slugs (TMDB import when configured).
 - Stremio home takeover: `.home-default` (billboard + default rows) is hidden whenever `selectStremioCatalogs(activeAddons)` yields at least one row; `.stremio-home` shows only Stremio rows/notes, and the default home returns when no active catalog rows remain. Watch page keeps local/embed sources in the main `.source-select`; each active Stremio source addon renders its own `.stremio-status-row` card with a `.source-addon-fav` star and a per-addon `.source-addon-select` menu using provider id `stremio-<fnv8>` shared with `favoriteProviders` and Settings.
+- Player invariants: single click on the video never toggles pause (pause only via play/pause controls, Space/K, MediaSession); double-click toggles fullscreen. Captions/Quality menus live in `.pc-menu-wrap`/`.pc-menu`, close on outside pointerdown/Escape/selection, and block idle-hide while open. Hidden tabs skip the stall watchdog and HLS error counting, reset on return, and resume a browser-paused video unless the viewer explicitly paused. Browser reload restores the active source from `sessionStorage` (`rr_watch_source_v1:<titleId>:<season>:<episode|movie>`) on reload navigation only, including a late-arriving Stremio source (`pendingRestore`). `retryAll`/Try again reloads the current source and preserves resume position.
+- Stremio addon fetches retry only network/CORS-style failures: max 3 attempts, 180/420 ms delays, cache-busting `_rr_retry` query; HTTP/JSON/size/timeout/abort fail fast.
 
 ## Providers and streams
 

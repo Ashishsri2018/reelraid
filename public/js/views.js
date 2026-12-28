@@ -44,6 +44,55 @@ import {
 // Resolved Stremio catalog ids → local slug, kept for the SPA session to avoid repeat imports.
 const stremioResolveCache = new Map();
 
+const WATCH_SOURCE_STORE_PREFIX = 'rr_watch_source_v1:';
+
+function watchSourceStoreKey(detail, isSeries, season, episode) {
+  return `${WATCH_SOURCE_STORE_PREFIX}${detail.id}:${isSeries ? `${season}:${episode}` : 'movie'}`;
+}
+
+function isReloadNavigation() {
+  try {
+    const entries = performance.getEntriesByType?.('navigation');
+    if (entries && entries.length) return entries[0].type === 'reload';
+    return performance.navigation?.type === 1;
+  } catch {
+    return false;
+  }
+}
+
+function readStoredWatchSource(key) {
+  try {
+    const raw = sessionStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed.id !== 'string' || !parsed.id) return null;
+    return {
+      id: parsed.id,
+      resolvedFrom: typeof parsed.resolvedFrom === 'string' ? parsed.resolvedFrom : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredWatchSource(key, source) {
+  try {
+    if (!source || typeof source.id !== 'string' || !source.id) return;
+    const payload = { id: source.id };
+    if (typeof source.resolvedFrom === 'string' && source.resolvedFrom) payload.resolvedFrom = source.resolvedFrom;
+    sessionStorage.setItem(key, JSON.stringify(payload));
+  } catch {
+    /* storage blocked */
+  }
+}
+
+function sourceMatchesWatchRestore(source, entry) {
+  if (!source || !entry) return false;
+  if (entry.id && source.id === entry.id) return true;
+  if (entry.resolvedFrom && (source.resolvedFrom === entry.resolvedFrom || source.url === entry.resolvedFrom)) return true;
+  return false;
+}
+
 function mountKids(el, ...kids) {
   const frag = document.createDocumentFragment();
   const add = (k) => {
@@ -1324,6 +1373,11 @@ export function watchView(el, ctx, params = {}) {
     const stremioSourceKey = (src) => src?.resolvedFrom || src?.url || '';
     const stremioSeenUrls = new Set(sources.map(stremioSourceKey).filter(Boolean));
 
+    // Remember the active source per watch target so a browser reload plays it again instead
+    // of snapping back to the first source. Only consulted on an actual reload navigation.
+    const sourceStoreKey = watchSourceStoreKey(detail, isSeries, season, episode);
+    let pendingRestore = isReloadNavigation() ? readStoredWatchSource(sourceStoreKey) : null;
+
     /* ------------------------------ prev / next episode ------------------------------ */
 
     let prevEp = null;
@@ -1389,6 +1443,28 @@ export function watchView(el, ctx, params = {}) {
     const backHref = titleHref(detail);
     const playerMount = h('div', { class: 'player-mount' });
     let activeSourceIndex = -1;
+
+    function persistActiveSource(source) {
+      if (!source || !source.id) return;
+      // While a delayed Stremio source is still being restored, don't overwrite the stored
+      // target with the temporary fallback that plays in the meantime.
+      if (pendingRestore && !sourceMatchesWatchRestore(source, pendingRestore)) return;
+      writeStoredWatchSource(sourceStoreKey, source);
+    }
+
+    function stremioStillPending() {
+      for (const entry of stremioStatus.values()) {
+        if (entry.state === 'pending') return true;
+      }
+      return false;
+    }
+
+    function clearPendingRestoreIfSettled() {
+      if (!pendingRestore || stremioStillPending()) return;
+      pendingRestore = null;
+      const active = sources[activeSourceIndex];
+      if (active) writeStoredWatchSource(sourceStoreKey, active);
+    }
 
     const openReport = () =>
       openReportModal({
@@ -1669,8 +1745,10 @@ export function watchView(el, ctx, params = {}) {
     sourceSelect.addEventListener('change', () => {
       const idx = rawIndexOf(sourceSelect.value);
       if (idx < 0) return;
+      pendingRestore = null;
       activeSourceIndex = idx;
       if (player) player.selectSource(idx);
+      else ensurePlayer();
       paintSourceMeta();
     });
 
@@ -1751,6 +1829,7 @@ export function watchView(el, ctx, params = {}) {
             addonSelect.addEventListener('change', () => {
               const idx = rawIndexOf(addonSelect.value);
               if (idx < 0) return;
+              pendingRestore = null;
               activeSourceIndex = idx;
               if (player) player.selectSource(idx);
               else ensurePlayer();
@@ -1817,9 +1896,21 @@ export function watchView(el, ctx, params = {}) {
       rebuildSourceOptions();
       if (player) {
         if (stage.firstElementChild !== playerMount) stage.replaceChildren(playerMount);
-        player.addSources(accepted);
+        const restoreSrc = pendingRestore
+          ? accepted.find((src) => sourceMatchesWatchRestore(src, pendingRestore))
+          : null;
+        player.addSources(accepted, restoreSrc ? { preferredId: restoreSrc.id } : undefined);
       } else {
         ensurePlayer();
+      }
+      if (pendingRestore) {
+        const match = sources.findIndex((src) => sourceMatchesWatchRestore(src, pendingRestore));
+        if (match >= 0) {
+          pendingRestore = null;
+          activeSourceIndex = match;
+          if (player && player.getState()?.index !== match) player.selectSource(match);
+          paintSourceMeta();
+        }
       }
       return accepted.length;
     }
@@ -1828,6 +1919,7 @@ export function watchView(el, ctx, params = {}) {
       if (!plan || disposed) {
         renderStremioStatus();
         paintPendingPanel();
+        clearPendingRestoreIfSettled();
         return;
       }
       const timeoutSec = normalizeStremioTimeout(prefs.stremioTimeoutSec);
@@ -1892,10 +1984,12 @@ export function watchView(el, ctx, params = {}) {
           }
           renderStremioStatus();
           paintPendingPanel();
+          clearPendingRestoreIfSettled();
         })();
       }
       renderStremioStatus();
       paintPendingPanel();
+      clearPendingRestoreIfSettled();
     }
 
     function syncStremioPlan() {
@@ -1968,7 +2062,10 @@ export function watchView(el, ctx, params = {}) {
       try {
         prefs = loadPrefs();
         orderedSources = sortSources(sources, prefs);
-        const initialRawIndex = rawIndexOf(orderedSources[0]?.id);
+        const restoredRawIndex = pendingRestore
+          ? sources.findIndex((src) => sourceMatchesWatchRestore(src, pendingRestore))
+          : -1;
+        const initialRawIndex = restoredRawIndex >= 0 ? restoredRawIndex : rawIndexOf(orderedSources[0]?.id);
         const mediaArtwork = [];
         if (detail.backdrop && !/\.svg(\?|$)/i.test(detail.backdrop)) {
           mediaArtwork.push({ src: detail.backdrop, sizes: '1280x720', type: 'image/jpeg' });
@@ -2013,9 +2110,15 @@ export function watchView(el, ctx, params = {}) {
             if (meta?.final) sendProgressBeacon(payload);
             else api.saveProgress(payload).catch(() => {});
           },
-          onSourceChange: (idx) => {
+          onSourceChange: (idx, changedSource, meta = {}) => {
             activeSourceIndex = idx;
+            const active = changedSource || sources[idx] || null;
+            if (active && pendingRestore) {
+              if (sourceMatchesWatchRestore(active, pendingRestore)) pendingRestore = null;
+              else if (meta.manual) pendingRestore = null;
+            }
             paintSourceMeta();
+            persistActiveSource(active);
           },
         });
       } catch (err) {

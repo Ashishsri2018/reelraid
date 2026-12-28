@@ -21,6 +21,8 @@ export const STREMIO_MANIFEST_BODY_LIMIT = 512 * 1024;
 export const STREMIO_CATALOG_TIMEOUT_MS = 15000;
 export const STREMIO_MANIFEST_TIMEOUT_MS = 15000;
 export const STREMIO_ENRICH_BATCH_SIZE = 20;
+export const STREMIO_FETCH_ATTEMPTS = 3;
+export const STREMIO_FETCH_RETRY_DELAYS_MS = Object.freeze([180, 420]);
 
 const MEDIA_EXTENSIONS = new Map([
   ['.m3u8', 'hls'],
@@ -611,7 +613,66 @@ export async function readJsonCapped(res, maxBytes = STREMIO_STREAM_BODY_LIMIT) 
   }
 }
 
-async function fetchAddonJson(url, { signal, timeoutMs = 0, maxBytes = STREMIO_STREAM_BODY_LIMIT, fetchImpl } = {}) {
+function retryCacheBustedUrl(url, attempt) {
+  // Some CDNs/browsers briefly hold a failed CORS/network response; a unique query avoids it.
+  const stamp = `${attempt}-${Date.now()}`;
+  try {
+    const parsed = new URL(url);
+    parsed.searchParams.set('_rr_retry', stamp);
+    return parsed.href;
+  } catch {
+    return `${url}${url.includes('?') ? '&' : '?'}_rr_retry=${stamp}`;
+  }
+}
+
+function delayWithSignal(ms, signal) {
+  const wait = Math.max(0, Number(ms) || 0);
+  if (!wait) {
+    if (signal?.aborted) return Promise.reject(signal.reason || new Error('Aborted'));
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason || new Error('Aborted'));
+      return;
+    }
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener?.('abort', onAbort);
+      fn(value);
+    };
+    const timer = setTimeout(() => finish(resolve), wait);
+    const onAbort = () => finish(reject, signal?.reason || new Error('Aborted'));
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
+}
+
+function mapAddonFetchFailure(err, externalSignal, combinedSignal) {
+  if (externalSignal?.aborted) {
+    if (externalSignal.reason === 'stremio-timeout') {
+      return new StremioFetchError('Timed out waiting for the addon.', 'timeout');
+    }
+    return new StremioFetchError('Request cancelled.', 'aborted', { aborted: true });
+  }
+  if (combinedSignal?.aborted || err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+    return new StremioFetchError('Addon request timed out.', 'timeout');
+  }
+  return new StremioFetchError('Could not reach the addon — offline, CORS-blocked, or unreachable.', 'network');
+}
+
+async function fetchAddonJson(
+  url,
+  {
+    signal,
+    timeoutMs = 0,
+    maxBytes = STREMIO_STREAM_BODY_LIMIT,
+    fetchImpl,
+    retryDelaysMs = STREMIO_FETCH_RETRY_DELAYS_MS,
+  } = {},
+) {
   const doFetch = fetchImpl || globalThis.fetch;
   if (typeof doFetch !== 'function') throw new StremioFetchError('Fetch is not available in this browser.', 'network');
   const signals = [];
@@ -620,27 +681,31 @@ async function fetchAddonJson(url, { signal, timeoutMs = 0, maxBytes = STREMIO_S
     signals.push(AbortSignal.timeout(timeoutMs));
   }
   const combined = anySignal(signals);
+  const delays = Array.isArray(retryDelaysMs)
+    ? retryDelaysMs.slice(0, STREMIO_FETCH_ATTEMPTS - 1)
+    : Array.from(STREMIO_FETCH_RETRY_DELAYS_MS);
   let res;
-  try {
-    res = await doFetch(url, {
-      method: 'GET',
-      mode: 'cors',
-      credentials: 'omit',
-      cache: 'no-store',
-      redirect: 'follow',
-      signal: combined,
-    });
-  } catch (err) {
-    if (signal?.aborted) {
-      if (signal.reason === 'stremio-timeout') {
-        throw new StremioFetchError('Timed out waiting for the addon.', 'timeout');
+  for (let attempt = 0; attempt <= delays.length; attempt++) {
+    const attemptUrl = attempt === 0 ? url : retryCacheBustedUrl(url, attempt);
+    try {
+      res = await doFetch(attemptUrl, {
+        method: 'GET',
+        mode: 'cors',
+        credentials: 'omit',
+        cache: 'no-store',
+        redirect: 'follow',
+        signal: combined,
+      });
+      break;
+    } catch (err) {
+      const mapped = mapAddonFetchFailure(err, signal, combined);
+      if (mapped.code !== 'network' || attempt >= delays.length) throw mapped;
+      try {
+        await delayWithSignal(delays[attempt], combined);
+      } catch (waitErr) {
+        throw mapAddonFetchFailure(waitErr, signal, combined);
       }
-      throw new StremioFetchError('Request cancelled.', 'aborted', { aborted: true });
     }
-    if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
-      throw new StremioFetchError('Addon request timed out.', 'timeout');
-    }
-    throw new StremioFetchError('Could not reach the addon — offline, CORS-blocked, or unreachable.', 'network');
   }
   if (!res || !res.ok) {
     try {
@@ -654,10 +719,19 @@ async function fetchAddonJson(url, { signal, timeoutMs = 0, maxBytes = STREMIO_S
 }
 
 /** Fetches and validates an addon manifest from its URL. */
-export async function fetchManifest(inputUrl, { signal, fetchImpl, timeoutMs = STREMIO_MANIFEST_TIMEOUT_MS } = {}) {
+export async function fetchManifest(
+  inputUrl,
+  { signal, fetchImpl, timeoutMs = STREMIO_MANIFEST_TIMEOUT_MS, retryDelaysMs } = {},
+) {
   const url = normalizeManifestUrl(inputUrl);
   if (!url) throw new StremioFetchError('Enter a valid https:// addon manifest URL.', 'bad_url');
-  const raw = await fetchAddonJson(url, { signal, timeoutMs, maxBytes: STREMIO_MANIFEST_BODY_LIMIT, fetchImpl });
+  const raw = await fetchAddonJson(url, {
+    signal,
+    timeoutMs,
+    maxBytes: STREMIO_MANIFEST_BODY_LIMIT,
+    fetchImpl,
+    retryDelaysMs,
+  });
   return normalizeManifest(raw, url);
 }
 
@@ -665,7 +739,10 @@ export async function fetchManifest(inputUrl, { signal, fetchImpl, timeoutMs = S
  * Fetches one source addon's streams in the viewer's browser. Never throws for network,
  * HTTP, size, JSON or abort failures — returns `{ ok: false, error, code, aborted }`.
  */
-export async function fetchStreamsFromAddon(addon, { type, id, signal, fetchImpl, maxBytes, maxStreams, seenUrls } = {}) {
+export async function fetchStreamsFromAddon(
+  addon,
+  { type, id, signal, fetchImpl, maxBytes, maxStreams, seenUrls, retryDelaysMs } = {},
+) {
   if (!addon || typeof addon !== 'object' || !addon.base) {
     return { ok: false, error: 'Addon is missing a base URL.', code: 'bad_addon' };
   }
@@ -676,6 +753,7 @@ export async function fetchStreamsFromAddon(addon, { type, id, signal, fetchImpl
       timeoutMs: 0,
       maxBytes: maxBytes ?? STREMIO_STREAM_BODY_LIMIT,
       fetchImpl,
+      retryDelaysMs,
     });
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
       return { ok: false, error: 'Addon returned an unexpected payload.', code: 'bad_payload' };
@@ -873,7 +951,11 @@ export function catalogMeta(raw, fallbackType = 'movie') {
 }
 
 /** Fetches one catalog page (no required extra params) with a bounded timeout and body cap. */
-export async function fetchCatalogPage(addon, catalog, { signal, fetchImpl, timeoutMs = STREMIO_CATALOG_TIMEOUT_MS, maxBytes } = {}) {
+export async function fetchCatalogPage(
+  addon,
+  catalog,
+  { signal, fetchImpl, timeoutMs = STREMIO_CATALOG_TIMEOUT_MS, maxBytes, retryDelaysMs } = {},
+) {
   if (!addon || typeof addon !== 'object' || !addon.base || !catalog?.id) {
     return { ok: false, error: 'Catalog is missing an addon or id.', code: 'bad_catalog' };
   }
@@ -884,6 +966,7 @@ export async function fetchCatalogPage(addon, catalog, { signal, fetchImpl, time
       timeoutMs,
       maxBytes: maxBytes ?? STREMIO_CATALOG_BODY_LIMIT,
       fetchImpl,
+      retryDelaysMs,
     });
     const metas = Array.isArray(payload?.metas) ? payload.metas : [];
     const items = [];

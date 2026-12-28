@@ -81,3 +81,40 @@ Running log of changes shipped each session.
 - Direct media is never fetched during preparation; tokens are fresh per call even on a cache hit.
 - Only enriched sources reach the player; unsupported/failed links are dropped silently and not counted.
 - Provider caveats remain: HdHub R2 403 ExpiredRequest, Google links dead, HubDrive login/JS-gated, HubCloud workers.dev largely unverified (one quota 403), MovieBox H.265 428/429, HEVC MKV not decodable in current Chromium (H.264/AAC MKV plays).
+
+## 2026-12-28 — Player controls, reload restore, tab resume, addon retry
+
+### What changed
+
+- **`public/js/player.js`**
+  - Removed single-click pause timer/listener; only `dblclick` toggles fullscreen. Pause/play stays on play/pause buttons, Space/K and MediaSession. `userPaused` tracks explicit pauses (set by `togglePlay`/MediaSession pause/stop, cleared on play/`playing`, source load and teardown).
+  - Added Captions (`.pc-subs`) and Quality (`.pc-quality`) buttons with `.pc-menu-wrap` / `.pc-menu` popovers. Captions lists Off + hls.js subtitle tracks or native `video.textTracks`; Quality lists Auto + HLS levels when available, else direct-source qualities with provider/language preference. Menus close on outside `pointerdown`, Escape (restores focus), selection or source load; controls do not idle while a menu is open; ≤480 px hides skip/PiP. Manual subtitle choice persists across source changes inside the player without `savePrefs`.
+  - Tab visibility: `isPageHidden()` pauses/reset the stall watchdog and skips non-fatal HLS network-error counting while hidden; `wasPlayingWhenHidden` + `handleVisibilityChange` reset counters on return and resume a browser-paused video when it was playing before hiding and not user-paused. `stallWatchActive` excludes hidden pages.
+  - `retryAll()` reloads the current source (fallback to `preferredStart` only if index invalid), clears `failed`, keeps resume point.
+  - `loadSource(index, { auto, manual })`, `selectSource` marks manual, `onSourceChange(index, source, meta)`; `addSources(extra, { preferredId })` loads a preferred incoming source when idle/failed.
+- **`public/js/views.js`**
+  - Reload restore: sessionStorage `rr_watch_source_v1:<detail.id>:<season>:<episode>` (`:movie` for films) stores `{ id, resolvedFrom? }` from every `onSourceChange`. Read only on reload navigation (`performance.getEntriesByType('navigation')[0].type === 'reload'`, fallback `performance.navigation.type === 1`).
+  - `persistActiveSource` skips overwriting while a delayed Stremio restore is pending; `ensurePlayer` starts at matching raw index; `applyStremioSources` matches late Stremio sources by id or `resolvedFrom`, loads preferred source via `addSources(..., { preferredId })` / `selectSource`, clears pending restore on match; manual selection from either source select or player `manual` metadata clears pending restore; `clearPendingRestoreIfSettled` persists the active fallback when all Stremio addons settle without a match.
+  - Source picker change handlers now `pendingRestore = null` and call `ensurePlayer()` when no player exists.
+- **`public/js/stremio.js`** — addon fetches retry network/CORS-style failures only: `STREMIO_FETCH_ATTEMPTS = 3`, delays `[180, 420]` ms, cache-busting `_rr_retry=<attempt>-<timestamp>` query; timeout/abort-aware wait; HTTP/JSON/size/timeout/abort never retried; optional `retryDelaysMs` for tests; shared by manifests, streams and catalog pages.
+- **`public/js/ui.js`** — added `captions` and `hd` icons.
+- **`public/css/app.css`** — menu wrap/popover styling, active/disabled menu states, mobile control hiding at ≤480 px.
+- **`tests/stremio.test.mjs`** — added retry tests: retry success with cache-busted URL, HTTP error single-shot, exhausted retries (3 calls), abort during retry wait, internal timeout not retried (with keep-alive timer for `AbortSignal.timeout`). `node --test tests/stremio.test.mjs` 28/28.
+- **Smoke** (`/tmp/opencode/smoke-player-controls.cjs`) against local dev server: click no-pause, pause button + paused state, dblclick fullscreen stub, source quality menu A→B and stored source, browser reload restores B (fresh goto resets A), Try again current source + ~12 s resume, HLS fixture playback + English subtitle track select/off, HLS quality 720p manual + Auto, hidden-tab watchdog skip for 21 s + return, browser-paused auto-resume, explicit pause stays paused, flaky addon retry recovers with `_rr_retry=1-*`, Stremio selection persisted, reload restores late Stremio source after local fallback, unmatched pending restore cleared after addons settle. Exit 0, 0 significant page errors.
+- **Tests** — `npm test` 109/109 across 9 suites.
+- **Docs** — `README.md`, `architecture.md`, `known-issues.md`, `AGENTS.md`, this file.
+
+### Decisions / invariants
+
+- Pause only from explicit controls/keyboard/MediaSession; a single click on the video never toggles pause. Double-click fullscreen retained.
+- Manual subtitle selection is player-session state, not a prefs write; persistent default still comes from `subtitleLanguage`.
+- Quality menu uses hls.js levels when available, otherwise source quality switching.
+- Reload restore is reload-only and per-tab via sessionStorage; fresh navigation starts at ranked first source. Pending late Stremio restore must not be overwritten by temporary fallback.
+- Hidden tabs are excluded from watchdog/HLS error failover; explicit user pause survives visibility changes.
+- `retryAll`/Try again reloads current source and preserves resume point.
+- Addon retry is bounded (3 attempts, network failures only) and cache-busted; non-network errors fail fast.
+
+### Open follow-ups
+
+- Commit, push `main`, deploy Render (`srv-dcohfddckfvc738nqc6g`), verify live health/assets/JS and watch page.
+- Unified Streams upstream intermittent CORS/network failures remain mitigated by browser retry; root cause in upstream/CDN still unconfirmed.

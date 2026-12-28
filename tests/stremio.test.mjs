@@ -823,6 +823,105 @@ test('fetchStreamsFromAddon distinguishes timeout aborts from cancellations', as
   assert.equal(cancelled.code, 'aborted');
 });
 
+test('addon fetches retry network failures with a cache-busted URL and keep HTTP errors single-shot', async () => {
+  const addon = streamAddon();
+  const calls = [];
+  const res = await fetchStreamsFromAddon(addon, {
+    type: 'movie',
+    id: 'tt1234567',
+    retryDelaysMs: [0, 0],
+    fetchImpl: async (url) => {
+      calls.push(url);
+      if (calls.length === 1) throw new TypeError('Failed to fetch');
+      return jsonResponse({ streams: [{ url: 'https://cdn.example/master.m3u8' }] });
+    },
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.sources.length, 1);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0], 'https://addon.example/stream/movie/tt1234567.json');
+  assert.match(calls[1], /^https:\/\/addon\.example\/stream\/movie\/tt1234567\.json\?_rr_retry=1-\d+$/);
+
+  const httpCalls = [];
+  const httpRes = await fetchStreamsFromAddon(addon, {
+    type: 'movie',
+    id: 'tt1234567',
+    retryDelaysMs: [0, 0],
+    fetchImpl: async (url) => {
+      httpCalls.push(url);
+      return jsonResponse({ error: 'down' }, { status: 503 });
+    },
+  });
+  assert.equal(httpRes.ok, false);
+  assert.equal(httpRes.code, 'http');
+  assert.equal(httpCalls.length, 1);
+  assert.equal(httpCalls[0], 'https://addon.example/stream/movie/tt1234567.json');
+});
+
+test('addon fetch retries stop when exhausted, aborted during the wait, or timed out', async () => {
+  const addon = streamAddon();
+  const exhaustedCalls = [];
+  const exhausted = await fetchStreamsFromAddon(addon, {
+    type: 'movie',
+    id: 'tt1234567',
+    retryDelaysMs: [0, 0],
+    fetchImpl: async (url) => {
+      exhaustedCalls.push(url);
+      throw new TypeError('CORS');
+    },
+  });
+  assert.equal(exhausted.ok, false);
+  assert.equal(exhausted.code, 'network');
+  assert.equal(exhaustedCalls.length, 3);
+  assert.match(exhaustedCalls[1], /_rr_retry=1-/);
+  assert.match(exhaustedCalls[2], /_rr_retry=2-/);
+
+  const controller = new AbortController();
+  const abortCalls = [];
+  setTimeout(() => controller.abort(), 15);
+  const aborted = await fetchStreamsFromAddon(addon, {
+    type: 'movie',
+    id: 'tt1234567',
+    signal: controller.signal,
+    retryDelaysMs: [5000, 5000],
+    fetchImpl: async (url) => {
+      abortCalls.push(url);
+      throw new TypeError('Failed to fetch');
+    },
+  });
+  assert.equal(aborted.ok, false);
+  assert.equal(aborted.aborted, true);
+  assert.equal(aborted.code, 'aborted');
+  assert.equal(abortCalls.length, 1);
+
+  const timeoutCalls = [];
+  // AbortSignal.timeout() uses an unref'd timer; keep the test process alive until it fires.
+  const keepAlive = setTimeout(() => {}, 1000);
+  let timedOut;
+  try {
+    timedOut = await fetchCatalogPage(
+      addon,
+      { type: 'movie', id: 'top' },
+      {
+        timeoutMs: 25,
+        retryDelaysMs: [0, 0],
+        fetchImpl: (_url, init) => {
+          timeoutCalls.push(init.signal);
+          return new Promise((_resolve, reject) => {
+            init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+          });
+        },
+      },
+    );
+  } finally {
+    clearTimeout(keepAlive);
+  }
+  assert.equal(timedOut.ok, false);
+  assert.equal(timedOut.aborted, false);
+  assert.equal(timedOut.code, 'timeout');
+  assert.equal(timeoutCalls.length, 1);
+});
+
 /* ------------------------------------------------------------------ */
 /* Link enrichment                                                     */
 /* ------------------------------------------------------------------ */
