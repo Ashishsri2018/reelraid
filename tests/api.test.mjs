@@ -171,7 +171,7 @@ test('home returns the demo library rows, billboard and an anonymous client cook
   assert.match(card.backdrop, /^\/api\/art\/backdrop\//);
 
   assert.equal(res.setCookies.length, 1);
-  assert.match(res.setCookies[0], /^rr_cid=[0-9a-f-]{36};/);
+  assert.match(res.setCookies[0], /^rr_cid=[0-9a-f-]{36}\.[A-Za-z0-9_-]+;/); // signed cookie: <uuid>.<hmac> (L8)
   assert.match(res.setCookies[0], /HttpOnly/);
   assert.match(res.setCookies[0], /SameSite=Lax/);
   assert.match(res.setCookies[0], /Path=\//);

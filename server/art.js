@@ -84,7 +84,7 @@ export function posterSvg({ title, year, type, tagline, rating }) {
   <g font-family="${FONT}" fill="#ffffff">
     <text x="107" y="92" text-anchor="middle" font-size="14" font-weight="800" letter-spacing="2.2" opacity="0.92">REELRAID</text>
     <g transform="translate(48 122)">
-      <text font-size="13" font-weight="700" letter-spacing="2.6" fill="${palette.accent}" opacity="0.95">${xmlEscape(kindLabel)}${year ? ` · ${year}` : ''}</text>
+      <text font-size="13" font-weight="700" letter-spacing="2.6" fill="${palette.accent}" opacity="0.95">${xmlEscape(kindLabel)}${year ? ` · ${xmlEscape(year)}` : ''}</text>
     </g>
   </g>
   <g opacity="0.09" filter="url(#grain)">
@@ -96,7 +96,7 @@ export function posterSvg({ title, year, type, tagline, rating }) {
   </g>
   <g font-family="${FONT}" transform="translate(48 ${Math.min(846, baseY + lines.length * lineHeight + 4)})">
     <rect x="0" y="-18" width="34" height="4" rx="2" fill="${palette.accent}"/>
-    <text x="0" y="14" font-size="16" font-weight="600" fill="#ffffff" opacity="0.72">${rating ? `★ ${Number(rating).toFixed(1)}` : 'Open Library'}${tagline ? '' : ' · Open Library'}</text>
+    <text x="0" y="14" font-size="16" font-weight="600" fill="#ffffff" opacity="0.72">${rating ? `★ ${Number(rating).toFixed(1)}` : 'Open Library'}</text>
   </g>
 </svg>`;
 }

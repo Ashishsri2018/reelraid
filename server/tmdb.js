@@ -36,7 +36,11 @@ async function request(pathname, params = {}) {
     }
     throw new TmdbError(res.status === 401 ? 502 : res.status, `TMDB ${res.status}${detail ? `: ${detail}` : ''}`);
   }
-  return res.json();
+  try {
+    return await res.json();
+  } catch {
+    throw new TmdbError(502, 'TMDB returned a non-JSON response.');
+  }
 }
 
 function round1(n) {
@@ -117,7 +121,7 @@ export function mapTmdb(raw, type) {
 }
 
 export function mapTmdbSeason(raw, titleId, seasonNumber) {
-  const episodes = (Array.isArray(raw?.episodes) ? raw.episodes : []).map((ep) => ({
+  const episodes = (Array.isArray(raw?.episodes) ? raw.episodes : []).filter((ep) => ep && typeof ep === 'object').map((ep) => ({
     title_id: titleId,
     season: Number(ep.season_number ?? seasonNumber),
     episode: Number(ep.episode_number) || 0,
@@ -134,7 +138,7 @@ export function mapTmdbSeason(raw, titleId, seasonNumber) {
       name: raw?.name || `Season ${seasonNumber}`,
       overview: raw?.overview || '',
       air_date: raw?.air_date || null,
-      episode_count: episodes.length,
+      episode_count: episodes.filter((ep) => ep.episode > 0).length,
       poster_path: raw?.poster_path || null,
     },
     episodes,

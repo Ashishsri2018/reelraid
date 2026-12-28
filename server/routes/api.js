@@ -11,6 +11,42 @@ import { posterSvg, backdropSvg } from '../art.js';
 
 export const api = express.Router();
 
+/* ------------------------------------------------------------------ */
+/* Abuse guard (M1): the two unauthenticated routes that trigger TMDB   */
+/* quota spend and DB writes get a per-IP sliding-window limit. Limits  */
+/* are generous for real viewers (home browse/search bursts) and only   */
+/* bite scripted enumeration. In-memory, single-process by design.     */
+/* ------------------------------------------------------------------ */
+
+const RATE_LIMITS = new Map(); // key -> timestamps[]
+const RATE_WINDOW_MS = 60_000;
+const RATE_LIMIT_COOLDOWN_MS = 30_000;
+
+function rateLimitHit(key, limit) {
+  const now = Date.now();
+  const kept = (RATE_LIMITS.get(key) || []).filter((t) => now - t < RATE_WINDOW_MS);
+  if (kept.length >= limit) {
+    RATE_LIMITS.set(key, kept);
+    return Math.max(1, Math.ceil((RATE_WINDOW_MS - (now - kept[0])) / 1000));
+  }
+  kept.push(now);
+  if (RATE_LIMITS.size > 2048) RATE_LIMITS.clear();
+  RATE_LIMITS.set(key, kept);
+  return 0;
+}
+
+function rateLimit(limit, action) {
+  return (req, res, next) => {
+    const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+    const retryAfter = rateLimitHit(`${action}:${ip}`, limit);
+    if (retryAfter > 0) {
+      res.set('Retry-After', String(retryAfter));
+      return next(new ApiError(429, 'too_many_requests', 'Too many requests. Please slow down and try again in a moment.'));
+    }
+    next();
+  };
+}
+
 /* ---------------------------------- public ---------------------------------- */
 
 api.get('/health', (_req, res) => {
@@ -33,7 +69,7 @@ api.get('/providers', (_req, res) => {
 
 // Resolves a Stremio catalog item to a local title slug (local hit, then TMDB when configured).
 // Stremio addon manifests/streams are fetched by the browser, never here.
-api.post('/stremio/resolve', async (req, res) => {
+api.post('/stremio/resolve', rateLimit(60, 'stremio-resolve'), async (req, res) => {
   const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
   const type = body.type;
   if (type !== 'movie' && type !== 'series') {
@@ -130,7 +166,7 @@ api.get('/titles', (req, res) => {
   );
 });
 
-api.get('/search', async (req, res) => {
+api.get('/search', rateLimit(120, 'search'), async (req, res) => {
   const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 80) : '';
   res.json({ query: q, items: await catalog.searchTitles(q) });
 });

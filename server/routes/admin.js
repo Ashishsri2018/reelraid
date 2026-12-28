@@ -16,8 +16,47 @@ import { getMemoryStats } from '../memory.js';
 
 export const adminApi = express.Router();
 
-adminApi.post('/auth', (req, res) => {
-  if (!checkAdminToken(req.body?.token)) throw new ApiError(401, 'unauthorized', 'That admin token is not right.');
+// Online guessing backoff (L5): exponential delay + temporary block per source IP.
+// In-memory only (single-process server); cleared on success or after the window.
+const AUTH_WINDOW_MS = 10 * 60 * 1000;
+const authAttempts = new Map(); // ip -> { failures, blockedUntil }
+function authBackoffMs(ip) {
+  const entry = authAttempts.get(ip);
+  if (!entry) return 0;
+  if (entry.blockedUntil && Date.now() < entry.blockedUntil) {
+    return Math.max(0, entry.blockedUntil - Date.now());
+  }
+  if (entry.failures <= 2) return 0;
+  return Math.min(2000 * 2 ** Math.min(entry.failures - 3, 6), 120_000);
+}
+function recordAuthSuccess(ip) {
+  authAttempts.delete(ip);
+}
+function recordAuthFailure(ip) {
+  const entry = authAttempts.get(ip) || { failures: 0, blockedUntil: 0, firstAt: Date.now() };
+  if (Date.now() - entry.firstAt > AUTH_WINDOW_MS) {
+    entry.failures = 0;
+    entry.blockedUntil = 0;
+    entry.firstAt = Date.now();
+  }
+  entry.failures += 1;
+  if (entry.failures >= 10) entry.blockedUntil = Date.now() + AUTH_WINDOW_MS;
+  if (authAttempts.size > 512) authAttempts.clear();
+  authAttempts.set(ip, entry);
+}
+
+adminApi.post('/auth', async (req, res, next) => {
+  const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+  const wait = authBackoffMs(ip);
+  if (wait > 0) {
+    res.set('Retry-After', String(Math.ceil(wait / 1000)));
+    return next(new ApiError(429, 'too_many_requests', 'Too many failed attempts. Try again later.'));
+  }
+  if (!checkAdminToken(req.body?.token)) {
+    recordAuthFailure(ip);
+    return next(new ApiError(401, 'unauthorized', 'That admin token is not right.'));
+  }
+  recordAuthSuccess(ip);
   res.json({ ok: true });
 });
 
@@ -34,7 +73,7 @@ adminApi.get('/overview', async (_req, res) => {
     version: config.version,
     tmdb: tmdbConfigured(),
     ffprobe: await ffprobeAvailable(),
-    adminTokenFromEnv: !config.adminTokenGenerated,
+    adminTokenFromEnv: config.adminTokenSource === 'env',
     catalog: catalog.catalogStats(),
     providers: {
       total: providers.length,
@@ -79,7 +118,7 @@ adminApi.get('/reports', (req, res) => {
 
 adminApi.post('/reports/:id/resolve', (req, res) => {
   const id = toInt(req.params.id, null);
-  if (!id) throw new ApiError(400, 'bad_request', 'Invalid report id.');
+  if (id === null || id <= 0) throw new ApiError(400, 'bad_request', 'Invalid report id.');
   res.json(catalog.resolveReport(id));
 });
 

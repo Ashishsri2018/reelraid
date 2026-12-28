@@ -14,6 +14,9 @@ const COLLECTIONS = [
 ];
 
 let collectionSync = null;
+const detailInFlight = new Map(); // titleId -> Promise<row>
+const seasonMisses = new Map(); // `${titleId}:${season}` -> last failed fetch ts
+const seasonInFlight = new Map(); // `${titleId}:${season}` -> Promise<episodes>
 
 /* ------------------------------------------------------------------ */
 /* Rows, slugs, serialization                                          */
@@ -285,7 +288,7 @@ export async function refreshCollections({ force = false } = {}) {
         console.error(`[tmdb] collection ${def.key}: ${err.message}`);
       }
     }
-    if (succeeded > 0) setMeta('collections_synced_at', Date.now());
+    if (errors.length === 0 && succeeded > 0) setMeta('collections_synced_at', Date.now());
     return { succeeded, errors };
   })();
 
@@ -345,13 +348,13 @@ export async function getHome() {
 /* Browse, search, genres                                              */
 /* ------------------------------------------------------------------ */
 
-const SORTS = {
-  popular: 'popularity DESC, rating DESC, title COLLATE NOCASE ASC',
-  rating: 'rating DESC, votes DESC',
-  newest: 'added_at DESC',
-  release: 'release_date DESC NULLS LAST, popularity DESC',
-  title: 'title COLLATE NOCASE ASC',
-};
+const SORTS = new Map([
+  ['popular', 'popularity DESC, rating DESC, title COLLATE NOCASE ASC'],
+  ['rating', 'rating DESC, votes DESC'],
+  ['newest', 'added_at DESC'],
+  ['release', 'release_date DESC NULLS LAST, popularity DESC'],
+  ['title', 'title COLLATE NOCASE ASC'],
+]);
 
 function likePattern(q) {
   return `%${String(q).replace(/[\\%_]/g, (m) => `\\${m}`)}%`;
@@ -378,7 +381,7 @@ export function browse({ type, genre, sort = 'popular', q = '', page = 1, perPag
   const limit = clamp(toInt(perPage, 30) ?? 30, 1, 60);
   const pages = Math.max(1, Math.ceil(total / limit));
   const current = clamp(toInt(page, 1) ?? 1, 1, pages);
-  const orderBy = SORTS[sort] || SORTS.popular;
+  const orderBy = SORTS.get(sort) || SORTS.get('popular');
   const items = all(
     `SELECT * FROM titles ${whereSql} ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
     ...params,
@@ -472,7 +475,7 @@ export function listSeasons(titleId) {
     overview: s.overview || '',
     airDate: s.air_date,
     episodeCount: s.episode_count,
-    poster: s.poster_path ? `${config.tmdbImageBase}/w342${s.poster_path}` : null,
+    poster: s.poster_path ? (/^https?:\/\//i.test(s.poster_path) ? s.poster_path : `${config.tmdbImageBase}/w342${s.poster_path}`) : null,
   }));
 }
 
@@ -490,7 +493,21 @@ export async function ensureDetail(row, { force = false } = {}) {
   const missingRuntime = row.type === 'movie' && !row.runtime;
   const missingSeasons =
     row.type === 'series' && !get('SELECT 1 AS x FROM seasons WHERE title_id = ? LIMIT 1', row.id);
+  // A fresh detail sync that still lacks runtime/seasons is authoritative — don't
+  // refetch on every request waiting for data TMDB may never provide (L3).
   if (!stale && !missingRuntime && !missingSeasons) return row;
+  if (!stale && row.detail_synced_at) return row;
+  const inFlightKey = row.id;
+  if (!force && detailInFlight.has(inFlightKey)) return detailInFlight.get(inFlightKey);
+  const job = ensureDetailInner(row, { force });
+  if (!force) {
+    detailInFlight.set(inFlightKey, job);
+    job.finally(() => detailInFlight.delete(inFlightKey)).catch(() => {});
+  }
+  return job;
+}
+
+async function ensureDetailInner(row, { force = false } = {}) {
 
   const apiType = row.type === 'movie' ? 'movie' : 'tv';
   try {
@@ -537,6 +554,25 @@ export async function ensureSeason(titleRow, season, { force = false } = {}) {
   const seasonRow = get('SELECT * FROM seasons WHERE title_id = ? AND season = ?', titleRow.id, season);
   const fresh = seasonRow && seasonRow.synced_at && Date.now() - seasonRow.synced_at < config.seasonTtlMs;
   if (fresh && !force) return listEpisodes(titleRow, season);
+  const missedAt = seasonMisses.get(`${titleRow.id}:${season}`);
+  if (!force && missedAt && Date.now() - missedAt < config.seasonTtlMs) return listEpisodes(titleRow, season);
+  if (!force && seasonInFlight.has(`${titleRow.id}:${season}`)) {
+    return seasonInFlight.get(`${titleRow.id}:${season}`);
+  }
+  const job = ensureSeasonInner(titleRow, season, { force });
+  if (!force) {
+    seasonInFlight.set(`${titleRow.id}:${season}`, job);
+    job.finally(() => seasonInFlight.delete(`${titleRow.id}:${season}`)).catch(() => {});
+  }
+  return job;
+}
+
+async function ensureSeasonInner(titleRow, season, { force = false } = {}) {
+  // Negative cache (L3): a failed/missing season is retried only after the season TTL.
+  if (!force) {
+    const missedAt = seasonMisses.get(`${titleRow.id}:${season}`);
+    if (missedAt && Date.now() - missedAt < config.seasonTtlMs) return listEpisodes(titleRow, season);
+  }
 
   try {
     const raw = await tmdb.season(titleRow.tmdb_id, season);
@@ -583,8 +619,10 @@ export async function ensureSeason(titleRow, season, { force = false } = {}) {
         );
       }
     });
+    seasonMisses.delete(`${titleRow.id}:${season}`);
   } catch (err) {
     console.error(`[tmdb] season ${titleRow.id} S${season}: ${err.message}`);
+    seasonMisses.set(`${titleRow.id}:${season}`, Date.now());
   }
   return listEpisodes(titleRow, season);
 }
@@ -775,13 +813,20 @@ export function saveProgress(cid, input) {
   const row = getTitleRow(input.titleId);
   if (!row) throw new ApiError(404, 'not_found', 'Title not found.');
   const isSeries = row.type === 'series';
-  const season = isSeries ? toInt(input.season, 1) : 0;
-  const episode = isSeries ? toInt(input.episode, 1) : 0;
-  if (isSeries && (season === null || episode === null || season < 0 || episode < 1)) {
+  // Strict validation (L6): missing/garbage season/episode must 400, not default to 1.
+  // Clients always send numbers for series; numeric strings are accepted for compatibility.
+  const strictInt = (v) => {
+    if (typeof v === 'number') return Number.isInteger(v) ? v : null;
+    if (typeof v === 'string' && v.trim() !== '') return toInt(v, null);
+    return null;
+  };
+  const season = isSeries ? strictInt(input.season) : 0;
+  const episode = isSeries ? strictInt(input.episode) : 0;
+  if (isSeries && (season === null || episode === null || season < 0 || episode < 1 || season > 500 || episode > 10000)) {
     throw new ApiError(400, 'bad_request', 'Season and episode are required for a series.');
   }
-  const position = Number(input.position);
-  const duration = Number(input.duration);
+  const position = typeof input.position === 'number' || typeof input.position === 'string' ? Number(input.position) : NaN;
+  const duration = typeof input.duration === 'number' || typeof input.duration === 'string' ? Number(input.duration) : NaN;
   if (!Number.isFinite(position) || position < 0 || !Number.isFinite(duration) || duration < 0) {
     throw new ApiError(400, 'bad_request', 'Position and duration must be non-negative numbers.');
   }
@@ -798,7 +843,7 @@ export function saveProgress(cid, input) {
     clamp(duration, 0, 86400),
     Date.now(),
   );
-  return { titleId: row.id, season, episode, position, duration };
+  return { titleId: row.id, season, episode, position: clamp(position, 0, 86400), duration: clamp(duration, 0, 86400) };
 }
 
 export function removeProgress(cid, key) {
@@ -812,8 +857,10 @@ export function addReport(cid, input) {
   const row = getTitleRow(input.titleId);
   if (!row) throw new ApiError(404, 'not_found', 'Title not found.');
   const note = String(input.note || '').trim().slice(0, 500);
-  const season = row.type === 'series' ? toInt(input.season, null) : null;
-  const episode = row.type === 'series' ? toInt(input.episode, null) : null;
+  const seasonRaw = row.type === 'series' ? toInt(input.season, null) : null;
+  const episodeRaw = row.type === 'series' ? toInt(input.episode, null) : null;
+  const season = seasonRaw !== null && seasonRaw >= 0 && seasonRaw <= 500 ? seasonRaw : null;
+  const episode = episodeRaw !== null && episodeRaw >= 1 && episodeRaw <= 10000 ? episodeRaw : null;
   const providerId = input.providerId ? String(input.providerId).slice(0, 60) : null;
   const info = run(
     'INSERT INTO reports (client_id, title_id, season, episode, provider_id, note, created_at) VALUES (?,?,?,?,?,?,?)',
@@ -943,9 +990,10 @@ export async function adminTmdbSearch(q) {
   const query = String(q || '').trim().slice(0, 80);
   if (!query) return [];
   const raw = await tmdb.searchMulti(query);
-  return raw.slice(0, 12).map((item) => {
+  const mappedItems = raw.slice(0, 12).map((item) => {
     const type = item.media_type === 'tv' ? 'series' : 'movie';
     const mapped = mapTmdb(item, type);
+    if (!mapped) return null;
     return {
       tmdbId: mapped.tmdb_id,
       type,
@@ -958,6 +1006,7 @@ export async function adminTmdbSearch(q) {
         : `/api/art/poster/${encodeURIComponent(mapped.id)}.svg`,
     };
   });
+  return mappedItems.filter(Boolean);
 }
 
 export function catalogStats() {

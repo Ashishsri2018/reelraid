@@ -32,6 +32,11 @@ function int(value, fallback) {
   return Number.isFinite(n) ? n : fallback;
 }
 
+function positiveInt(value, fallback, min = 1, max = Number.MAX_SAFE_INTEGER) {
+  const n = int(value, NaN);
+  return Number.isFinite(n) && n >= min && n <= max ? n : fallback;
+}
+
 function hours(value, fallback) {
   const n = Number.parseFloat(value ?? '');
   return (Number.isFinite(n) && n > 0 ? n : fallback) * 3600 * 1000;
@@ -46,34 +51,68 @@ const dataDir = path.resolve(ROOT, env.DATA_DIR || 'data');
 fs.mkdirSync(dataDir, { recursive: true });
 
 function loadOrCreate(fileName, bytes, envValue) {
-  if (envValue) return { value: envValue, generated: false };
+  if (envValue) return { value: String(envValue), source: 'env' };
   const file = path.join(dataDir, fileName);
-  if (fs.existsSync(file)) {
+  const readExisting = () => {
     const existing = fs.readFileSync(file, 'utf8').trim();
-    if (existing) return { value: existing, generated: false };
+    if (existing) {
+      // Tighten permissions on pre-existing files too (L7).
+      try {
+        fs.chmodSync(file, 0o600);
+      } catch {
+        /* best-effort */
+      }
+      return existing;
+    }
+    return '';
+  };
+  if (fs.existsSync(file)) {
+    const existing = readExisting();
+    if (existing) return { value: existing, source: 'file' };
   }
   const value = crypto.randomBytes(bytes).toString('hex');
-  fs.writeFileSync(file, value + '\n', { mode: 0o600 });
-  return { value, generated: true };
+  try {
+    // 'wx' fails if another process won the first-boot race (L7).
+    fs.writeFileSync(file, value + '\n', { mode: 0o600, flag: 'wx' });
+    return { value, source: 'generated' };
+  } catch (err) {
+    if (err && err.code === 'EEXIST') {
+      const existing = readExisting();
+      if (existing) return { value: existing, source: 'file' };
+    }
+    throw err;
+  }
+}
+
+const ADMIN_TOKEN_MIN_LENGTH = 8;
+function warnWeakAdminToken(token, source) {
+  if (source !== 'env') return;
+  if (typeof token !== 'string' || token.length < ADMIN_TOKEN_MIN_LENGTH) {
+    console.warn(
+      `[config] ADMIN_TOKEN is shorter than ${ADMIN_TOKEN_MIN_LENGTH} characters — use a long random token (e.g. \`openssl rand -hex 18\`).`,
+    );
+  }
 }
 
 const secret = loadOrCreate('secret.key', 32, env.SECRET);
 const adminToken = loadOrCreate('admin-token.txt', 18, env.ADMIN_TOKEN);
+warnWeakAdminToken(adminToken.value, adminToken.source);
 
 export const config = {
   root: ROOT,
   dataDir,
   dbFile: env.DB_FILE || path.join(dataDir, 'reelraid.db'),
-  port: int(env.PORT, 8080),
+  port: positiveInt(env.PORT, 8080, 1, 65535),
   host: env.HOST || '0.0.0.0',
   siteName: env.SITE_NAME || 'Reelraid',
   siteTagline: env.SITE_TAGLINE || 'Movies and series. Press play.',
   secret: secret.value,
   adminToken: adminToken.value,
-  adminTokenGenerated: adminToken.generated,
+  adminTokenGenerated: adminToken.source === 'generated',
+  adminTokenSource: adminToken.source,
   tmdbKey: (env.TMDB_API_KEY || '').trim(),
   tmdbToken: (env.TMDB_READ_TOKEN || '').trim(),
-  tmdbTimeoutMs: int(env.TMDB_TIMEOUT_MS, 15000),
+  tmdbTimeoutMs: positiveInt(env.TMDB_TIMEOUT_MS, 15000, 100, 120000),
   tmdbImageBase: (env.TMDB_IMAGE_BASE || 'https://image.tmdb.org/t/p').replace(/\/+$/, ''),
   collectionsTtlMs: hours(env.COLLECTIONS_TTL_HOURS, 6),
   detailTtlMs: hours(env.DETAIL_TTL_HOURS, 24 * 7),
@@ -81,14 +120,14 @@ export const config = {
   seedDemo: env.SEED_DEMO !== 'false',
   seedEmbeds: env.SEED_EMBED_PROVIDERS !== 'false',
   proxyTokenTtlMs: hours(env.PROXY_TOKEN_TTL_HOURS, 24),
-  proxyConnectTimeoutMs: int(env.PROXY_CONNECT_TIMEOUT_MS, 20000),
+  proxyConnectTimeoutMs: positiveInt(env.PROXY_CONNECT_TIMEOUT_MS, 20000, 100, 120000),
   proxyCacheBytes: Math.max(0, int(env.PROXY_CACHE_MB, 32)) * 1024 * 1024,
   proxyAllowHosts: (env.PROXY_ALLOW_HOSTS || '')
     .split(',')
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean),
   streamCheckTtlMs: hours(env.STREAM_CHECK_TTL_HOURS, 6),
-  embedProbeTimeoutMs: int(env.EMBED_PROBE_TIMEOUT_MS, 5000),
+  embedProbeTimeoutMs: positiveInt(env.EMBED_PROBE_TIMEOUT_MS, 5000, 100, 120000),
   embedCheckTtlMs: minutes(env.EMBED_CHECK_TTL_MINUTES, 30),
   ffprobePath: env.FFPROBE_PATH || 'ffprobe',
   version: '1.0.0',

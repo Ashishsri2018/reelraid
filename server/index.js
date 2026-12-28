@@ -13,7 +13,7 @@ export function startServer() {
     console.log(`  catalog: ${stats.total} titles (${stats.movies} movies, ${stats.series} series, ${stats.episodes} episodes)`);
     console.log(`  metadata: ${tmdbConfigured() ? 'TMDB enabled' : 'demo catalog only (set TMDB_API_KEY or TMDB_READ_TOKEN for TMDB)'}`);
     if (config.adminTokenGenerated) {
-      console.log(`  admin token (generated, saved to ${config.dataDir}/admin-token.txt): ${config.adminToken}`);
+      console.log(`  admin token generated — read it from ${config.dataDir}/admin-token.txt (never printed)`);
     } else if (process.env.ADMIN_TOKEN) {
       console.log('  admin: /admin (token from ADMIN_TOKEN env)');
     } else {

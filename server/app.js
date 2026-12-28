@@ -5,6 +5,7 @@ import { config } from './config.js';
 import { seedProviders } from './providers.js';
 import { seedDemoCatalog } from './catalog.js';
 import { ApiError } from './util.js';
+import { TmdbError } from './tmdb.js';
 import { api } from './routes/api.js';
 import { adminApi } from './routes/admin.js';
 
@@ -26,7 +27,7 @@ const CSP = [
 ].join('; ');
 
 export function createApp({ seed = true } = {}) {
-  seedProviders();
+  if (seed) seedProviders();
   if (seed && config.seedDemo) seedDemoCatalog();
 
   const app = express();
@@ -86,6 +87,10 @@ export function createApp({ seed = true } = {}) {
     }
     if (err?.type === 'entity.too.large') {
       return res.status(413).json({ error: { code: 'too_large', message: 'Request body is too large.' } });
+    }
+    if (err instanceof TmdbError) {
+      const status = err.status >= 400 && err.status < 600 ? err.status : 502;
+      return res.status(status).json({ error: { code: 'tmdb_error', message: err.message || 'TMDB request failed.' } });
     }
     if (err?.status === 404) {
       return res.status(404).json({ error: { code: 'not_found', message: 'Not found.' } });

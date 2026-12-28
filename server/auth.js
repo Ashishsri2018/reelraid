@@ -3,7 +3,11 @@ import { config } from './config.js';
 import { ApiError, safeEqual } from './util.js';
 
 const CID_COOKIE = 'rr_cid';
-const CID_PATTERN = /^[a-f0-9-]{16,64}$/;
+// Server-issued ids are UUIDs; the cookie value is `${uuid}.${hmac}` so a client
+// cannot squat or forge another client's identity (L8). Legacy bare UUIDs are
+// accepted once and upgraded on the next response.
+const CID_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CID_PATTERN = /^[0-9a-f-]{16,64}$/; // legacy accept shape (kept for upgrade path)
 const ALLOWED_UPSTREAM_HEADERS = new Map([
   ['referer', 'Referer'],
   ['user-agent', 'User-Agent'],
@@ -30,6 +34,26 @@ function b64url(buf) {
 
 function hmac(data) {
   return crypto.createHmac('sha256', config.secret).update(data).digest('base64url');
+}
+
+function signCid(cid) {
+  return `${cid}.${hmac(`rr_cid:${cid}`)}`;
+}
+
+function verifySignedCid(raw) {
+  if (typeof raw !== 'string') return null;
+  const dot = raw.lastIndexOf('.');
+  if (dot <= 0) return null;
+  const cid = raw.slice(0, dot);
+  const sig = raw.slice(dot + 1);
+  if (!CID_UUID_RE.test(cid)) return null;
+  return safeEqual(sig, hmac(`rr_cid:${cid}`)) ? cid : null;
+}
+
+function isHttpsRequest(req) {
+  if (req.secure) return true;
+  const proto = req.headers?.['x-forwarded-proto'];
+  return typeof proto === 'string' && proto.split(',')[0].trim().toLowerCase() === 'https';
 }
 
 /**
@@ -84,12 +108,20 @@ export function parseCookies(req) {
 /** Anonymous client identity for watchlist/progress — a long-lived random cookie, nothing else. */
 export function clientId(req, res, next) {
   const cookies = parseCookies(req);
-  let cid = cookies[CID_COOKIE];
-  if (!cid || !CID_PATTERN.test(cid)) {
-    cid = crypto.randomUUID();
+  const raw = cookies[CID_COOKIE];
+  let cid = verifySignedCid(raw);
+  let needsSet = !cid;
+  if (!cid && raw && CID_UUID_RE.test(String(raw).trim())) {
+    // Legacy unsigned UUID: accept once, then upgrade to the signed form.
+    cid = String(raw).trim();
+    needsSet = true;
+  }
+  if (!cid) cid = crypto.randomUUID();
+  if (needsSet || !raw || !raw.startsWith(`${cid}.`)) {
+    const secure = isHttpsRequest(req) ? '; Secure' : '';
     res.append(
       'Set-Cookie',
-      `${CID_COOKIE}=${cid}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax`,
+      `${CID_COOKIE}=${signCid(cid)}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax${secure}`,
     );
   }
   req.clientId = cid;

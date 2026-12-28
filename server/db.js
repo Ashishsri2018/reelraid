@@ -168,7 +168,12 @@ export function run(sql, ...params) {
   return db.prepare(sql).run(...params);
 }
 
+/** Synchronous-only transaction helper. fn must NOT be async or nested (L16b):
+ *  an async fn would COMMIT immediately; a nested call would roll back the outer tx. */
+let inTransaction = false;
 export function transaction(fn) {
+  if (inTransaction) throw new Error('transaction() must not be nested');
+  inTransaction = true;
   db.exec('BEGIN IMMEDIATE');
   try {
     const result = fn();
@@ -177,6 +182,8 @@ export function transaction(fn) {
   } catch (err) {
     db.exec('ROLLBACK');
     throw err;
+  } finally {
+    inTransaction = false;
   }
 }
 
