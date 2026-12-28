@@ -283,7 +283,8 @@ p {
 }
 
 .badge-accent {
-  background: var(--accent);
+  /* Darker than --accent so white 11px text passes WCAG AA (4.5:1) — PageSpeed a11y. */
+  background: #cc3a1f;
   border-color: transparent;
   color: #fff;
 }
@@ -776,6 +777,9 @@ textarea.input {
 }
 
 .page-loading {
+  /* Same reserved box as .boot-loading/.view so swapping the spinner for
+     real content does not shift <main> (CLS). */
+  min-height: calc(100vh - var(--topbar-h) - 140px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -787,7 +791,10 @@ textarea.input {
 
 .boot-loading,
 .boot-error {
-  min-height: 100vh;
+  /* Reserve the full initial viewport so replacing the boot spinner with the
+     shell does not shift <main> (CLS). The shell's own header/footer then
+     occupy this same box; .view keeps its min-height below the topbar. */
+  min-height: calc(100vh - var(--topbar-h) - 140px);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1010,6 +1017,8 @@ textarea.input {
 }
 
 .view {
+  /* Reserve shell + footer height up front so the footer does not jump when
+     home content arrives (CLS). Content taller than this still grows naturally. */
   min-height: calc(100vh - var(--topbar-h) - 140px);
   outline: none;
 }
@@ -1059,6 +1068,18 @@ textarea.input {
 .bb-slide.is-active .bb-img {
   transform: scale(1.0);
   transition: transform 9s linear;
+}
+
+/* Reserve hero height while /api/home is in flight (CLS): the skeleton
+   occupies exactly the billboard box, then swaps for the real carousel. */
+.billboard-skeleton {
+  height: clamp(440px, 74vh, 720px);
+  background: #05070b;
+}
+
+.home-loading .page-loading {
+  min-height: 0;
+  padding-top: 24px;
 }
 
 .billboard.is-offscreen .bb-img {
@@ -3587,11 +3608,16 @@ a.report-title:hover {
     font-size: 19px;
   }
   .search-form {
-    width: 42px;
+    width: 48px;
+    height: 48px;
+  }
+  .footer {
+    min-height: 107px;
   }
   .search-input {
     padding: 0 40px 0 0;
-    width: 40px;
+    width: 48px;
+    height: 48px;
     background: transparent;
     border-color: transparent;
     transition:
@@ -3602,10 +3628,10 @@ a.report-title:hover {
     position: absolute;
     left: var(--pad);
     right: var(--pad);
-    top: 9px;
+    top: 5px;
     z-index: 10;
     width: auto;
-    height: 40px;
+    height: 48px;
     background: #0b0e15;
   }
   .search-form:focus-within .search-input {
@@ -3613,6 +3639,12 @@ a.report-title:hover {
     padding: 0 42px 0 16px;
     background: var(--surface-2);
     border-color: var(--accent-soft);
+  }
+  .search-submit {
+    width: 40px;
+    height: 40px;
+    top: 4px;
+    right: 4px;
   }
   .topbar-tools {
     gap: 4px;

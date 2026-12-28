@@ -315,11 +315,10 @@ function buildBillboard(slides) {
             {
               class: 'btn btn-ghost btn-lg',
               href: titleHref(item),
-              'data-link': '',
               'aria-label': `More info about ${item.title}`,
             },
             icon('info', 20),
-            'More info',
+            `More info about ${item.title}`,
           ),
         ),
       ),
@@ -440,7 +439,7 @@ export function homeView(el, ctx) {
   let stremioHomePrefsHandler = null;
   let stremioSig = '';
   ctx.setSearchInput('');
-  mountKids(el, loadingEl('Loading home…'));
+  mountKids(el, h('div', { class: 'home-loading' }, h('div', { class: 'billboard billboard-skeleton', 'aria-hidden': 'true' }), loadingEl('Loading home…')));
 
   (async () => {
     let home;

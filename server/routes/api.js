@@ -132,7 +132,8 @@ api.get('/art/:kind/:file', (req, res) => {
   const svg = kind === 'poster' ? posterSvg(meta) : backdropSvg(meta);
   res.set({
     'Content-Type': 'image/svg+xml; charset=utf-8',
-    'Cache-Control': 'public, max-age=86400',
+    // Generated art is content-addressed by title id; a week is safe (PageSpeed cache-insight).
+    'Cache-Control': 'public, max-age=604800',
   });
   res.send(svg);
 });

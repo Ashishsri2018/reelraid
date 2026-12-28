@@ -9,6 +9,7 @@ import { ApiError } from './util.js';
 import { TmdbError } from './tmdb.js';
 import { api } from './routes/api.js';
 import { adminApi } from './routes/admin.js';
+import { criticalCssFrom, stampCriticalCss, CRITICAL_CSS_PLACEHOLDER } from '../scripts/critical-css.mjs';
 
 const CSP = [
   "default-src 'self'",
@@ -26,6 +27,58 @@ const CSP = [
   "form-action 'self'",
   "frame-ancestors 'self'",
 ].join('; ');
+
+/** Built assets (dist/public) win when present; PUBLIC_DIR forces a choice. */
+export function resolvePublicDir(root = config.root) {
+  const forced = (process.env.PUBLIC_DIR || '').trim();
+  if (forced) return path.resolve(root, forced);
+  const dist = path.join(root, 'dist', 'public');
+  if (fs.existsSync(path.join(dist, 'index.html')) && fs.existsSync(path.join(dist, 'css', 'app.css'))) {
+    return dist;
+  }
+  return path.join(root, 'public');
+}
+
+// Dev shell cache: template + critical CSS, invalidated by css mtime.
+let shellCache = null;
+function loadShellTemplate(publicDir) {
+  const templatePath = path.join(publicDir, 'index.html');
+  const cssPath = path.join(publicDir, 'css', 'app.css');
+  let templateMtime = 0;
+  let cssMtime = 0;
+  try {
+    templateMtime = fs.statSync(templatePath).mtimeMs;
+  } catch {
+    /* missing template surfaces as a 500 below */
+  }
+  try {
+    cssMtime = fs.statSync(cssPath).mtimeMs;
+  } catch {
+    /* missing css likewise */
+  }
+  if (shellCache && shellCache.dir === publicDir && shellCache.templateMtime === templateMtime && shellCache.cssMtime === cssMtime) {
+    return shellCache.html;
+  }
+  const template = fs.readFileSync(templatePath, 'utf8');
+  let html = template;
+  if (template.includes(CRITICAL_CSS_PLACEHOLDER)) {
+    html = stampCriticalCss(template, criticalCssFrom(fs.readFileSync(cssPath, 'utf8')).trimEnd());
+  }
+  shellCache = { dir: publicDir, templateMtime, cssMtime, html };
+  return html;
+}
+
+/** Serves index.html; dev templates get their inline critical CSS generated. */
+function serveSpaShell(req, res, publicDir) {
+  try {
+    const html = loadShellTemplate(publicDir);
+    res.type('text/html; charset=utf-8');
+    return res.end(req.method === 'HEAD' ? undefined : html);
+  } catch (err) {
+    console.error('[spa] failed to serve shell:', err?.stack || err);
+    return res.status(500).type('text/plain; charset=utf-8').send('Failed to load the app shell.');
+  }
+}
 
 export function createApp({ seed = true } = {}) {
   if (seed) seedProviders();
@@ -92,7 +145,14 @@ export function createApp({ seed = true } = {}) {
 
   app.use('/api', (_req, _res, next) => next(new ApiError(404, 'not_found', 'API route not found.')));
 
-  const publicDir = path.join(config.root, 'public');
+  /* Public dir: built (minified) assets win when present — `npm run build`
+   * writes dist/public; otherwise readable sources serve. PUBLIC_DIR forces
+   * a choice (tests pin it to `public` so a stale local build never leaks
+   * into the suite). The SPA shell's inline critical CSS is generated from
+   * css/app.css on every request in dev (mtime-cached), pre-stamped at
+   * build time in dist — either way app.css is the only CSS source. */
+  const publicDir = resolvePublicDir();
+
   // Versioned text assets get the gzip + long-cache treatment; everything
   // else (index.html shell, favicon) keeps the default express.static
   // behavior (etag, no-cache shell via the fallback below).
@@ -103,7 +163,20 @@ export function createApp({ seed = true } = {}) {
     if (!file.startsWith(`${publicDir}/`) || !fs.existsSync(file)) return next();
     return serveStaticFile(req, res, file, { immutable: true });
   });
-  app.use(express.static(publicDir, { index: 'index.html', etag: true }));
+  app.use(
+    express.static(publicDir, {
+      index: false,
+      etag: true,
+      setHeaders(res, filePath) {
+        // Static images (favicon) are stable per deploy: cache a week.
+        // The HTML shell is served by the fallback below (generated inline
+        // critical CSS in dev; pre-stamped file in dist builds).
+        if (/\.(svg|png|jpg|jpeg|gif|webp|ico)$/i.test(filePath)) {
+          res.set('Cache-Control', 'public, max-age=604800');
+        }
+      },
+    }),
+  );
 
   // SPA fallback: anything that is not an API call or a real file serves index.html.
   app.use((req, res, next) => {
@@ -111,7 +184,7 @@ export function createApp({ seed = true } = {}) {
     if (req.path.startsWith('/api/') || req.path === '/api') return next();
     if (path.extname(req.path)) return next();
     res.set('Cache-Control', 'no-cache');
-    res.sendFile(path.join(publicDir, 'index.html'));
+    serveSpaShell(req, res, publicDir);
   });
 
   app.use((req, res) => {

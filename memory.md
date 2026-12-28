@@ -202,3 +202,13 @@ Running log of changes shipped each session.
 ### Decisions / open follow-ups
 
 - Accepted residuals (documented in `bugs.md`): legacy bare-UUID `rr_cid` migration (L8), 32-bit provider-id hashes (L32, case-preserving now), legacy `res.text()` fallback (L40), search/resolve rate-limit-only mitigation without eviction (M1).
+
+## 2026-12-28 — PageSpeed mobile fixes + build-time minification (branch `pagespeed-mobile`, not yet shipped)
+
+### What changed
+
+- **Critical CSS generated, single source**: `public/css/app.css` is the only CSS source. `scripts/critical-css.mjs` slices everything before the pages marker; `server/app.js` stamps it into the `<style><!-- INLINE_CRITICAL_CSS --></style>` placeholder at request time in dev (mtime-cached), `scripts/build-assets.mjs` stamps it (minified) into `dist/public/index.html` at build. Template shrank 23 KB → 1.6 KB.
+- **Build-time minification**: `npm run build` (esbuild devDependency, file-for-file, no bundling) writes gitignored `dist/public/`; JS −41–55% raw, CSS −25%. Server prefers `dist/public/` (`resolvePublicDir`, `PUBLIC_DIR` override; tests pin `public`). Docker builds assets in stage 1, ships only `dist/` + server (no esbuild in runtime). Vercel unaffected (no build configured; platform Brotli/gzip still applies).
+- **PageSpeed mobile fixes** (local LH 13.9.1, before → after incl. pagespeed batch): Performance 55→78, Accessibility 93→97, Best Practices 100, SEO 91→100. FCP 1.5s→0.7s, TBT 140ms→30ms, CLS 1.0→0.108 (boot/page-loading reserve + billboard skeleton + footer reserve), render-blocking CSS deferred via preload + `defer-css.js` (external, CSP-safe), LCP hero preloaded + `fetchpriority=high` (discovery fixed; render delay remains — hero paints after `/api/home`, ~4.6s locally), badge contrast `#cc3a1f` (5.0:1), 48px mobile search target, descriptive billboard link text, art/favicon `max-age=604800`.
+- **Tests**: `tests/build-assets.test.mjs` (placeholder contract, build output minified+parseable, dir resolution); suite 129/129.
+- **Uncommitted** per instruction ("stop here… dont ship it yet") — branch `pagespeed-mobile` holds the batch.

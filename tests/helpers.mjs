@@ -38,6 +38,8 @@ export async function startTestServer(overrides = {}) {
     SECRET: 'test-secret',
     SEED_DEMO: 'true',
     PROXY_ALLOW_HOSTS: '',
+    // Tests always exercise readable sources, never a stale local dist build.
+    PUBLIC_DIR: 'public',
     REELRAID_ALLOW_PRIVATE_FETCH: '1',
     ...overrides,
   };

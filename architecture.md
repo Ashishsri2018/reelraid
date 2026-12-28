@@ -2,7 +2,7 @@
 
 ## Overview
 
-Reelraid is a single Node process serving a static, no-build SPA and a JSON API. SQLite (`node:sqlite`) stores the catalog, providers, watchlist, progress, reports and caches. The client plays direct streams from providers through a signed same-origin proxy, or embeds third-party players in iframes. Header-free sources also expose a `directUrl`; the player only loads it after the viewer chooses **Play direct**, remembers that choice per tab, and retries the same source through its signed proxy if direct playback fails.
+Reelraid is a single Node process serving a static SPA and a JSON API. Development serves readable `public/` with no build step; `npm run build` (`scripts/build-assets.mjs`, esbuild file-for-file minification) writes `dist/public/`, which the server prefers when present. SQLite (`node:sqlite`) stores the catalog, providers, watchlist, progress, reports and caches. The client plays direct streams from providers through a signed same-origin proxy, or embeds third-party players in iframes. Header-free sources also expose a `directUrl`; the player only loads it after the viewer chooses **Play direct**, remembers that choice per tab, and retries the same source through its signed proxy if direct playback fails.
 
 ## Server
 
