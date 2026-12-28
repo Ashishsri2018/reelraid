@@ -619,9 +619,13 @@ export async function resolveSources(row, { season = null, episode = null } = {}
       quality: 'Auto',
       language: p.language || '',
       subtitleLanguages: p.subtitleLanguages || [],
-      url: `/api/proxy?t=${signProxyToken(url, p.headers)}`,
-      // Direct links are only safe when the stream needs no proxy-injected headers.
-      ...(Object.keys(p.headers || {}).length === 0 ? { directUrl: url } : {}),
+      // Gate on the SANITIZED header set actually embedded in the token (F1):
+      // legacy/hand-edited rows with only disallowed/blank headers need no proxy headers.
+      url: (() => {
+        const safeHeaders = sanitizeUpstreamHeaders(p.headers);
+        return `/api/proxy?t=${signProxyToken(url, safeHeaders)}`;
+      })(),
+      ...(Object.keys(sanitizeUpstreamHeaders(p.headers)).length === 0 ? { directUrl: url } : {}),
       verified: 'checked',
     });
   }

@@ -1,5 +1,8 @@
 # Feasibility: Client-Side Scraper Plugins + Avoiding the Media Proxy
 
+> **Superseded in part by `e3b3f96`:** approval-gated direct playback (not direct-first) has shipped — header-free sources carry `directUrl`, the player prompts **Play direct** / **Use proxy** (per-tab `sessionStorage` choice), and retries the same source once through the signed proxy on failure. The plugin runtime remains unbuilt. Line references below were accurate at `4ad0ff2` and now drift; treat them as historical.
+> **Licensing caution:** the "Nuvio/Vega MIT" notes in §3/§7 are **unverified in-workspace** (no component LICENSE file was found under those fleets) — do not bundle their code until each component's license is confirmed. Note §6's worker design also needs a TMDB-key story: the POC providers embed a hard-coded TMDB key, which must never ship bundled to visitors.
+
 - **Date:** 2026-12-28
 - **Status:** Feasibility only. No Reelraid code was changed for this report.
   A proof-of-concept was executed in headless Chrome against the live site

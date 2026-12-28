@@ -8,7 +8,7 @@ Reelraid — self-hosted movie/series streaming site. Node 22.5+ ESM, Express 5,
 - `npm start` — `node --no-warnings server/index.js`
 - `npm run dev` — same with `--watch`
 - `npm run seed` — seed providers + demo catalog without starting the server
-- `npm test` — all 9 suites (`node --test tests/*.test.mjs`, ~15 s)
+- `npm test` — all 10 suites (`node --test tests/*.test.mjs`, ~15 s)
 - Single suite: `node --no-warnings --test tests/proxy.test.mjs`
 - Single test: `node --no-warnings --test --test-name-pattern='pattern' tests/proxy.test.mjs`
 - `--no-warnings` hides Node's `node:sqlite` experimental warning.

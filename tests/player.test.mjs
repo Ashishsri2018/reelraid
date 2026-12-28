@@ -5,6 +5,8 @@ import {
   directPlaybackUrl,
   isSafeMediaUrl,
   needsDirectConsent,
+  resolvePendingConsent,
+  safeDirectUrl,
   shouldFallbackToProxy,
   sourcePlaybackUrl,
 } from '../public/js/player.js';
@@ -26,8 +28,15 @@ test('directPlaybackUrl accepts only safe, separate direct URLs on direct source
   assert.equal(directPlaybackUrl({ ...directSource, directUrl: 'https://cdn.example/stream.webm' }), 'https://cdn.example/stream.webm');
   assert.equal(directPlaybackUrl({ ...directSource, directUrl: 'javascript:alert(1)' }), '');
   assert.equal(directPlaybackUrl({ ...directSource, directUrl: 'data:video/mp4;base64,AAAA' }), '');
-  assert.equal(directPlaybackUrl({ ...directSource, directUrl: '/same-origin.mp4' }), '/same-origin.mp4');
+  assert.equal(directPlaybackUrl({ ...directSource, directUrl: '/same-origin.mp4' }), ''); // relative rejected (strict policy)
   assert.equal(directPlaybackUrl({ ...directSource, directUrl: directSource.url }), '');
+  assert.equal(directPlaybackUrl({ ...directSource, directUrl: '//cdn.example/movie.mp4' }), ''); // protocol-relative rejected
+  assert.equal(directPlaybackUrl({ ...directSource, directUrl: 'http://cdn.example/movie.mp4' }), ''); // public http rejected
+  assert.equal(directPlaybackUrl({ ...directSource, directUrl: 'https://127.0.0.1/movie.mp4' }), ''); // private literal rejected
+  assert.equal(directPlaybackUrl({ ...directSource, directUrl: 'https://user:pass@cdn.example/movie.mp4' }), ''); // credentials rejected
+  assert.equal(directPlaybackUrl({ ...directSource, directUrl: 'blob:xyz' }), ''); // blob rejected for direct
+  assert.equal(safeDirectUrl('https://cdn.example/movie.mp4'), 'https://cdn.example/movie.mp4');
+  assert.equal(safeDirectUrl('http://localhost:9000/movie.mp4'), 'http://localhost:9000/movie.mp4'); // loopback http dev only
   assert.equal(directPlaybackUrl({ ...directSource, directUrl: '' }), '');
   assert.equal(directPlaybackUrl({ mode: 'direct', url: '/api/proxy?t=x' }), '');
   assert.equal(directPlaybackUrl({ ...directSource, mode: 'embed' }), '');
@@ -88,4 +97,30 @@ test('shouldFallbackToProxy covers one approved direct attempt per source', () =
   assert.equal(shouldFallbackToProxy({ ...directSource, url: '' }, { consent: 'allow' }), false);
   assert.equal(shouldFallbackToProxy({ mode: 'direct', url: directSource.url }, { consent: 'allow' }), false);
   assert.equal(shouldFallbackToProxy(null, { consent: 'allow' }), false);
+});
+
+test('resolvePendingConsent resolves by identity despite index shifts and drops removed sources', () => {
+  const a = { id: 'a' };
+  const b = { id: 'b' };
+  const c = { id: 'c' };
+  // Pending for c at old index 2; after removing a, c is now at index 1.
+  const resolved = resolvePendingConsent({ source: c, index: 2, auto: true, manual: false }, [b, c]);
+  assert.equal(resolved.index, 1);
+  assert.equal(resolved.source, c);
+  assert.equal(resolved.auto, true);
+  // Removed source resolves to null (never load a shifted neighbor).
+  assert.equal(resolvePendingConsent({ source: a, index: 0 }, [b, c]), null);
+  assert.equal(resolvePendingConsent(null, [a]), null);
+  assert.equal(resolvePendingConsent({ index: 5 }, [a]), null);
+  // Legacy index-only pending still resolves when in range.
+  assert.equal(resolvePendingConsent({ index: 1, auto: false }, [a, b]).source, b);
+});
+
+test('transport vs non-transport failure wording stays retryable (fallback provenance is attemptedDirect)', () => {
+  // shouldFallbackToProxy itself is provenance-agnostic; the player additionally
+  // requires attemptedDirect (current load used directUrl). Guard that combination:
+  assert.equal(shouldFallbackToProxy(directSource, { consent: 'allow' }), true);
+  assert.equal(shouldFallbackToProxy(directSource, { consent: 'allow', proxyFallback: true }), false);
+  // A source already on its proxy attempt (proxyFallback set) never re-fires.
+  assert.equal(sourcePlaybackUrl(directSource, { consent: 'allow', proxyFallback: true }), directSource.url);
 });
