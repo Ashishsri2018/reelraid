@@ -618,3 +618,20 @@ Running log of changes shipped each session.
 - **Fix** — `public/index.html` now loads `/js/app.js?v=20261229-2`, and every relative `import`/dynamic `import()` across `public/js/*.js` carries the same `?v=20261229-2` query, so a normal reload fetches fresh URLs for the entire module graph (including lazy Settings/Admin/Player modules) and bypasses old cached copies. Server still serves files ignoring the query; future module releases should bump the shared query (documented in README/architecture/known-issues).
 - **Regression test** — `tests/build-assets.test.mjs` asserts the versioned entry script, that every relative import is versioned, and that lazy `settings.js`/`admin.js`/`player.js` imports are present.
 - **Verification** — `npm test` 239/239 pass, `npm run build` rebuilt `dist/public/` with versioned imports, Playwright against the built server confirmed the Settings addon row renders working Refresh + Edit URL… buttons.
+
+## 2026-12-29 — Per-addon reload on the watch page + release query 20261229-3
+
+### What changed
+
+- **Watch Stremio cards (`public/js/views.js`, `public/css/app.css`)** — each enabled source addon's card under `/watch` now renders a reload icon button (`.source-addon-reload`, refresh icon, spinning `.is-busy` while pending) beside its favorite star in `.source-addon-actions`.
+  - Clicking reload aborts that addon's in-flight batch (`'stremio-reload'`), creates a new pending status entry, and calls `startStremioAddon(plan, addon, { reload: true })` with the shared seen-URL set minus that provider's own previous links so returning streams are not deduped away.
+  - `applyStremioReloadSources()` reconciles a successful reload: existing links (same id/url/resolvedFrom key) are updated in place, stale links are removed from `sources`, `stremioSeenUrls` and the player (`removeSources`), new links append (`addSources`), and an empty success removes the addon's old links, destroys the player when nothing remains and shows the empty stage. A failed/timed-out/cancelled reload leaves the previous links intact and only changes the card status.
+  - Stale completions are dropped by status-entry identity (`stremioStatus.get(key) !== entry`). Clicks while the tab is hidden queue in `deferredStremioReloads` and run when visible. `syncStremioPlan()` prunes queued reloads for removed/disabled addons, and cleanup clears them.
+- **Release query bump** — entry script and every relative import/dynamic import now use `?v=20261229-3` across `public/index.html` and `public/js/*.js`; README/architecture/known-issues references updated from `20261229-2`.
+- **Tests/docs** — `tests/views.test.mjs` adds static invariants for the reload button, abort/refetch, entry identity check, source/seen-set/player reconciliation, empty-stage teardown and hidden-tab queue; `tests/stremio.test.mjs` deadline test targets `startStremioAddon`. README, architecture and known-issues document the reload behavior and semantics.
+
+### Verification
+
+- `npm test` **240/240 pass** (was 239; new reload static test).
+- `npm run build` wrote 13 files to `dist/public/` (inlined CSS 59.7 KB); built shell/JS carry `?v=20261229-3`.
+- Playwright smoke against the built server (`/tmp/opencode/check-reload.mjs`, mocked addon/proxy): initial A+B → reload pending (`is-pending`, `aria-busy="true"`, `.is-busy`) → B+C (A removed, B/C re-prepared) → empty (both imdb/tmdb prefix attempts empty; card `is-empty`/`No playable links`, player torn down, `No playable sources found` stage) → retry D (player rebuilt, `1 playable link`) → HTTP 500 reload (card `is-error`, previous D link/menu kept). Zero page errors.

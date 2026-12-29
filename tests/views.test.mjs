@@ -177,6 +177,43 @@ test('watch episode strip renders thumbnail cards and progress writes refresh Co
   assert.match(watch, /await waitForProgressWrites\(\);[\s\S]{0,180}api\.title\(/);
 });
 
+test('watch Stremio cards expose a per-addon reload control that refetches and reconciles sources', () => {
+  const watch = views.slice(
+    views.indexOf('export function watchView'),
+    views.indexOf('/* ----------------------------------- list'),
+  );
+  assert.match(watch, /source-addon-actions/);
+  assert.match(watch, /source-addon-reload/);
+  assert.match(watch, /icon\('refresh', 16\)/);
+  assert.match(watch, /'aria-label': `Reload sources from \$\{addonName\}`/);
+  assert.match(watch, /'aria-busy': reloading \? 'true' : 'false'/);
+  assert.match(watch, /reloadBtn\.addEventListener\('click',[\s\S]{0,140}reloadStremioAddon\(entry\.addon\.url\)/);
+
+  assert.match(watch, /function reloadStremioAddon\(key\)/);
+  assert.match(watch, /const addon = stremioPlan\.addons\.find\(\(a\) => a\.url === key\)/);
+  assert.match(watch, /startStremioAddon\(stremioPlan, addon, \{ reload: true \}\)/);
+  assert.match(watch, /function startStremioAddon\(plan, addon, \{ reload = false \} = \{\}\)/);
+  assert.match(watch, /previous\.controller\.abort\('stremio-reload'\)/);
+  assert.match(watch, /stremioStatus\.get\(key\) !== entry/);
+  assert.match(watch, /stremioSeenUrlsExcludingProvider\(pid\)/);
+  assert.match(watch, /if \(res\.ok\) \{[\s\S]{0,180}reload\s*\?\s*applyStremioReloadSources\(pid, res\.sources\)\s*:\s*applyStremioSources\(res\.sources\)/);
+  const applyStart = watch.indexOf('function applyStremioReloadSources(pid, fresh)');
+  assert.ok(applyStart >= 0, 'applyStremioReloadSources exists');
+  const applyBlock = watch.slice(applyStart, watch.indexOf('function startStremioAddon', applyStart));
+  assert.match(applyBlock, /const stale = oldSources\.filter\(\(src\) => !kept\.has\(src\)\)/);
+  assert.match(applyBlock, /sources\.splice\(i, 1\)/);
+  assert.match(applyBlock, /stremioSeenUrls\.delete\(key\)/);
+  assert.match(applyBlock, /player\.removeSources\(\(src\) => staleSet\.has\(src\)\)/);
+  assert.match(applyBlock, /player\.addSources\(added, restoreAdded \? \{ preferredId: restoreAdded\.id \} : undefined\)/);
+  assert.match(applyBlock, /else \{[\s\S]{0,160}player\.destroy\(\)[\s\S]{0,240}showEmptyStage\(\)/);
+  assert.match(watch, /deferredStremioReloads/);
+  assert.match(watch, /deferredStremioReloads\.clear\(\)/);
+
+  const css = fs.readFileSync(new URL('../public/css/app.css', import.meta.url), 'utf8');
+  assert.match(css, /\.source-addon-actions\s*\{[^}]*grid-column:\s*3[^}]*display:\s*inline-flex/);
+  assert.match(css, /\.source-addon-reload\.is-busy svg\s*\{[^}]*animation:\s*spin/);
+});
+
 test('home Stremio rows expose genre/search controls and Load more pagination', () => {
   assert.match(views, /row-stremio-controls/);
   assert.match(views, /row-stremio-search/);

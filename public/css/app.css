@@ -4473,11 +4473,33 @@ a.report-title:hover {
   overflow-wrap: anywhere;
 }
 
-.source-addon-fav {
+.source-addon-actions {
   grid-column: 3;
   grid-row: 1 / span 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.source-addon-fav,
+.source-addon-reload {
   width: 34px;
   height: 34px;
+}
+
+.source-addon-reload:hover {
+  color: var(--accent-soft);
+  border-color: rgba(255, 91, 58, 0.5);
+  background: rgba(255, 91, 58, 0.1);
+}
+
+.source-addon-reload.is-busy {
+  color: var(--accent-soft);
+  border-color: rgba(255, 91, 58, 0.45);
+}
+
+.source-addon-reload.is-busy svg {
+  animation: spin 0.75s linear infinite;
 }
 
 .source-addon-row {
