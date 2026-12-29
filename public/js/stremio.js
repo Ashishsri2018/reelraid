@@ -14,9 +14,11 @@ export const STREMIO_MAX_STREAMS_PER_ADDON = 100;
 export const STREMIO_MAX_STREAM_SCAN = 300;
 export const STREMIO_MAX_CATALOG_ITEMS = 20;
 export const STREMIO_CATALOG_FETCH_CONCURRENCY = 6;
-export const STREMIO_STREAM_BODY_LIMIT = 2 * 1024 * 1024;
-export const STREMIO_CATALOG_BODY_LIMIT = 2 * 1024 * 1024;
-export const STREMIO_MANIFEST_BODY_LIMIT = 512 * 1024;
+// Addon response caps: generous enough for large aggregator addons (hundreds of
+// streams or big catalogs) while still bounding browser memory use.
+export const STREMIO_STREAM_BODY_LIMIT = 8 * 1024 * 1024;
+export const STREMIO_CATALOG_BODY_LIMIT = 8 * 1024 * 1024;
+export const STREMIO_MANIFEST_BODY_LIMIT = 1 * 1024 * 1024;
 export const STREMIO_CATALOG_TIMEOUT_MS = 15000;
 export const STREMIO_MANIFEST_TIMEOUT_MS = 15000;
 export const STREMIO_ENRICH_BATCH_SIZE = 20;

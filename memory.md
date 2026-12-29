@@ -468,3 +468,9 @@ Running log of changes shipped each session.
 
 - Header-bearing HLS/DASH manifest-only fetches the manifest with provider headers server-side, but browser segment requests carry no provider headers; providers requiring headers on segments fall back to full proxy at playback time.
 - No push/deploy.
+
+## 2026-12-29 — Larger Stremio addon response caps
+
+- **Addon responses** — raised browser-side caps in `public/js/stremio.js` from 512 KiB manifest / 2 MiB catalog+stream to **1 MiB manifest / 8 MiB catalog+stream** so large aggregator addons do not fail with `too_large`; still bounded to protect browser memory. Link-preparation request batching (96 KiB under the server's 128 KB JSON cap) is unrelated and unchanged.
+- **Tests/docs** — `tests/stremio.test.mjs` asserts the new default caps and parses a >2 MiB stream response; README/architecture updated.
+- **Verification** — `npm test`: 184/184 pass.

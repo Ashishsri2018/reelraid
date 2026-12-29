@@ -2,14 +2,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {
+  STREMIO_CATALOG_BODY_LIMIT,
   STREMIO_CATALOG_FETCH_CONCURRENCY,
   STREMIO_ENRICH_BATCH_SIZE,
   STREMIO_ENRICH_BODY_LIMIT,
   STREMIO_ENRICH_CONCURRENCY,
+  STREMIO_MANIFEST_BODY_LIMIT,
   STREMIO_MAX_ADDONS,
   STREMIO_MAX_CATALOG_ITEMS,
   STREMIO_MAX_STREAM_SCAN,
   STREMIO_MAX_STREAMS_PER_ADDON,
+  STREMIO_STREAM_BODY_LIMIT,
   STREMIO_TIMEOUT_DEFAULT,
   STREMIO_TIMEOUT_MAX,
   STREMIO_TIMEOUT_MIN,
@@ -761,6 +764,21 @@ test('readJsonCapped rejects oversized bodies from headers and streaming chunks'
 
   const small = await readJsonCapped(jsonResponse({ ok: true }), 100);
   assert.deepEqual(small, { ok: true });
+});
+
+test('default addon body caps cover large multi-megabyte responses', async () => {
+  assert.equal(STREMIO_MANIFEST_BODY_LIMIT, 1 * 1024 * 1024);
+  assert.equal(STREMIO_STREAM_BODY_LIMIT, 8 * 1024 * 1024);
+  assert.equal(STREMIO_CATALOG_BODY_LIMIT, 8 * 1024 * 1024);
+
+  // A stream response above the old 2 MiB cap still parses with the default limit.
+  const largeStream = { streams: [{ url: 'https://cdn.example/movie.mp4', title: 'x'.repeat(2.5 * 1024 * 1024) }] };
+  const parsed = await readJsonCapped(jsonResponse(largeStream));
+  assert.equal(parsed.streams.length, 1);
+  assert.equal(parsed.streams[0].url, 'https://cdn.example/movie.mp4');
+
+  // Request bodies for our own link-preparation endpoint stay below the 128 KB server cap.
+  assert.ok(STREMIO_ENRICH_BODY_LIMIT < 128 * 1024);
 });
 
 test('fetchStreamsFromAddon fetches in the browser, converts streams and never throws', async () => {
