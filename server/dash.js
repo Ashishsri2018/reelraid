@@ -389,11 +389,11 @@ export function rewriteDashManifest(text, tokens, manifestUrl, signRef) {
     if (!currentBaseAllowed()) return;
     const hasTemplate = templateIdentifiersIn(raw).length > 0;
     if (hasTemplate) {
-      // Templates are only meaningful as relative refs; absolute template URLs
-      // cannot be signed safely and are left untouched.
-      if (/^[a-z][a-z0-9+.-]*:/i.test(raw) || raw.startsWith('//')) return;
+      // Absolute/protocol-relative templates are resolved like relative ones so
+      // signRef's host policy decides: same-host/proxy-allowed refs are
+      // rewritten through the path proxy, rejected cross-host refs stay as-is.
       const base = currentBase();
-      if (templateIdentifiersIn(base).length) return;
+      if (!/^[a-z][a-z0-9+.-]*:/i.test(raw) && !raw.startsWith('//') && templateIdentifiersIn(base).length) return;
       const absTemplate = resolveAbs(raw, base);
       if (!absTemplate) return;
       const signed = signRef(absTemplate, { template: true, parentUrl: manifestUrl });

@@ -1289,6 +1289,52 @@ test('proxy preserves query strings in DASH template path requests', async () =>
   }
 });
 
+test('rewriteDash rewrites same-host absolute and protocol-relative templates', () => {
+  const mpd = [
+    "<?xml version='1.0' encoding='UTF-8'?>",
+    "<MPD type='static' mediaPresentationDuration='PT60S'>",
+    '<Period>',
+    "<AdaptationSet mimeType='video/mp4'>",
+    `<SegmentTemplate timescale='1' media='http://${PUBLIC_IP}/video/seg-$Number$.m4s' initialization='//${PUBLIC_IP}/video/init-$RepresentationID$.m4s'/>`,
+    "<Representation id='v1' bandwidth='1000000'/>",
+    '</AdaptationSet>',
+    '</Period>',
+    '</MPD>',
+  ].join('\n');
+  const out = rewriteDash(mpd, `http://${PUBLIC_IP}/manifest.mpd`, {}, {});
+  const mediaUrl = out.match(/media=['"]([^'"]+)['"]/)?.[1];
+  const initUrl = out.match(/initialization=['"]([^'"]+)['"]/)?.[1];
+  assert.ok(mediaUrl && initUrl, out);
+  assert.match(mediaUrl, /^\/api\/proxy\/p\/[^/]+\/video\/seg-\$Number\$\.m4s$/);
+  assert.match(initUrl, /^\/api\/proxy\/p\/[^/]+\/video\/init-\$RepresentationID\$\.m4s$/);
+
+  const tokenFor = (url) => verifyProxyToken(url.slice('/api/proxy/p/'.length).split('/')[0]);
+  const mediaPayload = tokenFor(mediaUrl);
+  assert.equal(mediaPayload.u, `http://${PUBLIC_IP}/video/seg-__rrp0__.m4s`);
+  assert.equal(
+    resolvePathProxyTarget(mediaPayload, '/video/seg-7.m4s'),
+    `http://${PUBLIC_IP}/video/seg-7.m4s`,
+  );
+  const initPayload = tokenFor(initUrl);
+  assert.equal(initPayload.u, `http://${PUBLIC_IP}/video/init-__rrp0__.m4s`);
+  assert.equal(
+    resolvePathProxyTarget(initPayload, '/video/init-v1.m4s'),
+    `http://${PUBLIC_IP}/video/init-v1.m4s`,
+  );
+
+  // Cross-host absolute templates follow the same host policy: untouched by
+  // default, proxied when the caller enables crossHost.
+  const foreign = mpd
+    .replaceAll(`http://${PUBLIC_IP}/video/`, 'https://cdn.example/video/')
+    .replaceAll(`//${PUBLIC_IP}/video/`, '//cdn.example/video/');
+  const blocked = rewriteDash(foreign, `http://${PUBLIC_IP}/manifest.mpd`, {}, {});
+  assert.match(blocked, /media='https:\/\/cdn\.example\/video\/seg-\$Number\$\.m4s'/);
+  assert.match(blocked, /initialization='\/\/cdn\.example\/video\/init-\$RepresentationID\$\.m4s'/);
+  const allowed = rewriteDash(foreign, `http://${PUBLIC_IP}/manifest.mpd`, {}, { crossHost: true });
+  assert.match(allowed, /media='\/api\/proxy\/p\/[^']*\/video\/seg-\$Number\$\.m4s'/);
+  assert.match(allowed, /initialization='\/api\/proxy\/p\/[^']*\/video\/init-\$RepresentationID\$\.m4s'/);
+});
+
 test('rewriteDash leaves cross-host refs untouched without crossHost', () => {
   const foreign = DASH_MPD.replace(`http://${PUBLIC_IP}/dash/`, 'https://cdn.example/dash/');
   const out = rewriteDash(foreign, `http://${PUBLIC_IP}/manifest.mpd`, {}, {});
