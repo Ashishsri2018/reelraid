@@ -949,7 +949,8 @@ async function postStremioBatches(bodies, { signal, fetchImpl, endpoint }) {
  * signed by `POST /api/stremio/proxy`; known pages are resolved there first. Sources are sent in
  * batches of at most 20, failed links are dropped, and surviving sources keep their id/order with
  * `resolvedFrom` pointing at the original stream URL. A server-provided `directUrl` is kept only
- * when it passes the same public HTTPS/loopback URL rules as addon URLs.
+ * when it passes the same public HTTPS/loopback URL rules as addon URLs; `manifestProxyUrl` is
+ * kept only for HLS/DASH when it is a distinct signed proxy URL.
  */
 export async function enrichStremioSources(
   sources,
@@ -1009,6 +1010,12 @@ export async function enrichStremioSources(
           continue;
         }
         const direct = parseAllowedUrl(item.directUrl);
+        const manifestProxy =
+          (item.kind === 'hls' || item.kind === 'dash') &&
+          isEnrichedProxyUrl(item.manifestProxyUrl) &&
+          item.manifestProxyUrl !== item.url
+            ? item.manifestProxyUrl
+            : '';
         const next = {
           ...src,
           url: item.url,
@@ -1018,6 +1025,8 @@ export async function enrichStremioSources(
         };
         if (direct) next.directUrl = direct.href;
         else delete next.directUrl;
+        if (manifestProxy) next.manifestProxyUrl = manifestProxy;
+        else delete next.manifestProxyUrl;
         enriched.push(next);
       }
     }

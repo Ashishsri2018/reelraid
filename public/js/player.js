@@ -399,15 +399,86 @@ export function needsDirectConsent(source, consent = '') {
 }
 
 /**
- * Picks the URL to load for a source. Direct playback is used only after explicit viewer
- * approval (`consent === 'allow'`) and only until that source falls back to the proxy.
+ * Returns a source's manifest-only proxy URL for HLS/DASH streams when it is a
+ * strictly shaped signed proxy URL distinct from the full-proxy `url`.
  */
-export function sourcePlaybackUrl(source, { consent = '', proxyFallback = false } = {}) {
-  if (!source || typeof source !== 'object') return '';
-  if (consent === 'allow' && !proxyFallback) {
-    const direct = directPlaybackUrl(source);
-    if (direct) return direct;
+export function manifestPlaybackUrl(source) {
+  if (!source || typeof source !== 'object' || source.mode === 'embed') return '';
+  if (source.kind !== 'hls' && source.kind !== 'dash') return '';
+  const raw = source.manifestProxyUrl;
+  if (typeof raw !== 'string' || raw.length > 8192) return '';
+  if (!/^\/api\/proxy\?t=[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(raw)) return '';
+  if (raw === source.url) return '';
+  return raw;
+}
+
+/**
+ * Picks the transport for a source:
+ * - `proxy` wins for denied consent or once full-proxy fallback was needed;
+ * - a valid directUrl requires `consent === 'allow'` (otherwise full proxy);
+ * - approved direct playback falls back to manifest-only (when available) then full proxy;
+ * - header-bearing HLS/DASH without a directUrl starts at manifest-only proxy.
+ * Returns '' for embeds/invalid sources.
+ */
+export function sourceTransport(
+  source,
+  { consent = '', manifestFallback = false, proxyFallback = false } = {},
+) {
+  if (!source || typeof source !== 'object' || source.mode === 'embed') return '';
+  const proxyUrl = typeof source.url === 'string' && source.url ? source.url : '';
+  if (consent === 'deny' || proxyFallback) return proxyUrl ? 'proxy' : '';
+  const direct = directPlaybackUrl(source);
+  if (direct) {
+    if (consent !== 'allow') return proxyUrl ? 'proxy' : '';
+    if (manifestFallback) {
+      const manifest = manifestPlaybackUrl(source);
+      if (manifest) return 'manifest';
+      return proxyUrl ? 'proxy' : '';
+    }
+    return 'direct';
   }
+  const manifest = manifestPlaybackUrl(source);
+  if (manifest) return 'manifest';
+  return proxyUrl ? 'proxy' : '';
+}
+
+/**
+ * Picks the next transport to try after `failedTransport` fails. Direct
+ * failures retry manifest-only first when available, then full proxy; manifest
+ * failures retry full proxy once. Returns '' when no retry is left.
+ */
+export function fallbackTransportAfter(source, failedTransport, state = {}) {
+  if (!source || typeof source !== 'object' || source.mode === 'embed') return '';
+  const { consent = '', manifestFallback = false, proxyFallback = false } = state || {};
+  const proxyUrl = typeof source.url === 'string' && source.url ? source.url : '';
+  if (!proxyUrl || proxyFallback || consent === 'deny') return '';
+  if (failedTransport === 'direct') {
+    if (!directPlaybackUrl(source) || consent !== 'allow') return '';
+    const manifest = manifestPlaybackUrl(source);
+    if (manifest && !manifestFallback) return 'manifest';
+    return 'proxy';
+  }
+  if (failedTransport === 'manifest') {
+    if (!manifestPlaybackUrl(source)) return '';
+    return 'proxy';
+  }
+  return '';
+}
+
+/**
+ * Picks the URL to load for a source. Direct playback is used only after explicit viewer
+ * approval (`consent === 'allow'`), then manifest-only proxy for HLS/DASH, then full proxy.
+ */
+export function sourcePlaybackUrl(
+  source,
+  { consent = '', manifestFallback = false, proxyFallback = false } = {},
+) {
+  if (!source || typeof source !== 'object') return '';
+  const transport = sourceTransport(source, { consent, manifestFallback, proxyFallback });
+  if (transport === 'direct') return directPlaybackUrl(source);
+  if (transport === 'manifest') return manifestPlaybackUrl(source);
+  if (transport === 'proxy') return typeof source.url === 'string' ? source.url : '';
+  // Embed (and unsupported direct-like) sources load their raw URL.
   return typeof source.url === 'string' ? source.url : '';
 }
 
@@ -504,12 +575,13 @@ export function createPlayer({
   let bannerDismissedFor = -1; // source id whose WAF banner was explicitly dismissed
   const suppressedProbes = new Set(); // source ids whose probe hint should not pop again during this load
   const failed = new Set();
-  const proxyFallback = new Set(); // source keys (id || resolvedFrom || url) already retried via signed proxy
+  const proxyFallback = new Set(); // source keys (id || resolvedFrom || url) already retried via full proxy
+  const manifestFallback = new Set(); // source keys already retried via manifest-only proxy
   let directConsent = readDirectConsent(); // '' (ask) | 'allow' | 'deny', remembered per tab
   let pendingConsent = null; // { source, index, auto, manual } while the direct-playback prompt is open
-  let consentTimer = null; // auto-failover prompts auto-choose proxy after a timeout (never stall forever)
+  let consentTimer = null; // auto-failover prompts auto-choose full proxy after a timeout (never stall forever)
   let consentReturnFocus = null; // element to refocus when the prompt closes
-  let attemptedDirect = false; // whether the CURRENT load actually used directUrl
+  let activeTransport = ''; // transport of the CURRENT load: 'direct' | 'manifest' | 'proxy' | ''
   let mediaAttempt = 0; // invalidates stale <video> error microtasks across same-source reloads
 
   /* ------------------------------- DOM ------------------------------- */
@@ -613,7 +685,7 @@ export function createPlayer({
   const consentProxyBtn = h(
     'button',
     { class: 'btn btn-ghost', type: 'button', onclick: () => chooseDirectConsent('deny') },
-    'Use proxy',
+    'Use full proxy',
   );
   const consentOverlay = h(
     'div',
@@ -1305,6 +1377,7 @@ export function createPlayer({
   function teardownMedia({ keepResume = true, blankEmbed = true } = {}) {
     if (keepResume) captureResumePoint();
     mediaAttempt += 1;
+    activeTransport = '';
     hideDirectConsent();
     closeMenus({ quiet: true });
     clearTimeout(idleTimer);
@@ -1431,7 +1504,10 @@ export function createPlayer({
     hideEndOverlays();
     setMediaSessionState('none');
     const host = directHostLabel(source);
-    consentText.textContent = `${source.providerName || 'This source'} offers a direct link${host ? ` from ${host}` : ''}. Direct playback loads the stream straight from the provider — the provider URL becomes visible in your browser and the provider sees your IP — and saves Reelraid server bandwidth; if it is blocked, playback retries through the proxy. This choice applies to all direct-capable sources in this tab and is remembered for this tab.`;
+    const chain = manifestPlaybackUrl(source)
+      ? 'if direct playback is blocked, Reelraid retries with a manifest-only proxy (video segments still load straight from the provider) and then with the full proxy'
+      : 'if direct playback is blocked, Reelraid retries through the full proxy';
+    consentText.textContent = `${source.providerName || 'This source'} offers a direct link${host ? ` from ${host}` : ''}. Direct playback loads the stream straight from the provider — the provider URL becomes visible in your browser and the provider sees your IP — and saves Reelraid server bandwidth. Choose “Use full proxy” to route all media through the Reelraid server instead; ${chain}. This choice applies to all direct-capable sources in this tab and is remembered for this tab.`;
     consentOverlay.classList.remove('hidden');
     try {
       consentReturnFocus = document.activeElement && document.activeElement !== document.body ? document.activeElement : root;
@@ -1473,11 +1549,13 @@ export function createPlayer({
     loadSource(resolvedPending.index, { auto: resolvedPending.auto, manual: resolvedPending.manual, skipConsent: true });
   }
 
-  function activeSourceUrl(source) {
-    return sourcePlaybackUrl(source, {
+  function fallbackStateFor(source) {
+    const key = fallbackKeyFor(source);
+    return {
       consent: directConsent,
-      proxyFallback: Boolean(source && fallbackKeyFor(source) && proxyFallback.has(fallbackKeyFor(source))),
-    });
+      manifestFallback: Boolean(key && manifestFallback.has(key)),
+      proxyFallback: Boolean(key && proxyFallback.has(key)),
+    };
   }
 
   function failCurrent(reason) {
@@ -1486,28 +1564,31 @@ export function createPlayer({
     // Codec rejections are transport-independent: retrying through the proxy
     // cannot make this browser decode the track, so fail over immediately.
     const codecReason = /codec|format not supported/i.test(String(reason || ''));
-    const transportReason = !reason || /unreachable|timed out|network|format not supported|HLS|DASH|malformed|unsafe/i.test(String(reason));
-    if (
-      !codecReason &&
-      attemptedDirect &&
-      shouldFallbackToProxy(failedSource, {
-        consent: directConsent,
-        proxyFallback: proxyFallback.has(fallbackKeyFor(failedSource)),
-      })
-    ) {
+    const attemptedTransport = activeTransport;
+    const fallbackState = fallbackStateFor(failedSource);
+    const nextTransport = codecReason
+      ? ''
+      : fallbackTransportAfter(failedSource, attemptedTransport, fallbackState);
+    if (nextTransport) {
       const key = fallbackKeyFor(failedSource);
-      if (key) proxyFallback.add(key);
-      // attemptedDirect is reset by loadSource; clear here so a duplicate failCurrent can't re-fire.
-      attemptedDirect = false;
-      toast(
-        transportReason
-          ? `${failedSource?.providerName || 'Source'} direct link failed (${reason || 'unavailable'}) — retrying through the proxy`
-          : `${failedSource?.providerName || 'Source'} failed (${reason || 'unavailable'}) — retrying through the proxy`,
-        'warn',
-        3600,
-      );
-      loadSource(currentIndex, { auto: true, skipConsent: true });
-      return;
+      const provider = failedSource?.providerName || 'Source';
+      const detail = reason || 'unavailable';
+      // Clear the current transport before loadSource recomputes it so a
+      // duplicate failCurrent from the same attempt cannot re-fire.
+      activeTransport = '';
+      if (nextTransport === 'manifest') {
+        if (key) manifestFallback.add(key);
+        toast(`${provider} direct link failed (${detail}) — retrying via manifest-only proxy`, 'warn', 3600);
+        loadSource(currentIndex, { auto: true, skipConsent: true });
+        return;
+      }
+      if (nextTransport === 'proxy') {
+        if (key) proxyFallback.add(key);
+        const via = attemptedTransport === 'manifest' ? 'manifest-only proxy' : 'direct link';
+        toast(`${provider} ${via} failed (${detail}) — retrying through the full proxy`, 'warn', 3600);
+        loadSource(currentIndex, { auto: true, skipConsent: true });
+        return;
+      }
     }
     failed.add(currentIndex);
     teardownMedia({ keepResume: true });
@@ -1526,7 +1607,10 @@ export function createPlayer({
     if (nextIndex >= 0 && loadPrefs().autoSwitchOnFail) {
       const ns = sources[nextIndex];
       const nsKey = fallbackKeyFor(ns);
-      if (nsKey) proxyFallback.delete(nsKey);
+      if (nsKey) {
+        proxyFallback.delete(nsKey);
+        manifestFallback.delete(nsKey);
+      }
       toast(`${failedSource?.providerName || 'Source'} failed (${reason || 'unavailable'}) — trying ${ns.providerName}`, 'warn', 4200);
       loadSource(nextIndex, { auto: true });
       return;
@@ -1561,6 +1645,11 @@ export function createPlayer({
     if (destroyed || failNextIndex < 0 || failNextIndex >= sources.length) return;
     const index = failNextIndex;
     failNextIndex = -1;
+    const key = fallbackKeyFor(sources[index]);
+    if (key) {
+      proxyFallback.delete(key);
+      manifestFallback.delete(key);
+    }
     failOverlay.classList.add('hidden');
     root.classList.remove('is-failed');
     loadSource(index, { auto: true });
@@ -2165,17 +2254,19 @@ export function createPlayer({
 
     mode = 'video';
     root.dataset.state = 'loading';
-    const playbackUrl = activeSourceUrl(currentSource);
-    const usingProxyFallback = proxyFallback.has(fallbackKeyFor(currentSource));
-    attemptedDirect = Boolean(directConsent === 'allow' && !usingProxyFallback && directPlaybackUrl(currentSource) && playbackUrl === directPlaybackUrl(currentSource));
-    setLoading(
-      true,
-      usingProxyFallback
-        ? 'Direct link failed — retrying through the proxy…'
-        : auto
-          ? `Trying ${currentSource.providerName}…`
-          : 'Loading stream…',
-    );
+    const state = fallbackStateFor(currentSource);
+    const playbackUrl = sourcePlaybackUrl(currentSource, state);
+    const transport = sourceTransport(currentSource, state);
+    activeTransport = transport;
+    let loadingText = auto ? `Trying ${currentSource.providerName}…` : 'Loading stream…';
+    if (state.proxyFallback && transport === 'proxy') {
+      loadingText = state.manifestFallback
+        ? 'Manifest-only proxy failed — retrying through the full proxy…'
+        : 'Direct link failed — retrying through the full proxy…';
+    } else if (state.manifestFallback && transport === 'manifest') {
+      loadingText = 'Direct link failed — retrying via manifest-only proxy…';
+    }
+    setLoading(true, loadingText);
     video.classList.remove('hidden');
     iframe.classList.add('hidden');
 
@@ -2382,7 +2473,10 @@ export function createPlayer({
     if (destroyed || index < 0 || index >= sources.length) return;
     failed.delete(index);
     const key = fallbackKeyFor(sources[index]);
-    if (key) proxyFallback.delete(key);
+    if (key) {
+      proxyFallback.delete(key);
+      manifestFallback.delete(key);
+    }
     loadSource(index, { manual: true });
   }
 
@@ -2390,6 +2484,7 @@ export function createPlayer({
     const target = currentIndex >= 0 && currentIndex < sources.length ? currentIndex : preferredStart;
     failed.clear();
     proxyFallback.clear();
+    manifestFallback.clear();
     lastSentAt = 0;
     failOverlay.classList.add('hidden');
     root.classList.remove('is-failed');

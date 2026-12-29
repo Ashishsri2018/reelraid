@@ -789,27 +789,41 @@ test('Stremio proxy route signs direct links and keeps per-item failures', async
       { url: 'ftp://93.184.216.34/file.mp4' },
       { url: 'https://93.184.216.34/stream.avi' },
       { url: 'https://93.184.216.34/arch.mp4', resolve: false, headers: { Origin: 'https://site.example' } },
+      { url: 'https://93.184.216.34/dash.mpd', resolve: false },
+      {
+        url: 'https://93.184.216.34/protected.mpd',
+        resolve: false,
+        headers: { Referer: 'https://dash.example/' },
+      },
     ],
   });
   assert.equal(res.status, 200);
-  assert.equal(res.json.results.length, 5);
+  assert.equal(res.json.results.length, 7);
 
-  const [mkv, hls, badScheme, unsupported, mp4] = res.json.results;
+  const [mkv, hls, badScheme, unsupported, mp4, dash, dashHeaders] = res.json.results;
   assert.equal(mkv.ok, true);
   assert.equal(mkv.kind, 'mkv');
   const mkvPayload = decodeProxyToken(mkv.url);
   assert.equal(mkvPayload.u, 'https://93.184.216.34/movie.mkv');
   assert.equal(mkvPayload.x, 1);
+  assert.equal(mkvPayload.m, undefined);
   assert.deepEqual(mkvPayload.h, { Referer: 'https://ref.example/  X-Evil: 1', 'User-Agent': 'Agent/1.0' });
   assert.equal(Object.hasOwn(mkv, 'directUrl'), false);
+  assert.equal(Object.hasOwn(mkv, 'manifestProxyUrl'), false);
 
   assert.equal(hls.ok, true);
   assert.equal(hls.kind, 'hls');
   const hlsPayload = decodeProxyToken(hls.url);
   assert.equal(hlsPayload.u, 'https://93.184.216.34/master.m3u8');
   assert.equal(hlsPayload.x, 1);
+  assert.equal(hlsPayload.m, undefined);
   assert.deepEqual(hlsPayload.h, {});
   assert.equal(hls.directUrl, 'https://93.184.216.34/master.m3u8');
+  const hlsManifest = decodeProxyToken(hls.manifestProxyUrl);
+  assert.equal(hlsManifest.u, 'https://93.184.216.34/master.m3u8');
+  assert.equal(hlsManifest.x, 1);
+  assert.equal(hlsManifest.m, 1);
+  assert.deepEqual(hlsManifest.h, {});
 
   assert.deepEqual(badScheme, { ok: false, error: 'Invalid stream link.' });
   assert.deepEqual(unsupported, { ok: false, error: 'Unsupported stream link.' });
@@ -819,7 +833,37 @@ test('Stremio proxy route signs direct links and keeps per-item failures', async
   const mp4Payload = decodeProxyToken(mp4.url);
   assert.deepEqual(mp4Payload.h, { Origin: 'https://site.example' });
   assert.equal(mp4Payload.x, 1);
+  assert.equal(mp4Payload.m, undefined);
   assert.equal(Object.hasOwn(mp4, 'directUrl'), false);
+  assert.equal(Object.hasOwn(mp4, 'manifestProxyUrl'), false);
+
+  assert.equal(dash.ok, true);
+  assert.equal(dash.kind, 'dash');
+  const dashPayload = decodeProxyToken(dash.url);
+  assert.equal(dashPayload.u, 'https://93.184.216.34/dash.mpd');
+  assert.equal(dashPayload.x, 1);
+  assert.equal(dashPayload.m, undefined);
+  assert.deepEqual(dashPayload.h, {});
+  assert.equal(dash.directUrl, 'https://93.184.216.34/dash.mpd');
+  const dashManifest = decodeProxyToken(dash.manifestProxyUrl);
+  assert.equal(dashManifest.u, 'https://93.184.216.34/dash.mpd');
+  assert.equal(dashManifest.x, 1);
+  assert.equal(dashManifest.m, 1);
+  assert.deepEqual(dashManifest.h, {});
+
+  assert.equal(dashHeaders.ok, true);
+  assert.equal(dashHeaders.kind, 'dash');
+  const dashHeadersPayload = decodeProxyToken(dashHeaders.url);
+  assert.equal(dashHeadersPayload.u, 'https://93.184.216.34/protected.mpd');
+  assert.equal(dashHeadersPayload.x, 1);
+  assert.equal(dashHeadersPayload.m, undefined);
+  assert.deepEqual(dashHeadersPayload.h, { Referer: 'https://dash.example/' });
+  assert.equal(Object.hasOwn(dashHeaders, 'directUrl'), false);
+  const dashHeadersManifest = decodeProxyToken(dashHeaders.manifestProxyUrl);
+  assert.equal(dashHeadersManifest.u, 'https://93.184.216.34/protected.mpd');
+  assert.equal(dashHeadersManifest.x, 1);
+  assert.equal(dashHeadersManifest.m, 1);
+  assert.deepEqual(dashHeadersManifest.h, { Referer: 'https://dash.example/' });
 });
 
 test('proxy route is mounted on the public API and rejects unsigned requests', async () => {

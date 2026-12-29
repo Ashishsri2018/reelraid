@@ -419,7 +419,7 @@ export function adminView(el, ctx) {
             { class: 'admin-list' },
             h('li', null, 'Every direct provider URL is fetched first — HTTP range check plus ffprobe codec allowlist (H.264, VP8, VP9, AV1 video; AAC, MP3, Opus, Vorbis, FLAC audio).'),
             h('li', null, 'Streams that fail the check are hidden from the site and listed under the player as skipped with a reason.'),
-            h('li', null, 'Every source carries a signed /api/proxy URL (HLS manifests rewritten, range passthrough for MP4). Sources that need no upstream headers also offer a direct link: the player asks the viewer first, remembers the choice for the tab, and retries the same source through the proxy if the direct link fails.'),
+            h('li', null, 'Every source carries a signed /api/proxy URL (HLS/DASH manifests rewritten, range passthrough for MP4). HLS/DASH sources also carry a manifest-only proxy URL that fetches just the manifest server-side while variants and segments load directly from the provider. Sources that need no upstream headers also offer a direct link: the player asks the viewer first (Play direct / Use full proxy), remembers the choice for the tab, and falls back from direct to manifest-only (HLS/DASH) and then the full proxy if playback fails.'),
           ),
         ),
       ),
@@ -643,7 +643,7 @@ export function adminView(el, ctx) {
     const kindSelect = h(
       'select',
       { class: 'select' },
-      h('option', { value: 'direct', selected: (existing?.kind || 'direct') === 'direct' }, 'Direct — MP4 / WebM / HLS verified (direct when header-free, proxy fallback)'),
+      h('option', { value: 'direct', selected: (existing?.kind || 'direct') === 'direct' }, 'Direct — MP4 / WebM / MKV / MOV / HLS / DASH verified (direct when header-free; manifest-only then full proxy fallback)'),
       h('option', { value: 'embed', selected: existing?.kind === 'embed' }, 'Embed — third-party iframe'),
     );
     const movieInput = h('input', {

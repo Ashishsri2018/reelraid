@@ -14,7 +14,7 @@ process.env.TMDB_API_KEY = '';
 process.env.TMDB_READ_TOKEN = '';
 process.env.PROXY_ALLOW_HOSTS = '';
 
-const { isBlockedAddress, assertPublicUrl, rewriteManifest, rewriteDash, resolvePathProxyTarget, proxyHandler, proxyCacheStats, clearProxyCache } = await import('../server/proxy.js');
+const { HlsError, isBlockedAddress, assertPublicUrl, rewriteManifest, rewriteDash, resolvePathProxyTarget, proxyHandler, proxyCacheStats, clearProxyCache } = await import('../server/proxy.js');
 const { signProxyToken, verifyProxyToken } = await import('../server/auth.js');
 const { config } = await import('../server/config.js');
 const { closeDb } = await import('../server/db.js');
@@ -208,9 +208,23 @@ test('signed proxy tokens round-trip, sanitize headers and reject tampering or e
 
   // Only tokens explicitly marked crossHost may rewrite off-site nested manifest URIs.
   assert.equal(payload.x, false);
+  assert.equal(payload.m, false);
   const cross = verifyProxyToken(signProxyToken(`https://${PUBLIC_IP}/master.m3u8`, {}, 60_000, { crossHost: true }));
   assert.equal(cross.x, true);
+  assert.equal(cross.m, false);
   assert.equal(cross.u, `https://${PUBLIC_IP}/master.m3u8`);
+
+  const manifestOnly = verifyProxyToken(
+    signProxyToken(`https://${PUBLIC_IP}/master.m3u8`, {}, 60_000, { manifestOnly: true }),
+  );
+  assert.equal(manifestOnly.m, true);
+  assert.equal(manifestOnly.x, false);
+  assert.equal(manifestOnly.u, `https://${PUBLIC_IP}/master.m3u8`);
+  const manifestCross = verifyProxyToken(
+    signProxyToken(`https://${PUBLIC_IP}/master.m3u8`, {}, 60_000, { crossHost: true, manifestOnly: true }),
+  );
+  assert.equal(manifestCross.m, true);
+  assert.equal(manifestCross.x, true);
 });
 
 /* ------------------------------------------------------------------ */
@@ -344,6 +358,54 @@ test('rewriteManifest crossHost signs public off-site URIs, propagates the flag 
   assert.equal(out.at(-1), '#EXT-X-ENDLIST');
 });
 
+test('rewriteManifest manifest-only mode resolves refs to direct URLs and rejects unsafe refs', () => {
+  const base = 'https://demo.unified-streaming.com/stream/master.m3u8';
+  const manifest = [
+    '#EXTM3U',
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="English",URI="audio/en.m3u8?token=1"',
+    '#EXT-X-KEY:METHOD=AES-128,URI="https://keys.example.com/key.bin"',
+    '#EXT-X-MAP:URI="//cdn.example.com/init.mp4"',
+    '#EXTINF:4.0,',
+    'video/1080/seg-00001.ts?x=1&y=2',
+    '#EXTINF:4.0,',
+    'data:text/plain;base64,AAAA',
+    '#EXT-X-ENDLIST',
+  ].join('\n');
+
+  const out = rewriteManifest(manifest, base, { Referer: 'https://ref.example/' }, { manifestOnly: true });
+  const lines = out.split('\n');
+  assert.ok(!out.includes('/api/proxy'), 'manifest-only output never routes through the proxy');
+  assert.equal(
+    lines[1],
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="English",URI="https://demo.unified-streaming.com/stream/audio/en.m3u8?token=1"',
+  );
+  assert.equal(lines[2], '#EXT-X-KEY:METHOD=AES-128,URI="https://keys.example.com/key.bin"');
+  assert.equal(lines[3], '#EXT-X-MAP:URI="https://cdn.example.com/init.mp4"');
+  assert.equal(lines[5], 'https://demo.unified-streaming.com/stream/video/1080/seg-00001.ts?x=1&y=2');
+  assert.equal(lines[7], 'data:text/plain;base64,AAAA');
+  assert.equal(lines.at(-1), '#EXT-X-ENDLIST');
+
+  for (const bad of [
+    'http://127.0.0.1/secret.ts',
+    'https://u:p@cdn.example/key.bin',
+    'ftp://cdn.example/seg.ts',
+    'javascript:alert(1)',
+  ]) {
+    const badManifest = ['#EXTM3U', '#EXTINF:4.0,', bad, '#EXT-X-ENDLIST'].join('\n');
+    assert.throws(
+      () => rewriteManifest(badManifest, base, {}, { manifestOnly: true }),
+      (err) => err instanceof HlsError && err.code === 'hls_unsupported',
+      bad,
+    );
+  }
+  // Unsafe URI attributes fail the manifest too.
+  const badKey = ['#EXTM3U', '#EXT-X-KEY:METHOD=AES-128,URI="http://127.0.0.1/key.bin"', '#EXT-X-ENDLIST'].join('\n');
+  assert.throws(
+    () => rewriteManifest(badKey, base, {}, { manifestOnly: true }),
+    (err) => err instanceof HlsError && err.code === 'hls_unsupported',
+  );
+});
+
 /* ------------------------------------------------------------------ */
 /* Proxy handler: token and SSRF failures                             */
 /* ------------------------------------------------------------------ */
@@ -364,6 +426,25 @@ test('proxy rejects missing, forged, expired tokens before touching the network'
     const expired = await requestProxy(signProxyToken(`http://${PUBLIC_IP}/a.mp4`, {}, -5000));
     assert.equal(expired.status, 403);
 
+    assert.equal(calls.length, 0);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('manifest-only tokens are rejected by the DASH path proxy before any fetch', async () => {
+  const calls = stubUpstream(() => {
+    throw new Error('upstream must not be called');
+  });
+  try {
+    const token = signProxyToken(`http://${PUBLIC_IP}/dash/manifest.mpd`, {}, 60_000, { manifestOnly: true });
+    const payload = verifyProxyToken(token);
+    assert.equal(payload.m, true);
+    assert.equal(resolvePathProxyTarget(payload, '/dash/seg-1.m4s'), null);
+    const res = await realFetch(`${baseUrl}/api/proxy/p/${token}/dash/seg-1.m4s`);
+    assert.equal(res.status, 403);
+    const body = await res.json();
+    assert.equal(body.error.code, 'bad_token');
     assert.equal(calls.length, 0);
   } finally {
     globalThis.fetch = realFetch;
@@ -824,6 +905,131 @@ test('proxy rejects invalid, oversized, non-HLS and mislabelled manifests', asyn
     assert.equal(lines[1], '#EXTINF:1,');
     assert.ok(lines[2].startsWith('/api/proxy?t='));
     assert.equal(verifyProxyToken(tokenUrl(lines[2])).u, `http://${PUBLIC_IP}/seg.ts`);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('manifest-only HLS proxy always GETs, rewrites direct URIs and skips caches/downloads', async () => {
+  const master = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:6',
+    '#EXT-X-STREAM-INF:BANDWIDTH=1280000,RESOLUTION=1280x720',
+    '720p/index.m3u8',
+    '#EXTINF:4.0,',
+    'seg-000.ts',
+    '#EXT-X-ENDLIST',
+  ].join('\n');
+  const calls = stubUpstream(
+    () => new Response(master, { status: 200, headers: { 'Content-Type': 'application/vnd.apple.mpegurl' } }),
+  );
+  try {
+    clearProxyCache();
+    const token = signProxyToken(
+      `http://${PUBLIC_IP}/hls/master.m3u8`,
+      { Referer: 'https://ref.example.com/' },
+      60_000,
+      { manifestOnly: true },
+    );
+
+    const first = await requestProxy(token, { headers: { Range: 'bytes=0-10' }, extraQuery: '&dl=1' });
+    assert.equal(first.status, 200);
+    assert.match(first.headers.get('content-type'), /^application\/vnd\.apple\.mpegurl/);
+    assert.equal(first.headers.get('cache-control'), 'private, max-age=10');
+    assert.equal(first.headers.get('content-disposition'), null);
+    assert.ok(!first.text.includes('/api/proxy'));
+    assert.ok(first.text.includes(`http://${PUBLIC_IP}/hls/720p/index.m3u8`));
+    assert.ok(first.text.includes(`http://${PUBLIC_IP}/hls/seg-000.ts`));
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].method, 'GET');
+    assert.equal(calls[0].headers.Range, undefined);
+    assert.equal(calls[0].headers.Referer, 'https://ref.example.com/');
+
+    // Repeat requests are refetched rather than answered from a segment cache.
+    const second = await requestProxy(token);
+    assert.equal(second.status, 200);
+    assert.equal(calls.length, 2);
+
+    // HEAD still fetches the manifest with GET and returns no body.
+    const head = await requestProxy(token, { method: 'HEAD' });
+    assert.equal(head.status, 200);
+    assert.equal(calls.length, 3);
+    assert.equal(calls[2].method, 'GET');
+    assert.equal(head.buf.length, 0);
+  } finally {
+    globalThis.fetch = realFetch;
+    clearProxyCache();
+  }
+});
+
+test('manifest-only proxy reports manifest validation and upstream errors', async () => {
+  const token = (path) => signProxyToken(`http://${PUBLIC_IP}${path}`, {}, 60_000, { manifestOnly: true });
+  try {
+    stubUpstream(
+      () => new Response(bytes(1, 2, 3), { status: 200, headers: { 'Content-Type': 'video/mp4' } }),
+    );
+    let res = await requestProxy(token('/video.mp4'));
+    assert.equal(res.status, 502);
+    assert.equal(res.json.error.code, 'not_manifest');
+
+    stubUpstream(
+      () => new Response('#EXTM3U\n#EXTINF:1,\nseg.ts', { status: 200, headers: { 'Content-Type': 'video/mp4' } }),
+    );
+    res = await requestProxy(token('/bad.m3u8'));
+    assert.equal(res.status, 502);
+    assert.equal(res.json.error.code, 'not_hls');
+    assert.equal(res.json.error.message, 'Expected an HLS manifest but got video data.');
+
+    stubUpstream(
+      () => new Response(DASH_MPD, { status: 200, headers: { 'Content-Type': 'video/mp4' } }),
+    );
+    res = await requestProxy(token('/bad.mpd'));
+    assert.equal(res.status, 502);
+    assert.equal(res.json.error.code, 'not_dash');
+    assert.equal(res.json.error.message, 'Expected a DASH manifest but got video data.');
+
+    stubUpstream(
+      () =>
+        new Response('#EXTM3U\n#EXTINF:1,\nhttp://127.0.0.1/secret.ts\n#EXT-X-ENDLIST', {
+          status: 200,
+          headers: { 'Content-Type': 'application/vnd.apple.mpegurl' },
+        }),
+    );
+    res = await requestProxy(token('/private.m3u8'));
+    assert.equal(res.status, 502);
+    assert.equal(res.json.error.code, 'hls_unsupported');
+    assert.match(res.json.error.message, /cannot be played directly/);
+
+    stubUpstream(
+      () =>
+        new Response(DASH_MPD.replace(`http://${PUBLIC_IP}/dash/`, 'http://127.0.0.1/dash/'), {
+          status: 200,
+          headers: { 'Content-Type': 'application/dash+xml' },
+        }),
+    );
+    res = await requestProxy(token('/private.mpd'));
+    assert.equal(res.status, 502);
+    assert.equal(res.json.error.code, 'dash_unsupported');
+    assert.match(res.json.error.message, /cannot be proxied/);
+
+    stubUpstream(
+      () =>
+        new Response('#EXTM3U', {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/vnd.apple.mpegurl',
+            'Content-Length': String(9 * 1024 * 1024),
+          },
+        }),
+    );
+    res = await requestProxy(token('/huge.m3u8'));
+    assert.equal(res.status, 502);
+    assert.equal(res.json.error.code, 'manifest_too_large');
+
+    stubUpstream(() => new Response('nope', { status: 500, headers: { 'Content-Type': 'text/plain' } }));
+    res = await requestProxy(token('/down.m3u8'));
+    assert.equal(res.status, 502);
+    assert.equal(res.json.error.code, 'upstream_error');
   } finally {
     globalThis.fetch = realFetch;
   }
@@ -1372,6 +1578,58 @@ test('rewriteDash rejects mixed or cross-host refs and BaseURLs without crossHos
   );
 });
 
+test('rewriteDash manifest-only mode resolves templates to direct URLs and rejects unsafe refs', () => {
+  const base = `http://${PUBLIC_IP}/dash/manifest.mpd`;
+  const out = rewriteDash(DASH_MPD, base, {}, { manifestOnly: true });
+  assert.ok(!out.includes('/api/proxy'), 'manifest-only output never routes through the proxy');
+  assert.ok(out.includes(`<BaseURL>http://${PUBLIC_IP}/dash/</BaseURL>`));
+  assert.ok(out.includes(`media='http://${PUBLIC_IP}/dash/seg-$Number$.m4s'`));
+  assert.ok(out.includes(`initialization='http://${PUBLIC_IP}/dash/init-$RepresentationID$.m4s'`));
+  assert.ok(out.includes(`media='http://${PUBLIC_IP}/dash/audio-$Number$.m4s'`));
+  assert.ok(out.includes(`initialization='http://${PUBLIC_IP}/dash/audio-init.m4s'`));
+
+  // Public cross-host refs are allowed in manifest-only mode without crossHost.
+  const cross = DASH_MPD.replace(`http://${PUBLIC_IP}/dash/`, 'https://cdn.example/dash/');
+  const crossOut = rewriteDash(cross, base, {}, { manifestOnly: true });
+  assert.ok(crossOut.includes("<BaseURL>https://cdn.example/dash/</BaseURL>"));
+  assert.ok(crossOut.includes("media='https://cdn.example/dash/seg-$Number$.m4s'"));
+  assert.ok(crossOut.includes("initialization='https://cdn.example/dash/init-$RepresentationID$.m4s'"));
+
+  // Query-bearing BaseURLs stay on the BaseURL and carry into relative init refs;
+  // template queries are preserved and XML-escaped.
+  const queryMpd = [
+    "<?xml version='1.0' encoding='UTF-8'?>",
+    "<MPD type='static' mediaPresentationDuration='PT60S'>",
+    `  <BaseURL>http://${PUBLIC_IP}/dash/?token=base&amp;x=1</BaseURL>`,
+    '  <Period>',
+    "    <AdaptationSet mimeType='video/mp4'>",
+    "      <SegmentTemplate timescale='1' media='seg-$Number$.m4s?token=$Time$&amp;tag=1' initialization='init-$RepresentationID$.m4s'/>",
+    "      <Representation id='v1' bandwidth='1000000'/>",
+    '    </AdaptationSet>',
+    '  </Period>',
+    '</MPD>',
+  ].join('\n');
+  const queryOut = rewriteDash(queryMpd, base, {}, { manifestOnly: true });
+  assert.ok(queryOut.includes(`<BaseURL>http://${PUBLIC_IP}/dash/?token=base&amp;x=1</BaseURL>`));
+  assert.ok(queryOut.includes(`media='http://${PUBLIC_IP}/dash/seg-$Number$.m4s?token=$Time$&amp;tag=1'`));
+  assert.ok(
+    queryOut.includes(
+      `initialization='http://${PUBLIC_IP}/dash/init-$RepresentationID$.m4s?token=base&amp;x=1'`,
+    ),
+  );
+
+  for (const bad of [
+    DASH_MPD.replace(`http://${PUBLIC_IP}/dash/`, 'http://127.0.0.1/dash/'),
+    DASH_MPD.replace(`http://${PUBLIC_IP}/dash/`, 'https://u:p@cdn.example/dash/'),
+    DASH_MPD.replace(`http://${PUBLIC_IP}/dash/`, 'ftp://cdn.example/dash/'),
+  ]) {
+    assert.throws(
+      () => rewriteDash(bad, base, {}, { manifestOnly: true }),
+      (err) => err.code === 'dash_unsupported' && /cannot be proxied/.test(err.message),
+    );
+  }
+});
+
 test('rewriteDash rejects live, multi-period, DRM and DOCTYPE manifests', () => {
   const base = `http://${PUBLIC_IP}/m.mpd`;
   assert.throws(() => rewriteDash(DASH_MPD.replace("type='static'", "type='dynamic'"), base, {}, {}), /Live\/dynamic/);
@@ -1441,6 +1699,40 @@ test('proxy fails DASH manifests whose refs cannot be proxied without crossHost'
     assert.equal(calls.length, 1);
   } finally {
     globalThis.fetch = realFetch;
+  }
+});
+
+test('manifest-only DASH proxy rewrites refs to direct URLs without download disposition', async () => {
+  const calls = stubUpstream(
+    ({ method }) =>
+      new Response(DASH_MPD, {
+        status: 200,
+        headers: { 'Content-Type': 'application/dash+xml' },
+      }),
+  );
+  try {
+    clearProxyCache();
+    const token = signProxyToken(
+      `http://${PUBLIC_IP}/dash/manifest.mpd`,
+      { Referer: 'https://ref.example.com/' },
+      60_000,
+      { manifestOnly: true },
+    );
+    const res = await requestProxy(token, { headers: { Range: 'bytes=0-10' }, extraQuery: '&dl=1' });
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('content-type'), /^application\/dash\+xml/);
+    assert.equal(res.headers.get('cache-control'), 'private, max-age=10');
+    assert.equal(res.headers.get('content-disposition'), null);
+    assert.ok(!res.text.includes('/api/proxy'));
+    assert.ok(res.text.includes(`<BaseURL>http://${PUBLIC_IP}/dash/</BaseURL>`));
+    assert.ok(res.text.includes(`media='http://${PUBLIC_IP}/dash/seg-$Number$.m4s'`));
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].method, 'GET');
+    assert.equal(calls[0].headers.Range, undefined);
+    assert.equal(calls[0].headers.Referer, 'https://ref.example.com/');
+  } finally {
+    globalThis.fetch = realFetch;
+    clearProxyCache();
   }
 });
 

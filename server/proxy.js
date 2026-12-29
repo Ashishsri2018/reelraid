@@ -676,14 +676,58 @@ function signDashRef(ref, { template = false, baseUrl = false, parentUrl, provid
   return `/api/proxy/p/${token}${combined}`;
 }
 
+export class HlsError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = 'HlsError';
+    this.code = code; // 'hls_unsupported'
+  }
+}
+
+const DIRECT_MANIFEST_LEAVE = /^(data|blob|skd):/i;
+
+/**
+ * Resolves a manifest reference to an absolute direct http(s) URL. Returns null
+ * for non-http(s), credentialed or literal private/local targets; callers decide
+ * whether that means "leave untouched" (data/blob/skd) or reject the manifest.
+ */
+function directManifestReference(ref, baseUrl) {
+  let abs;
+  try {
+    abs = new URL(ref, baseUrl);
+  } catch {
+    return null;
+  }
+  if (abs.protocol !== 'http:' && abs.protocol !== 'https:') return null;
+  if (abs.username || abs.password) return null;
+  if (rejectLiteralPrivateHost(abs.hostname)) return null;
+  return abs.href;
+}
+
+function rewriteDirectManifestUri(ref, baseUrl) {
+  if (!ref || DIRECT_MANIFEST_LEAVE.test(ref)) return null;
+  const abs = directManifestReference(ref, baseUrl);
+  if (!abs) {
+    throw new HlsError('hls_unsupported', 'HLS manifest contains a reference that cannot be played directly.');
+  }
+  return abs;
+}
+
 /**
  * Rewrites every URI in an HLS playlist (variant streams, segments, keys, maps) to signed proxy URLs.
  * `options.crossHost` allows public off-site URIs and propagates the capability to nested tokens;
  * the SSRF guard still runs for every fetch.
+ * `options.manifestOnly` instead rewrites every reference to its absolute direct upstream URL so
+ * the browser fetches manifests/segments straight from the provider (data/blob/skd refs stay as-is;
+ * private, credentialed or non-http refs fail the manifest with HlsError('hls_unsupported')).
  */
 export function rewriteManifest(text, baseUrl, providerHeaders = {}, options = {}) {
+  const manifestOnly = options?.manifestOnly === true;
   const crossHost = options?.crossHost === true;
   const parentExp = Number.isFinite(options?.parentExp) ? options.parentExp : null;
+  const rewriteRef = manifestOnly
+    ? (uri) => rewriteDirectManifestUri(uri, baseUrl)
+    : (uri) => rewriteNestedUri(uri, baseUrl, providerHeaders, { crossHost, parentExp });
   const lines = text.split(/\r?\n/);
   const out = [];
   for (const line of lines) {
@@ -695,12 +739,12 @@ export function rewriteManifest(text, baseUrl, providerHeaders = {}, options = {
     if (trimmed.startsWith('#')) {
       out.push(
         line.replace(/URI="([^"]+)"/g, (whole, uri) => {
-          const next = rewriteNestedUri(uri, baseUrl, providerHeaders, { crossHost, parentExp });
+          const next = rewriteRef(uri);
           return next ? `URI="${next}"` : whole;
         }),
       );
     } else {
-      out.push(rewriteNestedUri(trimmed, baseUrl, providerHeaders, { crossHost, parentExp }) || trimmed);
+      out.push(rewriteRef(trimmed) || trimmed);
     }
   }
   return out.join('\n');
@@ -846,11 +890,31 @@ function looksLikeDash(upstream, finalUrl) {
  */
 export function rewriteDash(text, baseUrl, providerHeaders = {}, options = {}) {
   const { tokens } = inspectDashManifest(text);
+  const manifestOnly = options?.manifestOnly === true;
   const crossHost = options?.crossHost === true;
   const parentExp = Number.isFinite(options?.parentExp) ? options.parentExp : null;
-  return rewriteDashManifest(text, tokens, baseUrl, (ref, { template = false, baseUrl: isBase = false, parentUrl } = {}) =>
-    signDashRef(ref, { template, baseUrl: isBase, parentUrl: parentUrl || baseUrl, providerHeaders, crossHost, parentExp }),
-  );
+  return rewriteDashManifest(text, tokens, baseUrl, (ref, { template = false, baseUrl: isBase = false, parentUrl } = {}) => {
+    if (manifestOnly) {
+      let abs;
+      try {
+        abs = new URL(ref);
+      } catch {
+        return null;
+      }
+      if (abs.protocol !== 'http:' && abs.protocol !== 'https:') return null;
+      if (abs.username || abs.password) return null;
+      if (rejectLiteralPrivateHost(abs.hostname)) return null;
+      return abs.href;
+    }
+    return signDashRef(ref, {
+      template,
+      baseUrl: isBase,
+      parentUrl: parentUrl || baseUrl,
+      providerHeaders,
+      crossHost,
+      parentExp,
+    });
+  });
 }
 
 /** Strips path separators, control characters and header-injection characters from a filename. */
@@ -925,6 +989,7 @@ function mergeSearches(...searches) {
  * then answers bad_token).
  */
 export function resolvePathProxyTarget(payload, suffix) {
+  if (!payload || payload.m === true) return null;
   const signed = new URL(payload.u);
   const suffixText = String(suffix || '');
   if (!suffixText || suffixText.includes('\\') || /[\u0000-\u001f\u007f]/.test(suffixText)) return null;
@@ -993,7 +1058,9 @@ export async function proxyHandler(req, res) {
   let payload = null;
   if (pathToken) {
     const verified = verifyProxyToken(pathToken);
-    if (!verified) {
+    // Manifest-only tokens can only fetch/rewrite the manifest itself; DASH
+    // path-proxy requests would proxy media segments, so reject them outright.
+    if (!verified || verified.m === true) {
       return res.status(403).json({ error: { code: 'bad_token', message: 'Stream link is invalid or expired. Reload the page.' } });
     }
     const rawUrl = String(req.originalUrl || req.url || '');
@@ -1026,26 +1093,30 @@ export async function proxyHandler(req, res) {
     }
   }
 
-  const asAttachment = req.query.dl === '1';
+  const manifestOnly = payload.m === true;
+  const asAttachment = !manifestOnly && req.query.dl === '1';
   const clientAbort = new AbortController();
   let finished = false;
   res.on('close', () => {
     if (!finished && !res.writableEnded) clientAbort.abort();
   });
 
-  const requestRange = typeof req.headers.range === 'string' ? req.headers.range : undefined;
+  // Manifest-only tokens always fetch the full manifest body with GET; Range
+  // headers and download flags from the client are ignored.
+  const requestRange =
+    !manifestOnly && typeof req.headers.range === 'string' ? req.headers.range : undefined;
   const cacheKey = cacheKeyFor(payload);
 
   // Repeat HLS segment / small file request: answer from the bounded byte cache.
-  // Downloads skip the cache so the full response always carries an attachment header.
-  if (!asAttachment && !requestRange && (req.method === 'GET' || req.method === 'HEAD')) {
+  // Downloads and manifest-only tokens skip the cache (manifest-only proxies no media bytes).
+  if (!manifestOnly && !asAttachment && !requestRange && (req.method === 'GET' || req.method === 'HEAD')) {
     const cached = lookupSegment(cacheKey);
     if (cached) return sendCachedSegment(req, res, cached);
   }
 
   // MP4 tail probe (e.g. moov atom at end of a non-faststart file): serve from the prefetched tail.
-  const rangeStart = asAttachment ? null : openRangeStart(requestRange);
-  if (rangeStart !== null) {
+  const rangeStart = manifestOnly || asAttachment ? null : openRangeStart(requestRange);
+  if (!manifestOnly && rangeStart !== null) {
     const tail = lookupTail(cacheKey, rangeStart);
     if (tail) {
       const slice = tail.buf.subarray(rangeStart - tail.start);
@@ -1065,8 +1136,8 @@ export async function proxyHandler(req, res) {
   let fetched = null;
   try {
     fetched = await fetchUpstream(payload.u, {
-      method: req.method,
-      range: requestRange,
+      method: manifestOnly ? 'GET' : req.method,
+      range: manifestOnly ? undefined : requestRange,
       providerHeaders: payload.h,
       clientSignal: clientAbort.signal,
     });
@@ -1077,6 +1148,99 @@ export async function proxyHandler(req, res) {
       return res.status(502).json({
         error: { code: 'upstream_error', message: `Upstream responded ${upstream.status}.` },
       });
+    }
+
+    // --- Manifest-only proxy: fetch/validate the manifest, rewrite refs to DIRECT URLs ---
+    if (manifestOnly) {
+      const upstreamType = String(upstream.headers.get('content-type') || '').toLowerCase();
+      const dashLike = looksLikeDash(upstream, finalUrl);
+      const hlsLike = !dashLike && looksLikeManifest(upstream, finalUrl);
+      if (!dashLike && !hlsLike) {
+        upstream.body?.cancel().catch(() => {});
+        return res.status(502).json({
+          error: { code: 'not_manifest', message: 'Upstream did not return an HLS or DASH manifest.' },
+        });
+      }
+      if (dashLike) {
+        const len = Number(upstream.headers.get('content-length') || 0);
+        if (len > 8 * 1024 * 1024) {
+          upstream.body?.cancel().catch(() => {});
+          return res.status(502).json({ error: { code: 'manifest_too_large', message: 'DASH manifest is unreasonably large.' } });
+        }
+        if (upstreamType.startsWith('video/')) {
+          upstream.body?.cancel().catch(() => {});
+          return res.status(502).json({ error: { code: 'not_dash', message: 'Expected a DASH manifest but got video data.' } });
+        }
+        let buf;
+        try {
+          buf = await readBodyCapped(upstream, 4 * 1024 * 1024);
+        } catch (err) {
+          if (err?.code === 'too_large') {
+            return res.status(502).json({ error: { code: 'manifest_too_large', message: 'DASH manifest is unreasonably large.' } });
+          }
+          if (clientAbort.signal.aborted) return undefined;
+          return res.status(502).json({ error: { code: 'upstream_error', message: 'Failed to read DASH manifest.' } });
+        }
+        let rewritten;
+        try {
+          rewritten = rewriteDash(buf.toString('utf8'), finalUrl, payload.h, {
+            crossHost: payload.x === true,
+            manifestOnly: true,
+          });
+        } catch (err) {
+          if (err instanceof DashError) {
+            return res.status(502).json({ error: { code: err.code, message: err.message } });
+          }
+          throw err;
+        }
+        res.status(200);
+        res.set({
+          'Content-Type': 'application/dash+xml; charset=utf-8',
+          'Cache-Control': 'private, max-age=10',
+        });
+        return res.send(rewritten);
+      }
+      const len = Number(upstream.headers.get('content-length') || 0);
+      if (len > 8 * 1024 * 1024) {
+        upstream.body?.cancel().catch(() => {});
+        return res.status(502).json({ error: { code: 'manifest_too_large', message: 'HLS manifest is unreasonably large.' } });
+      }
+      let buf;
+      try {
+        if (upstreamType.startsWith('video/')) {
+          upstream.body?.cancel().catch(() => {});
+          return res.status(502).json({ error: { code: 'not_hls', message: 'Expected an HLS manifest but got video data.' } });
+        }
+        buf = await readBodyCapped(upstream, 4 * 1024 * 1024);
+      } catch (err) {
+        if (err?.code === 'too_large') {
+          return res.status(502).json({ error: { code: 'manifest_too_large', message: 'HLS manifest is unreasonably large.' } });
+        }
+        if (clientAbort.signal.aborted) return undefined;
+        return res.status(502).json({ error: { code: 'upstream_error', message: 'Failed to read HLS manifest.' } });
+      }
+      const text = buf.toString('utf8');
+      if (!text.trimStart().startsWith('#EXTM3U')) {
+        return res.status(502).json({ error: { code: 'not_hls', message: 'Upstream did not return a valid HLS manifest.' } });
+      }
+      let rewritten;
+      try {
+        rewritten = rewriteManifest(text, finalUrl, payload.h, {
+          crossHost: payload.x === true,
+          manifestOnly: true,
+        });
+      } catch (err) {
+        if (err instanceof HlsError) {
+          return res.status(502).json({ error: { code: err.code, message: err.message } });
+        }
+        throw err;
+      }
+      res.status(200);
+      res.set({
+        'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
+        'Cache-Control': 'private, max-age=10',
+      });
+      return res.send(rewritten);
     }
 
     // --- DASH manifest: validate shape, rewrite every ref to a signed proxy URL ---

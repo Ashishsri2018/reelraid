@@ -481,7 +481,9 @@ function varsFor(row, season, episode) {
  * Resolves every browser-playable source for a title/episode.
  * - streams from "direct" providers are verified, then wrapped in signed proxy URLs.
  *   Sources that need no upstream headers also carry `directUrl`; the player asks consent before
- *   loading it directly and falls back to the signed proxy URL on failure.
+ *   loading it directly and falls back through manifest-only then full proxy.
+ *   HLS/DASH sources also carry a `manifestProxyUrl` that proxies only the manifest while
+ *   segments load directly from the provider.
  * - "embed" providers (if an admin adds one) are returned as iframe URLs, flagged mode: "embed".
  */
 const STREAM_CHECK_CONCURRENCY = 6;
@@ -562,6 +564,11 @@ export async function resolveSources(row, { season = null, episode = null } = {}
           subtitleLanguages: p.subtitleLanguages || [],
           ...(check.codecs ? { codecs: check.codecs } : {}),
           url: `/api/proxy?t=${signProxyToken(url, safeHeaders)}`,
+          ...(kind === 'hls' || kind === 'dash'
+            ? {
+                manifestProxyUrl: `/api/proxy?t=${signProxyToken(url, safeHeaders, config.proxyTokenTtlMs, { manifestOnly: true })}`,
+              }
+            : {}),
           ...(Object.keys(safeHeaders).length === 0 ? { directUrl: url } : {}),
           // Honest label (L14): container-only when ffprobe was unavailable.
           verified: String(check.detail || '').includes('ffprobe not installed') ? 'container-only' : 'checked',

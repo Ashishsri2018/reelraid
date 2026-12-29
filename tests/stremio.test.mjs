@@ -1101,6 +1101,108 @@ test('enrichStremioSources keeps only validated directUrl values', async () => {
   assert.equal(sources[0].url, 'https://cdn.example/a.mp4', 'input sources are not mutated');
 });
 
+test('enrichStremioSources keeps only validated manifestProxyUrl values for HLS/DASH', async () => {
+  const sources = [
+    {
+      id: 'hls-valid',
+      url: 'https://cdn.example/master.m3u8',
+      kind: 'hls',
+      manifestProxyUrl: '/api/proxy?t=stale.sig',
+    },
+    {
+      id: 'dash-valid',
+      url: 'https://cdn.example/manifest.mpd',
+      kind: 'dash',
+    },
+    {
+      id: 'mp4-mismatch',
+      url: 'https://cdn.example/movie.mp4',
+      kind: 'mp4',
+      manifestProxyUrl: '/api/proxy?t=stale-mp4.sig',
+    },
+    {
+      id: 'hls-same-url',
+      url: 'https://cdn.example/same.m3u8',
+      kind: 'hls',
+    },
+    {
+      id: 'hls-absolute',
+      url: 'https://cdn.example/abs.m3u8',
+      kind: 'hls',
+    },
+    {
+      id: 'hls-extra-query',
+      url: 'https://cdn.example/query.m3u8',
+      kind: 'hls',
+    },
+    {
+      id: 'hls-stale',
+      url: 'https://cdn.example/stale.m3u8',
+      kind: 'hls',
+      manifestProxyUrl: '/api/proxy?t=old.sig',
+    },
+  ];
+  const out = await enrichStremioSources(sources, {
+    fetchImpl: async () =>
+      jsonResponse({
+        results: [
+          {
+            ok: true,
+            url: '/api/proxy?t=hls-full.sig1',
+            manifestProxyUrl: '/api/proxy?t=hls-manifest.sig2',
+            directUrl: 'https://cdn.example/master-direct.m3u8',
+            kind: 'hls',
+          },
+          {
+            ok: true,
+            url: '/api/proxy?t=dash-full.sig3',
+            manifestProxyUrl: '/api/proxy?t=dash-manifest.sig4',
+            kind: 'dash',
+          },
+          {
+            ok: true,
+            url: '/api/proxy?t=mp4-full.sig5',
+            manifestProxyUrl: '/api/proxy?t=mp4-manifest.sig6',
+            kind: 'mp4',
+          },
+          {
+            ok: true,
+            url: '/api/proxy?t=same.sig7',
+            manifestProxyUrl: '/api/proxy?t=same.sig7',
+            kind: 'hls',
+          },
+          {
+            ok: true,
+            url: '/api/proxy?t=abs-full.sig8',
+            manifestProxyUrl: 'https://cdn.example/api/proxy?t=abs-manifest.sig9',
+            kind: 'hls',
+          },
+          {
+            ok: true,
+            url: '/api/proxy?t=query-full.sig10',
+            manifestProxyUrl: '/api/proxy?t=query-manifest.sig11&extra=1',
+            kind: 'hls',
+          },
+          { ok: true, url: '/api/proxy?t=stale-full.sig12', kind: 'hls' },
+        ],
+      }),
+  });
+  assert.equal(out.ok, true);
+  assert.equal(out.dropped, 0);
+  assert.equal(out.sources.length, 7);
+  assert.equal(out.sources[0].manifestProxyUrl, '/api/proxy?t=hls-manifest.sig2');
+  assert.equal(out.sources[0].directUrl, 'https://cdn.example/master-direct.m3u8');
+  assert.equal(out.sources[1].manifestProxyUrl, '/api/proxy?t=dash-manifest.sig4');
+  for (const i of [2, 3, 4, 5, 6]) {
+    assert.equal(
+      Object.hasOwn(out.sources[i], 'manifestProxyUrl'),
+      false,
+      `source ${out.sources[i].id}`,
+    );
+  }
+  assert.equal(sources[0].manifestProxyUrl, '/api/proxy?t=stale.sig', 'input sources are not mutated');
+});
+
 test('enrichStremioSources batches at 20 with bounded concurrency and keeps order', async () => {
   assert.equal(STREMIO_ENRICH_CONCURRENCY, 2);
   const count = STREMIO_ENRICH_BATCH_SIZE * 2 + 3;

@@ -143,14 +143,24 @@ function kindFromDisposition(raw) {
   return extensionKind(`/${name}`);
 }
 
-function signedProxyUrl(target, headers) {
-  const token = signProxyToken(target, headers, config.proxyTokenTtlMs, { crossHost: true });
+function signedProxyUrl(target, headers, { manifestOnly = false } = {}) {
+  const token = signProxyToken(target, headers, config.proxyTokenTtlMs, {
+    crossHost: true,
+    ...(manifestOnly ? { manifestOnly: true } : {}),
+  });
   return `/api/proxy?t=${token}`;
 }
 
-/** Signs the proxy URL and exposes the raw target as directUrl only when no headers are needed. */
+/**
+ * Signs the proxy URL and exposes the raw target as directUrl only when no headers are needed.
+ * HLS/DASH also get a manifest-only proxy URL so the browser can fetch just the manifest
+ * through Reelraid and its segments directly from the provider.
+ */
 function signedMediaResult(target, kind, headers) {
   const result = { ok: true, url: signedProxyUrl(target, headers), kind };
+  if (kind === 'hls' || kind === 'dash') {
+    result.manifestProxyUrl = signedProxyUrl(target, headers, { manifestOnly: true });
+  }
   if (Object.keys(headers).length === 0) result.directUrl = target;
   return result;
 }

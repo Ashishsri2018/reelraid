@@ -186,8 +186,16 @@ test('resolveStremioItem signs direct media with cross-host capability and sanit
   const hls = await resolveStremioItem({ url: 'https://93.184.216.34/master.m3u8', resolve: false });
   assert.equal(hls.ok, true);
   assert.equal(hls.kind, 'hls');
-  assert.deepEqual(proxyPayload(hls.url).h, {});
+  const hlsFull = proxyPayload(hls.url);
+  assert.equal(hlsFull.m, false);
+  assert.equal(hlsFull.x, true);
+  assert.deepEqual(hlsFull.h, {});
   assert.equal(hls.directUrl, 'https://93.184.216.34/master.m3u8');
+  const hlsManifest = proxyPayload(hls.manifestProxyUrl);
+  assert.equal(hlsManifest.u, 'https://93.184.216.34/master.m3u8');
+  assert.equal(hlsManifest.m, true);
+  assert.equal(hlsManifest.x, true);
+  assert.deepEqual(hlsManifest.h, {});
 
   // Disallowed headers are dropped by sanitization, so the stream needs no proxy headers.
   const droppedHeaders = await resolveStremioItem({
@@ -197,6 +205,8 @@ test('resolveStremioItem signs direct media with cross-host capability and sanit
   assert.equal(droppedHeaders.ok, true);
   assert.equal(droppedHeaders.directUrl, 'https://93.184.216.34/open.mp4');
   assert.deepEqual(proxyPayload(droppedHeaders.url).h, {});
+  assert.equal(Object.hasOwn(droppedHeaders, 'manifestProxyUrl'), false);
+  assert.equal(Object.hasOwn(res, 'manifestProxyUrl'), false);
   assert.equal(calls.length, 0);
 
   assert.deepEqual(await resolveStremioItem(null), { ok: false, error: 'Invalid stream link.' });
@@ -216,6 +226,62 @@ test('resolveStremioItem signs direct media with cross-host capability and sanit
     ok: false,
     error: 'Unsupported stream link.',
   });
+  assert.equal(calls.length, 0);
+});
+
+test('resolveStremioItem adds manifest-only proxy URLs only for HLS/DASH and keeps headers/tokens scoped', async () => {
+  const calls = installFetch(() => {
+    throw new Error('direct links must not fetch upstream');
+  });
+
+  for (const [path, kind] of [
+    ['movie.mp4', 'mp4'],
+    ['movie.mkv', 'mkv'],
+    ['movie.webm', 'webm'],
+    ['movie.mov', 'mov'],
+    ['master.m3u8', 'hls'],
+    ['manifest.mpd', 'dash'],
+  ]) {
+    const res = await resolveStremioItem({ url: `https://93.184.216.34/${path}`, resolve: false });
+    assert.equal(res.ok, true, path);
+    assert.equal(res.kind, kind, path);
+    const full = proxyPayload(res.url);
+    assert.equal(full.m, false, `${path} full token must not be manifest-only`);
+    assert.equal(full.u, `https://93.184.216.34/${path}`);
+    assert.equal(res.directUrl, `https://93.184.216.34/${path}`);
+    if (kind === 'hls' || kind === 'dash') {
+      const manifest = proxyPayload(res.manifestProxyUrl);
+      assert.equal(manifest.u, `https://93.184.216.34/${path}`, path);
+      assert.equal(manifest.x, true, path);
+      assert.equal(manifest.m, true, path);
+      assert.deepEqual(manifest.h, {}, path);
+    } else {
+      assert.equal(Object.hasOwn(res, 'manifestProxyUrl'), false, path);
+    }
+  }
+
+  for (const [path, kind] of [
+    ['headers.m3u8', 'hls'],
+    ['headers.mpd', 'dash'],
+  ]) {
+    const res = await resolveStremioItem({
+      url: `https://93.184.216.34/${path}`,
+      resolve: false,
+      headers: { Referer: 'https://ref.example/', Cookie: 'drop-me' },
+    });
+    assert.equal(res.ok, true, path);
+    assert.equal(res.kind, kind, path);
+    const full = proxyPayload(res.url);
+    assert.equal(full.m, false, path);
+    assert.equal(full.x, true, path);
+    assert.deepEqual(full.h, { Referer: 'https://ref.example/' }, path);
+    const manifest = proxyPayload(res.manifestProxyUrl);
+    assert.equal(manifest.u, `https://93.184.216.34/${path}`, path);
+    assert.equal(manifest.x, true, path);
+    assert.equal(manifest.m, true, path);
+    assert.deepEqual(manifest.h, { Referer: 'https://ref.example/' }, path);
+    assert.equal(Object.hasOwn(res, 'directUrl'), false, path);
+  }
   assert.equal(calls.length, 0);
 });
 

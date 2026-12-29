@@ -8,9 +8,11 @@ import {
   directPlaybackUrl,
   downloadFileName,
   downloadFileTarget,
+  fallbackTransportAfter,
   isSafeMediaUrl,
   loadDashLibrary,
   loadHlsLibrary,
+  manifestPlaybackUrl,
   needsDirectConsent,
   sourceCodecsSupported,
   resolvePendingConsent,
@@ -18,6 +20,7 @@ import {
   saverProfile,
   shouldFallbackToProxy,
   sourcePlaybackUrl,
+  sourceTransport,
 } from '../public/js/player.js';
 
 const directSource = {
@@ -26,6 +29,23 @@ const directSource = {
   kind: 'mp4',
   url: '/api/proxy?t=signed-token',
   directUrl: 'https://cdn.example/movie.mp4',
+};
+
+const manifestSource = {
+  id: 'p:hls',
+  mode: 'direct',
+  kind: 'hls',
+  url: '/api/proxy?t=fulltoken.sig1',
+  directUrl: 'https://cdn.example/master.m3u8',
+  manifestProxyUrl: '/api/proxy?t=manifesttoken.sig2',
+};
+
+const headerManifestSource = {
+  id: 'p:dash',
+  mode: 'direct',
+  kind: 'dash',
+  url: '/api/proxy?t=fulltoken.sig3',
+  manifestProxyUrl: '/api/proxy?t=manifesttoken.sig4',
 };
 
 /* ------------------------------------------------------------------ */
@@ -123,6 +143,132 @@ test('sourcePlaybackUrl uses directUrl only after approval and never after fallb
   assert.equal(sourcePlaybackUrl(null, { consent: 'allow' }), '');
 });
 
+test('manifestPlaybackUrl accepts only distinct signed proxy URLs on HLS/DASH sources', () => {
+  assert.equal(manifestPlaybackUrl(manifestSource), manifestSource.manifestProxyUrl);
+  assert.equal(manifestPlaybackUrl(headerManifestSource), headerManifestSource.manifestProxyUrl);
+  assert.equal(manifestPlaybackUrl({ ...manifestSource, kind: 'mp4' }), '');
+  assert.equal(manifestPlaybackUrl({ ...manifestSource, kind: 'mkv' }), '');
+  assert.equal(manifestPlaybackUrl({ ...manifestSource, mode: 'embed' }), '');
+  assert.equal(manifestPlaybackUrl({ ...manifestSource, manifestProxyUrl: manifestSource.url }), '');
+  for (const bad of [
+    'https://evil.example/api/proxy?t=abc.sig',
+    '/api/other?t=abc.sig',
+    '/api/proxy?t=abc',
+    '/api/proxy?t=abc.sig&x=1',
+    '/api/proxy?t=a.b.c',
+    '/api/proxy?t=bad token.sig',
+    ' /api/proxy?t=abc.sig',
+    `/api/proxy?t=${'a'.repeat(8200)}.sig`,
+    123,
+    null,
+    '',
+  ]) {
+    assert.equal(
+      manifestPlaybackUrl({ ...manifestSource, manifestProxyUrl: bad }),
+      '',
+      String(bad).slice(0, 40),
+    );
+  }
+  assert.equal(manifestPlaybackUrl(null), '');
+});
+
+test('sourceTransport follows the direct -> manifest-only -> full proxy chain', () => {
+  // Pending direct consent keeps a direct-capable source on the full proxy until allowed.
+  assert.equal(sourceTransport(manifestSource), 'proxy');
+  assert.equal(sourceTransport(manifestSource, { consent: '' }), 'proxy');
+  assert.equal(sourceTransport(manifestSource, { consent: 'deny' }), 'proxy');
+  assert.equal(sourceTransport(manifestSource, { consent: 'allow' }), 'direct');
+  assert.equal(sourceTransport(manifestSource, { consent: 'allow', manifestFallback: true }), 'manifest');
+  assert.equal(
+    sourceTransport(manifestSource, { consent: 'allow', manifestFallback: true, proxyFallback: true }),
+    'proxy',
+  );
+  assert.equal(sourceTransport(manifestSource, { consent: 'allow', proxyFallback: true }), 'proxy');
+  assert.equal(sourceTransport(manifestSource, { consent: 'deny', manifestFallback: true }), 'proxy');
+
+  // Header-bearing HLS/DASH (no directUrl) starts with manifest-only unless consent is denied.
+  assert.equal(sourceTransport(headerManifestSource), 'manifest');
+  assert.equal(sourceTransport(headerManifestSource, { consent: 'allow' }), 'manifest');
+  assert.equal(sourceTransport(headerManifestSource, { consent: 'deny' }), 'proxy');
+  assert.equal(sourceTransport(headerManifestSource, { manifestFallback: true }), 'manifest');
+  assert.equal(sourceTransport(headerManifestSource, { proxyFallback: true }), 'proxy');
+  assert.equal(sourceTransport(headerManifestSource, { consent: 'deny', proxyFallback: true }), 'proxy');
+
+  // Invalid manifest URL falls back to the full proxy for header-bearing sources.
+  assert.equal(sourceTransport({ ...headerManifestSource, manifestProxyUrl: 'https://evil.example/x' }), 'proxy');
+
+  // Non-manifest kinds ignore manifestProxyUrl.
+  assert.equal(sourceTransport({ ...manifestSource, kind: 'mp4' }, { consent: 'allow' }), 'direct');
+  assert.equal(sourceTransport({ ...manifestSource, kind: 'mp4' }, { consent: '' }), 'proxy');
+  assert.equal(
+    sourceTransport({ ...manifestSource, kind: 'mp4' }, { consent: 'allow', manifestFallback: true }),
+    'proxy',
+  );
+
+  // Embeds and malformed sources have no managed transport.
+  assert.equal(sourceTransport({ ...manifestSource, mode: 'embed' }), '');
+  assert.equal(sourceTransport(null), '');
+  assert.equal(
+    sourceTransport({ mode: 'direct', kind: 'hls', directUrl: manifestSource.directUrl }, { consent: 'deny' }),
+    '',
+  );
+});
+
+test('fallbackTransportAfter advances one transport at a time', () => {
+  assert.equal(fallbackTransportAfter(manifestSource, 'direct', { consent: 'allow' }), 'manifest');
+  assert.equal(
+    fallbackTransportAfter(manifestSource, 'direct', { consent: 'allow', manifestFallback: true }),
+    'proxy',
+  );
+  assert.equal(
+    fallbackTransportAfter(manifestSource, 'manifest', { consent: 'allow', manifestFallback: true }),
+    'proxy',
+  );
+  assert.equal(
+    fallbackTransportAfter(manifestSource, 'manifest', {
+      consent: 'allow',
+      manifestFallback: true,
+      proxyFallback: true,
+    }),
+    '',
+  );
+  assert.equal(fallbackTransportAfter(manifestSource, 'proxy', { consent: 'allow' }), '');
+  assert.equal(fallbackTransportAfter(manifestSource, 'direct', { consent: 'allow', proxyFallback: true }), '');
+  assert.equal(fallbackTransportAfter(manifestSource, 'direct', { consent: 'deny' }), '');
+  assert.equal(fallbackTransportAfter(manifestSource, 'direct', { consent: '' }), '');
+  assert.equal(fallbackTransportAfter({ ...manifestSource, kind: 'mp4' }, 'direct', { consent: 'allow' }), 'proxy');
+  assert.equal(fallbackTransportAfter(headerManifestSource, 'manifest', {}), 'proxy');
+  assert.equal(fallbackTransportAfter(headerManifestSource, 'manifest', { consent: 'deny' }), '');
+  assert.equal(fallbackTransportAfter(headerManifestSource, 'direct', { consent: 'allow' }), '');
+  assert.equal(fallbackTransportAfter({ ...manifestSource, url: '' }, 'direct', { consent: 'allow' }), '');
+  assert.equal(fallbackTransportAfter({ ...manifestSource, kind: 'mp4' }, 'manifest', { consent: 'allow' }), '');
+  assert.equal(fallbackTransportAfter(null, 'direct', { consent: 'allow' }), '');
+  assert.equal(fallbackTransportAfter({ ...manifestSource, mode: 'embed' }, 'direct', { consent: 'allow' }), '');
+});
+
+test('sourcePlaybackUrl resolves each manifest-only transport step', () => {
+  assert.equal(sourcePlaybackUrl(manifestSource, { consent: 'allow' }), manifestSource.directUrl);
+  assert.equal(
+    sourcePlaybackUrl(manifestSource, { consent: 'allow', manifestFallback: true }),
+    manifestSource.manifestProxyUrl,
+  );
+  assert.equal(
+    sourcePlaybackUrl(manifestSource, { consent: 'allow', manifestFallback: true, proxyFallback: true }),
+    manifestSource.url,
+  );
+  assert.equal(sourcePlaybackUrl(headerManifestSource), headerManifestSource.manifestProxyUrl);
+  assert.equal(sourcePlaybackUrl(headerManifestSource, { consent: 'deny' }), headerManifestSource.url);
+  assert.equal(
+    sourcePlaybackUrl(headerManifestSource, { proxyFallback: true }),
+    headerManifestSource.url,
+  );
+  // Invalid manifestProxyUrl is ignored.
+  assert.equal(
+    sourcePlaybackUrl({ ...headerManifestSource, manifestProxyUrl: 'https://evil.example/m.m3u8' }),
+    headerManifestSource.url,
+  );
+});
+
 test('needsDirectConsent requires an explicit choice for sources with a directUrl', () => {
   assert.equal(needsDirectConsent(directSource), true);
   assert.equal(needsDirectConsent(directSource, ''), true);
@@ -170,9 +316,10 @@ test('resolvePendingConsent resolves by identity despite index shifts and drops 
   assert.equal(resolvePendingConsent({ index: 1, auto: false }, [a, b]).source, b);
 });
 
-test('transport vs non-transport failure wording stays retryable (fallback provenance is attemptedDirect)', () => {
-  // shouldFallbackToProxy itself is provenance-agnostic; the player additionally
-  // requires attemptedDirect (current load used directUrl). Guard that combination:
+test('transport vs non-transport failure wording stays retryable (fallback provenance is activeTransport)', () => {
+  // shouldFallbackToProxy itself is provenance-agnostic; the player tracks the
+  // current load's transport in activeTransport and advances one step at a time
+  // through fallbackTransportAfter. Guard both pieces of that contract:
   assert.equal(shouldFallbackToProxy(directSource, { consent: 'allow' }), true);
   assert.equal(shouldFallbackToProxy(directSource, { consent: 'allow', proxyFallback: true }), false);
   // A source already on its proxy attempt (proxyFallback set) never re-fires.

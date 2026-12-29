@@ -16,6 +16,7 @@ process.env.REELRAID_ALLOW_PRIVATE_FETCH = '1'; // probe tests target a local mo
 process.env.FFPROBE_PATH = path.join(dataDir, 'missing-ffprobe'); // force container/content-type checks
 
 const providers = await import('../server/providers.js');
+const { verifyProxyToken } = await import('../server/auth.js');
 const { mapWithConcurrency } = await import('../server/util.js');
 const {
   DEFAULT_EMBED_PROVIDERS,
@@ -292,11 +293,95 @@ test('direct providers expose directUrl only when no upstream headers are requir
     assert.equal(plain.directUrl, `${base}/plain.mp4?tmdb=550`);
     assert.equal(withHeaders.url.startsWith('/api/proxy?t='), true);
     assert.equal(Object.hasOwn(withHeaders, 'directUrl'), false);
+    assert.equal(Object.hasOwn(plain, 'manifestProxyUrl'), false);
+    assert.equal(Object.hasOwn(withHeaders, 'manifestProxyUrl'), false);
     // Direct providers sort ahead of embeds by priority.
     assert.deepEqual(sources.slice(0, 2).map((s) => s.providerId), ['direct-plain', 'direct-headers']);
   } finally {
     deleteProvider('direct-plain');
     deleteProvider('direct-headers');
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('direct HLS/DASH providers expose signed manifest-only proxy URLs', async () => {
+  const hlsBody = '#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4.0,\nseg-000.ts\n#EXT-X-ENDLIST';
+  const dashBody = [
+    "<?xml version='1.0' encoding='UTF-8'?>",
+    "<MPD type='static' mediaPresentationDuration='PT60S'>",
+    '<Period>',
+    "<AdaptationSet mimeType='video/mp4'>",
+    "<SegmentTemplate timescale='1' media='seg-$Number$.m4s' initialization='init.m4s'/>",
+    "<Representation id='v1' bandwidth='1000000'/>",
+    '</AdaptationSet>',
+    '</Period>',
+    '</MPD>',
+  ].join('\n');
+  const server = http.createServer((req, res) => {
+    const pathname = new URL(req.url, 'http://127.0.0.1').pathname;
+    if (!/\.(m3u8|mpd)$/.test(pathname)) {
+      res.writeHead(404, { 'Content-Type': 'text/plain' });
+      res.end('missing');
+      return;
+    }
+    if (pathname.includes('-headers.') && req.headers.referer !== 'https://ref.example/') {
+      res.writeHead(403, { 'Content-Type': 'text/plain' });
+      res.end('missing referer');
+      return;
+    }
+    if (pathname.endsWith('.m3u8')) {
+      res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
+      res.end(hlsBody);
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/dash+xml' });
+    res.end(dashBody);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const rows = [
+    { id: 'hls-plain', path: '/hls-plain.m3u8', kind: 'hls', priority: 5, headers: null },
+    { id: 'dash-plain', path: '/dash-plain.mpd', kind: 'dash', priority: 6, headers: null },
+    { id: 'hls-headers', path: '/hls-headers.m3u8', kind: 'hls', priority: 7, headers: { Referer: 'https://ref.example/' } },
+    { id: 'dash-headers', path: '/dash-headers.mpd', kind: 'dash', priority: 8, headers: { Referer: 'https://ref.example/' } },
+  ];
+  try {
+    for (const row of rows) {
+      saveProvider({
+        id: row.id,
+        name: row.id,
+        kind: 'direct',
+        movieUrl: `${base}${row.path}?tmdb={tmdb}`,
+        priority: row.priority,
+        ...(row.headers ? { headers: row.headers } : {}),
+      });
+    }
+    const { sources, skipped } = await resolveSources(movieRow);
+    for (const row of rows) {
+      const source = sources.find((s) => s.providerId === row.id);
+      assert.ok(source, `${row.id} should resolve (${JSON.stringify(skipped)})`);
+      assert.equal(source.kind, row.kind, row.id);
+      const target = `${base}${row.path}?tmdb=550`;
+      const full = verifyProxyToken(source.url.slice('/api/proxy?t='.length));
+      assert.ok(full, row.id);
+      assert.equal(full.u, target, row.id);
+      assert.equal(full.m, false, row.id);
+      const manifest = verifyProxyToken(source.manifestProxyUrl.slice('/api/proxy?t='.length));
+      assert.ok(manifest, row.id);
+      assert.equal(manifest.u, target, row.id);
+      assert.equal(manifest.m, true, row.id);
+      if (row.headers) {
+        assert.equal(full.h.Referer, 'https://ref.example/', row.id);
+        assert.equal(manifest.h.Referer, 'https://ref.example/', row.id);
+        assert.equal(Object.hasOwn(source, 'directUrl'), false, row.id);
+      } else {
+        assert.deepEqual(full.h, {}, row.id);
+        assert.deepEqual(manifest.h, {}, row.id);
+        assert.equal(source.directUrl, target, row.id);
+      }
+    }
+  } finally {
+    for (const row of rows) deleteProvider(row.id);
     await new Promise((resolve) => server.close(resolve));
   }
 });

@@ -448,3 +448,23 @@ Running log of changes shipped each session.
 
 - Remaining accepted residuals in `bugs.md`: M1 (negative cache/eviction), L5, L6, L8, L28 (`h()` `html:` static caller only), L32, L40.
 - Commits on `main`; no push/deploy.
+
+## 2026-12-29 — Manifest-only proxy + direct→manifest→full transport chain
+
+### What changed
+
+- **Tokens (`server/auth.js`)** — `signProxyToken(..., { manifestOnly: true })` sets `m: 1`; `verifyProxyToken` returns `m: boolean`. `m` tokens are rejected with `403 bad_token` on `/api/proxy/p/:token/...` and `resolvePathProxyTarget` returns `null` for `payload.m === true`.
+- **Manifest-only handler (`server/proxy.js`)** — `m` tokens always fetch GET (ignoring Range/`dl=1`), skip byte/tail caches and attachment disposition, forward provider headers, validate HLS/DASH (8 MiB declared / 4 MiB text cap), and return the manifest rewritten to absolute direct URLs: HLS (`rewriteManifest` `manifestOnly`) resolves relative/protocol-relative/query refs, leaves `data:`/`blob:`/`skd:` intact, rejects private/credentialed/non-http refs with `HlsError('hls_unsupported')`; DASH (`rewriteDash` `manifestOnly`) normalizes templates/media/BaseURL refs to absolute direct URLs, preserves `$…$` tokens and query-bearing BaseURLs, allows public cross-host refs, XML-escapes, rejects unsafe refs with `dash_unsupported`. Errors: `not_manifest`/`not_hls`/`not_dash`/`manifest_too_large`/`upstream_error`; responses use `Cache-Control: private, max-age=10`.
+- **Emission (`server/providers.js`, `server/stremio-media.js`)** — direct HLS/DASH providers and Stremio HLS/DASH results emit a distinct `manifestProxyUrl` (`{ manifestOnly: true }`, Stremio also `{ crossHost: true }`) alongside the full-proxy `url`; omitted for progressive formats.
+- **Client (`public/js/player.js`, `public/js/stremio.js`)** — strict `manifestPlaybackUrl` validation; `sourceTransport` / `fallbackTransportAfter` / extended `sourcePlaybackUrl` implement direct → manifest-only (HLS/DASH) → full proxy, with header-bearing HLS/DASH starting manifest-only unless consent is `'deny'`. Per-player `manifestFallback`/`proxyFallback` Sets reset on `selectSource`, auto-failover re-entry, `tryNextFailed`, `retryAll`; consent buttons **Play direct** / **Use full proxy** with chain explanation; `activeTransport` provenance; codec failures skip transport retries; dead `activeSourceUrl` removed. `enrichStremioSources` validates/copies `manifestProxyUrl` only for HLS/DASH as a strict signed URL distinct from `url`, deleting stale/invalid values.
+- **Docs/admin (`public/js/admin.js`, `README.md`, `architecture.md`, `known-issues.md`, `AGENTS.md`)** — updated for the chain, token capability, Stremio validation, and test lists.
+
+### Verification
+
+- `npm test`: 183/183 pass across 15 suites (~26.4 s).
+- `git diff --check` clean; all 17 touched files committed on `main`.
+
+### Decisions / open follow-ups
+
+- Header-bearing HLS/DASH manifest-only fetches the manifest with provider headers server-side, but browser segment requests carry no provider headers; providers requiring headers on segments fall back to full proxy at playback time.
+- No push/deploy.
