@@ -300,11 +300,12 @@ function escapeRegExp(text) {
 }
 
 /**
- * Matches a decoded request path against a sentinel template path
- * (`/seg/__rrp0__.m4s`). Returns the captured identifier values in order, or
- * null when the path does not match the template shape or a captured value is
- * unsafe. Comparison is against the full pathname, so a token cannot be
- * replayed against sibling upstream paths.
+ * Matches a decoded request path (or pathname + query string) against a
+ * sentinel template (`/seg/__rrp0__.m4s?token=__rrp1__`). Returns the captured
+ * identifier values in order, or null when the request does not match the
+ * template shape or a captured value is unsafe. Comparison is against the
+ * full path, so a token cannot be replayed against sibling upstream paths or
+ * with attacker-chosen query parameters.
  */
 export function matchTemplatePath(templatePath, requestPath) {
   const pattern = '^' + escapeRegExp(String(templatePath || '')).replace(/__rrp\d+__/g, '([^/]+)') + '$';
@@ -361,8 +362,20 @@ export function rewriteDashManifest(text, tokens, manifestUrl, signRef) {
   const currentBaseAllowed = () => stack[stack.length - 1].baseAllowed !== false;
 
   const resolveAbs = (ref, base) => {
+    // A query string on an enclosing <BaseURL> (e.g. `?token=...`) applies to
+    // relative child refs; WHATWG URL resolution would otherwise drop it.
+    let target = String(ref || '');
+    const isAbsolute = /^[a-z][a-z0-9+.-]*:/i.test(target) || target.startsWith('//');
+    if (!isAbsolute && !/[?#]/.test(target)) {
+      try {
+        const search = new URL(base).search;
+        if (search) target += search;
+      } catch {
+        /* base validated below */
+      }
+    }
     try {
-      return new URL(ref, base).href;
+      return new URL(target, base).href;
     } catch {
       return null;
     }
@@ -379,12 +392,8 @@ export function rewriteDashManifest(text, tokens, manifestUrl, signRef) {
       if (/^[a-z][a-z0-9+.-]*:/i.test(raw) || raw.startsWith('//')) return;
       const base = currentBase();
       if (templateIdentifiersIn(base).length) return;
-      let absTemplate;
-      try {
-        absTemplate = new URL(raw, base).href;
-      } catch {
-        return;
-      }
+      const absTemplate = resolveAbs(raw, base);
+      if (!absTemplate) return;
       const signed = signRef(absTemplate, { template: true, parentUrl: manifestUrl });
       if (signed) {
         edits.push({ start: attr.valueStart, end: attr.valueEnd, replacement: escapeXmlAttr(signed) });

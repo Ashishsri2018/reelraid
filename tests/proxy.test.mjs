@@ -1119,6 +1119,125 @@ test('rewriteDash XML-escapes rewritten refs with query strings', () => {
   assert.match(out, /media=['"]\/api\/proxy\/p\/[^'"]*\?token=\$Time\$&amp;x=1['"]/);
 });
 
+test('rewriteDash round-trips template query strings and query-bearing BaseURL children', () => {
+  const mpd = [
+    "<?xml version='1.0' encoding='UTF-8'?>",
+    "<MPD type='static' mediaPresentationDuration='PT60S'>",
+    `<BaseURL>http://${PUBLIC_IP}/dash/?token=base</BaseURL>`,
+    '<Period>',
+    "<AdaptationSet mimeType='video/mp4'>",
+    "<SegmentTemplate timescale='1' media='seg-$Number$.m4s?token=$Time$&amp;x=1' initialization='init-$RepresentationID$.m4s'/>",
+    "<Representation id='v1' bandwidth='1000000'/>",
+    '</AdaptationSet>',
+    "<AdaptationSet mimeType='audio/mp4'>",
+    "<SegmentTemplate timescale='1' media='audio.m4s?seq=$Time$'/>",
+    "<Representation id='a1' bandwidth='128000'/>",
+    '</AdaptationSet>',
+    '</Period>',
+    '</MPD>',
+  ].join('\n');
+  const out = rewriteDash(mpd, `http://${PUBLIC_IP}/dash/manifest.mpd`, {}, {});
+  const payloadFor = (url) => {
+    const rest = url.slice('/api/proxy/p/'.length);
+    const slash = rest.indexOf('/');
+    const token = slash === -1 ? rest : rest.slice(0, slash);
+    const payload = verifyProxyToken(token);
+    assert.ok(payload, `expected a path-proxy token in ${url}`);
+    return payload;
+  };
+
+  // Mixed path+query template: both sentinels are matched and substituted in order.
+  const mediaUrl = out.match(/media='([^']*seg-\$Number\$[^']*)'/)?.[1];
+  assert.ok(mediaUrl, out);
+  assert.match(mediaUrl, /\?token=\$Time\$&amp;x=1$/);
+  const mediaPayload = payloadFor(mediaUrl);
+  assert.equal(
+    resolvePathProxyTarget(mediaPayload, '/dash/seg-7.m4s?token=42&x=1'),
+    `http://${PUBLIC_IP}/dash/seg-7.m4s?token=42&x=1`,
+  );
+  assert.equal(resolvePathProxyTarget(mediaPayload, '/dash/seg-7.m4s?token=42&x=wrong'), null);
+  assert.equal(resolvePathProxyTarget(mediaPayload, '/dash/seg-7.m4s'), null);
+
+  // Query-only template: no sentinel in the pathname, one in the query string.
+  const audioUrl = out.match(/media='([^']*audio\.m4s[^']*)'/)?.[1];
+  assert.ok(audioUrl, out);
+  assert.match(audioUrl, /\?seq=\$Time\$$/);
+  const audioPayload = payloadFor(audioUrl);
+  assert.equal(
+    resolvePathProxyTarget(audioPayload, '/dash/audio.m4s?seq=99'),
+    `http://${PUBLIC_IP}/dash/audio.m4s?seq=99`,
+  );
+  assert.equal(resolvePathProxyTarget(audioPayload, '/dash/audio.m4s'), null);
+
+  // Child refs under a query-bearing BaseURL inherit its signed query.
+  const initUrl = out.match(/initialization='([^']+)'/)?.[1];
+  assert.ok(initUrl, out);
+  assert.match(initUrl, /\?token=base$/);
+  const initPayload = payloadFor(initUrl);
+  assert.equal(
+    resolvePathProxyTarget(initPayload, '/dash/init-v1.m4s?token=base'),
+    `http://${PUBLIC_IP}/dash/init-v1.m4s?token=base`,
+  );
+
+  // Plain BaseURL wrapper child resolution carries the signed BaseURL query.
+  const baseUrl = out.match(/<BaseURL>([^<]+)<\/BaseURL>/)?.[1];
+  assert.ok(baseUrl, out);
+  assert.match(baseUrl, /\?token=base$/);
+  const basePayload = payloadFor(baseUrl);
+  assert.equal(basePayload.u, `http://${PUBLIC_IP}/dash/?token=base`);
+  assert.equal(
+    resolvePathProxyTarget(basePayload, '/dash/seg-7.m4s'),
+    `http://${PUBLIC_IP}/dash/seg-7.m4s?token=base`,
+  );
+  assert.equal(
+    resolvePathProxyTarget(basePayload, '/dash/seg-7.m4s?x=1'),
+    `http://${PUBLIC_IP}/dash/seg-7.m4s?token=base&x=1`,
+  );
+});
+
+test('proxy preserves query strings in DASH template path requests', async () => {
+  const mpd = [
+    "<?xml version='1.0' encoding='UTF-8'?>",
+    "<MPD type='static' mediaPresentationDuration='PT60S'>",
+    `<BaseURL>http://${PUBLIC_IP}/dash/</BaseURL>`,
+    '<Period>',
+    "<AdaptationSet mimeType='video/mp4'>",
+    "<SegmentTemplate timescale='1' media='seg-$Number$.m4s?token=$Time$&amp;x=1'/>",
+    "<Representation id='v1' bandwidth='1000000'/>",
+    '</AdaptationSet>',
+    '</Period>',
+    '</MPD>',
+  ].join('\n');
+  const calls = stubUpstream(({ url }) => {
+    if (url === `http://${PUBLIC_IP}/dash/manifest.mpd`) {
+      return new Response(mpd, { status: 200, headers: { 'Content-Type': 'application/dash+xml' } });
+    }
+    if (url === `http://${PUBLIC_IP}/dash/seg-7.m4s?token=42&x=1`) {
+      return new Response(bytes(4, 2), { status: 200, headers: { 'Content-Type': 'video/iso.segment' } });
+    }
+    return new Response('missing', { status: 404 });
+  });
+  try {
+    clearProxyCache();
+    const token = signProxyToken(`http://${PUBLIC_IP}/dash/manifest.mpd`);
+    const manifest = await requestProxy(token);
+    assert.equal(manifest.status, 200);
+    const mediaUrl = manifest.text
+      .match(/media='([^']+)'/)?.[1]
+      .replace(/&amp;/g, '&')
+      .replace('$Number$', '7')
+      .replace('$Time$', '42');
+    assert.ok(mediaUrl, manifest.text);
+    const seg = await realFetch(`${baseUrl}${mediaUrl}`);
+    assert.equal(seg.status, 200);
+    assert.deepEqual([...Buffer.from(await seg.arrayBuffer())], [4, 2]);
+    assert.ok(calls.some((c) => c.url === `http://${PUBLIC_IP}/dash/seg-7.m4s?token=42&x=1`), JSON.stringify(calls.map((c) => c.url)));
+  } finally {
+    globalThis.fetch = realFetch;
+    clearProxyCache();
+  }
+});
+
 test('rewriteDash leaves cross-host refs untouched without crossHost', () => {
   const foreign = DASH_MPD.replace(`http://${PUBLIC_IP}/dash/`, 'https://cdn.example/dash/');
   const out = rewriteDash(foreign, `http://${PUBLIC_IP}/manifest.mpd`, {}, {});

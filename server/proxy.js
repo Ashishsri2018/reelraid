@@ -900,43 +900,66 @@ function attachmentDisposition(url, contentType, requested = '') {
   return `attachment; filename="${ascii}"; filename*=UTF-8''${encoded}`;
 }
 
+function mergeSearches(...searches) {
+  const seen = new Set();
+  const parts = [];
+  for (const search of searches) {
+    if (!search || search === '?') continue;
+    for (const part of String(search).replace(/^\?/, '').split('&')) {
+      if (!part || seen.has(part)) continue;
+      seen.add(part);
+      parts.push(part);
+    }
+  }
+  return parts.length ? `?${parts.join('&')}` : '';
+}
+
 /**
  * Resolves a path-proxy request (`/api/proxy/p/<token><suffix>`) to a concrete
- * upstream URL. When the signed URL carries `__rrpN__` sentinels, the suffix
- * (with dash.js-substituted identifier values) is matched against the sentinel
+ * upstream URL. The suffix may include a query string. When the signed URL
+ * carries `__rrpN__` sentinels (in pathname and/or query), the suffix (with
+ * dash.js-substituted identifier values) is matched against the full sentinel
  * template and the values substituted; otherwise the suffix is appended to
- * the signed directory. Returns null when the request does not match the
- * signed shape (the handler then answers bad_token).
+ * the signed directory, carrying any signed BaseURL query into child requests.
+ * Returns null when the request does not match the signed shape (the handler
+ * then answers bad_token).
  */
 export function resolvePathProxyTarget(payload, suffix) {
   const signed = new URL(payload.u);
   const suffixText = String(suffix || '');
   if (!suffixText || suffixText.includes('\\') || /[\u0000-\u001f\u007f]/.test(suffixText)) return null;
-  if (templateIdentifiersIn(signed.pathname).length) return null;
+  const qAt = suffixText.indexOf('?');
+  const requestPath = qAt >= 0 ? suffixText.slice(0, qAt) : suffixText;
+  const requestQuery = qAt >= 0 ? suffixText.slice(qAt) : '';
+  if (templateIdentifiersIn(signed.pathname + signed.search).length) return null;
 
   const signedPath = signed.pathname;
-  const sentinelIdx = signedPath.indexOf('__rrp');
+  const signedFull = signedPath + signed.search;
+  const sentinelIdx = signedFull.indexOf('__rrp');
   if (sentinelIdx >= 0) {
-    const templatePath = signedPath;
-    const requestPath = suffixText.startsWith('/') ? suffixText : `/${suffixText}`;
-    const values = matchTemplatePath(templatePath, requestPath);
+    const requestFull = (requestPath.startsWith('/') ? requestPath : `/${requestPath}`) + requestQuery;
+    const values = matchTemplatePath(signedFull, requestFull);
     if (!values) return null;
-    const substituted = substituteSentinelValues(signedPath, values);
+    const substituted = substituteSentinelValues(signedFull, values);
     if (!substituted) return null;
     const target = new URL(substituted, `${signed.protocol}//${signed.host}`);
     target.host = signed.host;
     target.protocol = signed.protocol;
-    target.search = substituteSentinelValues(signed.search, values) ?? signed.search;
     return target.href;
   }
   // A path request against a plain (non-sentinel) token must target the
   // signed URL itself (empty suffix) or a path under its directory.
-  if (suffixText === '/') return signed.href;
+  if (requestPath === '/') {
+    if (!requestQuery) return signed.href;
+    const target = new URL(signed.href);
+    target.search = mergeSearches(signed.search, requestQuery);
+    return target.href;
+  }
 
   // BaseURL wrapper: suffix relative to the signed URL's directory.
-  let rel = suffixText;
+  let rel = requestPath;
   try {
-    rel = decodeURIComponent(suffixText);
+    rel = decodeURIComponent(requestPath);
   } catch {
     /* keep raw */
   }
@@ -951,6 +974,7 @@ export function resolvePathProxyTarget(payload, suffix) {
     return null;
   }
   if (!target.pathname.startsWith(baseDir)) return null;
+  target.search = mergeSearches(signed.search, target.search, requestQuery);
   return target.href;
 }
 
@@ -969,16 +993,17 @@ export async function proxyHandler(req, res) {
     if (markerAt === -1) {
       return res.status(403).json({ error: { code: 'bad_token', message: 'Stream link is invalid or expired. Reload the page.' } });
     }
-    let suffix = rawUrl.slice(markerAt + marker.length);
+    const suffix = rawUrl.slice(markerAt + marker.length);
     const qAt = suffix.indexOf('?');
-    if (qAt >= 0) suffix = suffix.slice(0, qAt);
-    let decoded = suffix;
+    const rawPath = qAt >= 0 ? suffix.slice(0, qAt) : suffix;
+    const rawQuery = qAt >= 0 ? suffix.slice(qAt) : '';
+    let decodedPath = rawPath;
     try {
-      decoded = decodeURIComponent(suffix);
+      decodedPath = decodeURIComponent(rawPath);
     } catch {
       /* keep raw segment */
     }
-    const target = resolvePathProxyTarget(verified, decoded);
+    const target = resolvePathProxyTarget(verified, decodedPath + rawQuery);
     if (!target) {
       return res.status(403).json({ error: { code: 'bad_token', message: 'Stream link is invalid or expired. Reload the page.' } });
     }
