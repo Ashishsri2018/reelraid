@@ -2141,8 +2141,8 @@ textarea.input {
 
 .watch-sources-head {
   display: flex;
-  flex-direction: column;
-  gap: 4px;
+  align-items: center;
+  gap: 6px;
   margin-bottom: 10px;
 }
 
@@ -2226,28 +2226,34 @@ textarea.input {
   display: none;
 }
 
-.source-pref-wrap {
+.source-pref-wrap,
+.source-info-wrap {
   display: inline-flex;
   align-items: center;
 }
 
-.source-pref-trigger {
+.source-pref-trigger,
+.source-info-trigger {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 19px;
   height: 19px;
   padding: 0;
-  border: 1px solid rgba(255, 194, 75, 0.42);
   border-radius: 50%;
+  line-height: 1;
+  transition:
+    background 0.15s,
+    border-color 0.15s,
+    color 0.15s;
+}
+
+.source-pref-trigger {
+  border: 1px solid rgba(255, 194, 75, 0.42);
   background: var(--warn-bg);
   color: var(--warn);
   font-size: 12px;
   font-weight: 800;
-  line-height: 1;
-  transition:
-    background 0.15s,
-    border-color 0.15s;
 }
 
 .source-pref-trigger:hover,
@@ -2256,18 +2262,41 @@ textarea.input {
   border-color: rgba(255, 194, 75, 0.68);
 }
 
-.source-pref-note {
+.source-info-trigger {
+  border: 1px solid var(--line-strong);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--muted);
+}
+
+.source-info-trigger:hover,
+.source-info-trigger[aria-expanded='true'] {
+  background: var(--surface-3);
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+
+.source-pref-note,
+.source-info-note {
   position: fixed;
   z-index: 70;
   width: min(300px, calc(100vw - 16px));
   padding: 10px 12px;
   border-radius: var(--radius-sm);
-  border: 1px solid rgba(255, 194, 75, 0.3);
-  background: rgba(14, 16, 22, 0.98);
-  color: #ffd27a;
   font-size: 12.5px;
   line-height: 1.5;
   box-shadow: 0 14px 34px rgba(0, 0, 0, 0.55);
+}
+
+.source-pref-note {
+  border: 1px solid rgba(255, 194, 75, 0.3);
+  background: rgba(14, 16, 22, 0.98);
+  color: #ffd27a;
+}
+
+.source-info-note {
+  border: 1px solid var(--line-strong);
+  background: rgba(14, 16, 22, 0.98);
+  color: var(--text-2);
 }
 
 .source-pref-note p + p {

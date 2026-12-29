@@ -56,7 +56,7 @@ Copy `.env.example` to `.env` and edit. Real environment variables take preceden
 | `PORT` | `8080` | HTTP port |
 | `HOST` | `0.0.0.0` | Bind address |
 | `SITE_NAME` | `Reelraid` | Site name in the UI, `/api/config`, admin |
-| `SITE_TAGLINE` | `Movies and series. Press play.` | Home page tagline |
+| `SITE_TAGLINE` | `Movies and series. Press play.` | Site tagline in the document title and `/api/config` (the footer shows only the site name) |
 | `DATA_DIR` | `data` | Directory for DB, `secret.key`, `admin-token.txt` (relative to project root) |
 | `DB_FILE` | `$DATA_DIR/reelraid.db` | SQLite database path |
 | `ADMIN_TOKEN` | generated → `data/admin-token.txt` | Bearer token for `/api/admin/*` and the admin login |

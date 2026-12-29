@@ -338,3 +338,22 @@ Running log of changes shipped each session.
 - Deferred: live Battery/connection-change listeners, TMDB stale-while-revalidate server refresh, Docker healthcheck interval, opt-in tail-prefetch flag.
 - Existing tradeoffs kept: 30 s progress cadence, default MP4 tail prefetch, `no-cache` asset revalidation, hidden-tab embeds (iframes keep running).
 - Commit on `main`; no push/deploy unless requested.
+
+## 2026-12-29 — Watch Sources help popover + minimal footer
+
+### What changed
+
+- **`public/js/views.js`** — extracted shared `createAnchoredPopover()` for source preference notices and the new Sources help popover; replaced the inline `.form-hint` under Sources with an `i` icon button beside the Sources heading. The icon opens `.source-info-note` with the provider/captcha/favorites text (click-outside, Escape, resize/scroll close, `aria-expanded`/`aria-controls`, view teardown cleanup). `paintSourcesHint` became `paintSourcesInfo`, updating the popover text per source mix and hiding the icon when no sources exist.
+- **`public/css/app.css`** — `.watch-sources-head` is now a centered row; shared trigger/popover base styles plus neutral `.source-info-trigger`/`.source-info-note` styling.
+- **`public/js/app.js`** — footer brand renders only the site name (`Reelraid`); the tagline remains in the document title and `/api/config`.
+- **`README.md`** — clarified `SITE_TAGLINE` purpose now that the footer shows only the site name.
+
+### Verification
+
+- `node --check public/js/views.js` and `node --check public/js/app.js`.
+- Playwright checks: footer shows `Reelraid` with no tagline; info icon sits beside Sources and starts closed; popover text matches; Escape, outside click, and trigger toggle close it; pref notice popover still opens and mutually closes with the info popover. Screenshot `/tmp/opencode/watch-sources-info.png`.
+- `smoke-ui.mjs`: `SMOKE OK`; `npm test`: 138/138 pass.
+
+### Decisions / open follow-ups
+
+- Commit on `main`; no push unless requested.

@@ -1917,21 +1917,93 @@ export function watchView(el, ctx, params = {}) {
       { class: 'star-btn source-fav-btn', type: 'button', 'aria-label': 'Favorite provider', disabled: true },
       icon('star', 18),
     );
+    // Click-to-open popovers shared by the source preference notices and the
+    // Sources help icon. Global listeners attach only while open (battery).
+    function createAnchoredPopover({ wrapClass, triggerClass, noteClass, id, label, triggerContent }) {
+      const trigger = h(
+        'button',
+        {
+          class: triggerClass,
+          type: 'button',
+          'aria-label': label,
+          'aria-haspopup': 'true',
+          'aria-expanded': 'false',
+          'aria-controls': id,
+        },
+        triggerContent,
+      );
+      const note = h('div', { class: `${noteClass} hidden`, id });
+      const wrap = h('span', { class: wrapClass }, trigger, note);
+      let open = false;
+      const onDocPointer = (e) => {
+        if (!wrap.contains(e.target)) close();
+      };
+      const onDocKey = (e) => {
+        if (e.key !== 'Escape') return;
+        close();
+        trigger.focus();
+      };
+      const onViewport = () => close();
+      function close() {
+        if (!open) return;
+        open = false;
+        note.classList.add('hidden');
+        trigger.setAttribute('aria-expanded', 'false');
+        document.removeEventListener('pointerdown', onDocPointer, true);
+        document.removeEventListener('keydown', onDocKey, true);
+        window.removeEventListener('resize', onViewport);
+        window.removeEventListener('scroll', onViewport, true);
+      }
+      function openPopover() {
+        if (open) return;
+        open = true;
+        note.classList.remove('hidden');
+        trigger.setAttribute('aria-expanded', 'true');
+        const rect = trigger.getBoundingClientRect();
+        const popRect = note.getBoundingClientRect();
+        const margin = 8;
+        let left = rect.left;
+        if (left + popRect.width > window.innerWidth - margin) left = window.innerWidth - margin - popRect.width;
+        left = Math.max(margin, left);
+        let top = rect.bottom + 6;
+        if (top + popRect.height > window.innerHeight - margin && rect.top - popRect.height - 6 >= margin) {
+          top = rect.top - popRect.height - 6;
+        }
+        note.style.left = `${Math.round(left)}px`;
+        note.style.top = `${Math.round(top)}px`;
+        document.addEventListener('pointerdown', onDocPointer, true);
+        document.addEventListener('keydown', onDocKey, true);
+        window.addEventListener('resize', onViewport);
+        window.addEventListener('scroll', onViewport, { capture: true, passive: true });
+      }
+      trigger.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (open) close();
+        else openPopover();
+      });
+      return { wrap, trigger, note, close };
+    }
+
     const sourceMeta = h('div', { class: 'source-meta' });
-    const prefTrigger = h(
-      'button',
-      {
-        class: 'source-pref-trigger',
-        type: 'button',
-        'aria-label': 'Source preference notices',
-        'aria-haspopup': 'true',
-        'aria-expanded': 'false',
-        'aria-controls': 'source-pref-note',
-      },
-      h('span', { 'aria-hidden': 'true' }, '!'),
-    );
-    const prefNote = h('div', { class: 'source-pref-note hidden', id: 'source-pref-note' });
-    const prefWrap = h('span', { class: 'source-pref-wrap hidden' }, prefTrigger, prefNote);
+    const prefPopover = createAnchoredPopover({
+      wrapClass: 'source-pref-wrap hidden',
+      triggerClass: 'source-pref-trigger',
+      noteClass: 'source-pref-note',
+      id: 'source-pref-note',
+      label: 'Source preference notices',
+      triggerContent: h('span', { 'aria-hidden': 'true' }, '!'),
+    });
+    const prefTrigger = prefPopover.trigger;
+    const prefNote = prefPopover.note;
+    const prefWrap = prefPopover.wrap;
+    const sourcesInfo = createAnchoredPopover({
+      wrapClass: 'source-info-wrap hidden',
+      triggerClass: 'source-info-trigger',
+      noteClass: 'source-info-note',
+      id: 'source-info-note',
+      label: 'About sources',
+      triggerContent: icon('info', 13),
+    });
     const localSourceRow = h('div', { class: 'source-select-row source-local-row' }, sourceSelect.root, favoriteBtn);
     const stremioStatusHost = h('div', { class: 'stremio-status hidden', role: 'status', 'aria-live': 'polite' });
     const stremioSelects = new Map(); // providerId -> menu-select api
@@ -1943,66 +2015,18 @@ export function watchView(el, ctx, params = {}) {
       sourceMeta,
     );
 
-    let prefOpen = false;
-    const onPrefDocPointer = (e) => {
-      if (!prefWrap.contains(e.target)) closePrefNote();
-    };
-    const onPrefDocKey = (e) => {
-      if (e.key !== 'Escape') return;
-      closePrefNote();
-      prefTrigger.focus();
-    };
-    const onPrefViewport = () => closePrefNote();
-    function closePrefNote() {
-      if (!prefOpen) return;
-      prefOpen = false;
-      prefNote.classList.add('hidden');
-      prefTrigger.setAttribute('aria-expanded', 'false');
-      // Battery: keep global scroll/key/pointer listeners attached only while
-      // the popover is actually open so playback/idle interaction stays quiet.
-      document.removeEventListener('pointerdown', onPrefDocPointer, true);
-      document.removeEventListener('keydown', onPrefDocKey, true);
-      window.removeEventListener('resize', onPrefViewport);
-      window.removeEventListener('scroll', onPrefViewport, true);
-    }
-    function openPrefNote() {
-      if (prefOpen) return;
-      prefOpen = true;
-      prefNote.classList.remove('hidden');
-      prefTrigger.setAttribute('aria-expanded', 'true');
-      const rect = prefTrigger.getBoundingClientRect();
-      const popRect = prefNote.getBoundingClientRect();
-      const margin = 8;
-      let left = rect.left;
-      if (left + popRect.width > window.innerWidth - margin) left = window.innerWidth - margin - popRect.width;
-      left = Math.max(margin, left);
-      let top = rect.bottom + 6;
-      if (top + popRect.height > window.innerHeight - margin && rect.top - popRect.height - 6 >= margin) {
-        top = rect.top - popRect.height - 6;
-      }
-      prefNote.style.left = `${Math.round(left)}px`;
-      prefNote.style.top = `${Math.round(top)}px`;
-      document.addEventListener('pointerdown', onPrefDocPointer, true);
-      document.addEventListener('keydown', onPrefDocKey, true);
-      window.addEventListener('resize', onPrefViewport);
-      window.addEventListener('scroll', onPrefViewport, { capture: true, passive: true });
-    }
-    prefTrigger.addEventListener('click', (e) => {
-      e.stopPropagation();
-      if (prefOpen) closePrefNote();
-      else openPrefNote();
-    });
     prefCleanup = () => {
-      closePrefNote();
+      prefPopover.close();
+      sourcesInfo.close();
       sourceSelect.close();
       for (const menu of stremioSelects.values()) menu.close();
     };
-    const sourcesHint = h('span', { class: 'form-hint hidden' });
 
-    function paintSourcesHint() {
+    function paintSourcesInfo() {
       if (!sources.length) {
-        sourcesHint.textContent = '';
-        sourcesHint.classList.add('hidden');
+        sourcesInfo.note.textContent = '';
+        sourcesInfo.wrap.classList.add('hidden');
+        sourcesInfo.close();
         return;
       }
       const hasEmbed = sources.some((s) => s.mode === 'embed');
@@ -2018,8 +2042,8 @@ export function watchView(el, ctx, params = {}) {
       } else {
         text = 'Every direct source passed the browser-playability check. Favorites load first.';
       }
-      sourcesHint.textContent = text;
-      sourcesHint.classList.remove('hidden');
+      sourcesInfo.note.textContent = text;
+      sourcesInfo.wrap.classList.remove('hidden');
     }
 
     function sourceOptionText(s, favorite) {
@@ -2085,7 +2109,7 @@ export function watchView(el, ctx, params = {}) {
     }
 
     function paintSourceMeta() {
-      closePrefNote();
+      prefPopover.close();
       const active = sources[activeSourceIndex] || null;
       const activeLocal = active && active.origin !== 'stremio';
       if (!activeLocal) {
@@ -2156,7 +2180,7 @@ export function watchView(el, ctx, params = {}) {
       localSourceRow.classList.toggle('hidden', localSources.length === 0);
       renderStremioStatus();
       paintSourceMeta();
-      paintSourcesHint();
+      paintSourcesInfo();
     }
 
     favoriteBtn.addEventListener('click', () => {
@@ -2595,7 +2619,7 @@ export function watchView(el, ctx, params = {}) {
       h(
         'div',
         { class: 'watch-sources' },
-        h('div', { class: 'watch-sources-head' }, h('h3', null, 'Sources'), sourcesHint),
+        h('div', { class: 'watch-sources-head' }, h('h3', null, 'Sources'), sourcesInfo.wrap),
         sourcePicker,
       ),
     );

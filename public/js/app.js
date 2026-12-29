@@ -319,7 +319,7 @@ function buildShell() {
     h(
       'div',
       { class: 'footer-inner' },
-      h('div', { class: 'footer-brand' }, h('strong', null, site.siteName), h('span', null, site.tagline)),
+      h('div', { class: 'footer-brand' }, h('strong', null, site.siteName)),
       h(
         'div',
         { class: 'footer-links' },
