@@ -474,3 +474,68 @@ Running log of changes shipped each session.
 - **Addon responses** — raised browser-side caps in `public/js/stremio.js` from 512 KiB manifest / 2 MiB catalog+stream to **1 MiB manifest / 8 MiB catalog+stream** so large aggregator addons do not fail with `too_large`; still bounded to protect browser memory. Link-preparation request batching (96 KiB under the server's 128 KB JSON cap) is unrelated and unchanged.
 - **Tests/docs** — `tests/stremio.test.mjs` asserts the new default caps and parses a >2 MiB stream response; README/architecture updated.
 - **Verification** — `npm test`: 184/184 pass.
+
+## 2026-12-29 — DASH path-proxy/body-read and server validation hardening (`dd5d5ec`, `c6bb4f6`)
+
+### What changed
+
+- **DASH path proxy (`dd5d5ec`)** — `/api/proxy/p/:token/*splat` keeps the raw percent-encoded suffix, validates with one decode only, rejects double-encoded separators/controls/traversal, pins the target origin to the signed origin, and supports `%20` fixed template paths. Manifest body reads now use idle + overall timeouts, abort the upstream fetch on timeout, return `504 proxy_error` (`Upstream timed out.`), and release listeners.
+- **Server validation and limits (`c6bb4f6`)** — per-IP rate limits (120/min) on `/api/genres`, `/api/titles`, and `/api/titles/:slug/season/:season`; strict `toInt` (safe integers/decimal integer strings only) and shared `MAX_SEASON = 500` / `MAX_EPISODE = 10000` across progress/report/season/sources routes; strict progress validation. Known-page-over-HLS-hint precedence everywhere (`pathHints: !page` server/client/probe): explicit media extension > S3 query metadata > known resolvable page > HLS path hint, explicit path extensions win over conflicting query metadata, and unknown dot-suffixed paths reject unless supported query metadata exists.
+- **ffprobe SSRF guard (`c6bb4f6`)** — each probe runs behind a short-lived authenticated loopback HTTP proxy (`-http_proxy http://rr:<secret>@127.0.0.1:<port>`): Basic-auth 407 retry, HTTP through `fetchPublic`, CONNECT via `resolveProbeAddresses` + pinned `net.connect`, target URL last; local tests can opt into loopback with `REELRAID_ALLOW_PRIVATE_FETCH=1`.
+- **Proxy/catalog hardening (`c6bb4f6`)** — proxy token cap 24576 (client accepts proxy URLs up to 32768), raw upstream/addon URL cap 8192, C0 controls stripped from headers; bounded negative caches (`NEGATIVE_CACHE_MAX = 512`) including definitive Stremio resolve 404 misses; partial collection sync failures set a per-type 5-minute `collections_retry_after:<type>` backoff without advancing the sync marker (success clears it, admin force bypasses); error handler destroys the connection when headers were already sent.
+- **Tests/docs** — `tests/util.test.mjs` and existing server suites extended; README/architecture/known-issues/bugs updated.
+
+### Verification
+
+- Targeted server/proxy/admin suites and `git diff --check` clean after each commit.
+- Full `npm test` after the final player batch: **217/217 pass** across 16 suites.
+
+## 2026-12-29 — Stremio manifest, catalog and resolver compatibility (`37a7788`)
+
+### What changed
+
+- **Manifest/catalog handling** — catalogs capped at `STREMIO_MAX_CATALOGS_PER_ADDON = 12` and `STREMIO_MAX_CATALOG_ROWS = 24` in addon-major order; `selectStremioCatalogs` requires the `catalog` resource, honors resource-level `catalog.types`, and skips catalogs with required extras (`extra[].isRequired` or legacy `extraRequired`). Stored addons gain `catalog: { types, idPrefixes }` and `behaviorHints: { configurable, configurationRequired }`, repaired on read; Settings shows an external **Configure** link via `stremioConfigureUrl` without fetching it.
+- **Stream planning/enrichment** — plan selects per-addon IDs (`streamBaseId`/`streamId` on each returned addon clone) while preserving top-level `baseId`/`id` as the preferred candidate (IMDb when any eligible addon supports it, else TMDB); proxy header allowlist expanded to 9 headers (Referer, User-Agent, Origin, Accept, Accept-Language, Sec-Fetch-Site/Mode/Dest/User; Cookie/Range/Cache-Control still disallowed); S3 query metadata and additional resolvable URL patterns handled; `extractPlayableSources` `maxScan` bounds all inspected entries including rejected/duplicates (documented); external `stream.subtitles` remain unimported and documented as a limitation.
+- **Tests/docs** — `tests/stremio.test.mjs`, `tests/views.test.mjs`, and server resolver tests updated; README/architecture/known-issues updated.
+
+### Verification
+
+- Targeted Stremio suites pass; integrated into the final 217/217 full-suite run.
+
+## 2026-12-29 — Frontend resilience, battery usage and request lifecycle (`a81e7df`)
+
+### What changed
+
+- **Preferences/storage** — failed preferences writes keep a per-storage in-memory fallback (`WeakMap` + unavailable-storage slot) for the visit and are cleared by a successful write; `readPrefs` prefers the fallback over stale storage. `scoreSource`/`sortSources` share normalized `scoreSourceNormalized`.
+- **API lifecycle** — `withTimeoutSignal` chains caller abort + timeout, tracks `timedOut()`, and cleans up timers/listeners; `api.request` maps fetch/body failures to typed `ApiError` (`timeout`/`network`), rethrows caller `AbortError`, cleans up in `finally`; all `api.admin.*` accept an optional `signal`.
+- **Views/battery** — billboard initializes visibility from `document.visibilityState`, defers hidden slide image loading, and loads the active slide on visibility return; home defers default-home work and aborts/restarts Stremio catalog fetches across visibility changes; boot home prefetch is skipped while hidden; `mapLimit` stops scheduling queued work on abort; list removals use per-item `removing` guards and `updateCachedListEntries`, and async completions skip disposed/aborted DOM/toast work; watch Stremio timeout changes reschedule in-flight batch timers (`armStremioBatchTimer`) and abort immediately if elapsed; reload source restore is consumed only by the first watch view when the document loaded on a watch route, survives lazy player mount, and honors a valid active source index; lazy player-import failure replaces the pending stage with `playerShell`; `paintPendingPanel` returns early when sources exist.
+- **UI/admin/settings** — modal Escape closes only the topmost open modal; settings has `settingsOpening`/`settingsModalOpen` guards and aborts its providers fetch on close; admin owns an `AbortController` passed to all admin calls, ignores aborted/disposed completions (including 401 handling), and guards async DOM/toast updates; `fmtDate` parses strict `YYYY-MM-DD` as a validated local date; season 0 is preserved with `??` in resume targets/labels and series defaults prefer regular seasons.
+- **Tests** — added `tests/client-api.test.mjs` and `tests/ui.test.mjs`; extended `tests/prefs.test.mjs`, `tests/views.test.mjs`.
+
+### Verification
+
+- Targeted changed frontend tests and `git diff --check` clean; integrated into the final 217/217 full-suite run.
+
+## 2026-12-29 — Player lifecycle, saver caps and error handling (`0e76d0d`)
+
+### What changed
+
+- **Saver quality caps** — `saverCapLevel(levels, cap)` picks the highest level ≤ cap or the lowest available level above it; `applySaverCap` disables `capLevelToPlayerSize` (constructor `!saver.capHeight`) before setting `autoLevelCapping`.
+- **HLS lifecycle** — loading starts only from the actual video `play` event, stops on pause/ended/hidden, and autoplay-blocked attempts stop it; fatal HLS errors seen while hidden are stored in `pendingHlsError` and recovered or failed on visibility return; network/media retry budgets refill on `FRAG_LOADED`/`playing`.
+- **Lazy loaders** — `loadHlsLibrary`/`loadDashLibrary` share a per-window `WeakMap` in-flight cache, time out after 15 s, clean up script/listeners/timers, clear cache on all settle paths, and require `dashjs.MediaPlayer` for DASH.
+- **DASH/codecs/errors** — `classifyDashError` gives structured `DashJSError` codes precedence and strips URLs before keyword heuristics; HEVC bare `hvc1`/`hev1` tags expand to full codec candidates; `mediaErrorMessage(3)` = `format not supported` while other codes map to `source unreachable`; `isCodecFailureReason` covers codec/format/HLS-DASH unsupported messages so transport retries are skipped.
+- **Playback/overlay guards** — `replay()` uses shared guarded `attemptPlayback()` (ignores destroyed/stale attempts, handles autoplay/codec rejections); ended up-next countdown clears timer/hides next overlay and restores replay overlay when `next` becomes null; direct-consent hide resets state/classes/video visibility, restores focus only when open and target connected, uses `hideDirectConsent()` for timeout, avoids focusing overlay descendants, and `togglePlay` ignores idle/consent/unloaded states.
+- **Tests/docs** — `tests/player.test.mjs` extended to 35 tests (safe URL IPv6/NAT64 cases, error mapping/codec reasons, saver level picker, DASH precedence, HEVC tags, loader cleanup/timeout/retry/MediaPlayer validation, static lifecycle/visibility/replay/countdown/consent invariants).
+
+### Verification
+
+- `node --check public/js/player.js` and `git diff --check` clean; targeted `tests/player.test.mjs` 35/35 pass; full `npm test` **217/217 pass**.
+
+## 2026-12-29 — Documentation sync for server/frontend/player batches
+
+- Updated `README.md`, `architecture.md`, `known-issues.md`, and this log to match commits `dd5d5ec`, `c6bb4f6`, `37a7788`, `a81e7df`, and `0e76d0d`: player HLS/DASH visibility and retry behavior, saver caps, lazy loader timeouts/cleanup, error mapping, consent/replay/countdown guards, frontend abort/visibility/battery/prefs requests, admin signals, and current test coverage (**217/217** across 16 suites). Removed `bugs.md` at the user's request; no code changes.
+
+### Decisions / open follow-ups
+
+- Remaining accepted residuals tracked from the audit: M1 (unauthenticated TMDB quota/DB growth), L5 (weak env admin token), L6 (no season/episode existence check), L8 (legacy unsigned cookie upgrade), L28 (`h()` static `html:` caller), L32 (32-bit FNV ids), L40 (legacy `res.text()` fallback). Other player/frontend findings from this session are fixed.
+- No push/deploy.
