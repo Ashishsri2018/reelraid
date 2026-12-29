@@ -476,6 +476,9 @@ export function homeView(el, ctx) {
   let disposed = false;
   let rootBuilt = false;
   let defaultHomeHost = null;
+  let defaultHomeHasContent = false;
+  let defaultHomePromise = null;
+  let prefetchUsed = false;
   let stremioHost = null;
   let stremioNote = null;
   let stremioPage = null;
@@ -649,7 +652,76 @@ export function homeView(el, ctx) {
     }
 
     kids.push(wrap);
+    defaultHomeHasContent = true;
     mountKids(defaultHomeHost, kids);
+  }
+
+  function paintDefaultHomeLoading() {
+    if (!defaultHomeHost || defaultHomeHasContent || defaultHomeHost.querySelector('.home-loading')) return;
+    mountKids(
+      defaultHomeHost,
+      h(
+        'div',
+        { class: 'home-loading' },
+        h('div', { class: 'billboard billboard-skeleton', 'aria-hidden': 'true' }),
+        loadingEl('Loading home…'),
+      ),
+    );
+  }
+
+  // The default TMDB home is only fetched when no Stremio catalog row renders.
+  // With Cinemeta active it stays out of the network and DOM entirely.
+  function loadDefaultHome() {
+    if (disposed) return Promise.resolve();
+    if (defaultHomePromise) return defaultHomePromise;
+    const cached = homeDataCache.peek();
+    if (cached) {
+      if (!defaultHomeHasContent) {
+        currentHomeSig = cached.sig;
+        paintDefaultHome(cached.value.home, cached.value.list);
+      }
+      if (cached.fresh) return Promise.resolve();
+    } else if (!defaultHomeHasContent) {
+      paintDefaultHomeLoading();
+    }
+
+    const usePrefetch = Boolean(prefetch && !prefetchUsed);
+    if (usePrefetch) prefetchUsed = true;
+    defaultHomePromise = (async () => {
+      let home;
+      let list = { continue: [] };
+      try {
+        const [homeRes, listRes] = await Promise.all([
+          usePrefetch ? prefetch.home : api.home(ac.signal),
+          usePrefetch
+            ? prefetch.list
+            : api.list(ac.signal).catch((err) => {
+                if (err?.name !== 'AbortError') console.warn('[home] list fetch failed', err);
+                return { continue: [] };
+              }),
+        ]);
+        home = homeRes;
+        list = listRes;
+      } catch (err) {
+        if (disposed || err?.name === 'AbortError') return;
+        if (!defaultHomeHasContent) {
+          mountKids(defaultHomeHost, errorEl('Could not load the home page', err.message, () => ctx.navigate('/')));
+        } else {
+          console.warn('[home] background refresh failed', err);
+        }
+        return;
+      }
+      if (disposed) return;
+      const sig = homeCacheSig(home, list);
+      homeDataCache.set({ home, list }, sig);
+      if (!defaultHomeHasContent || sig !== currentHomeSig) {
+        currentHomeSig = sig;
+        paintDefaultHome(home, list);
+      }
+    })().finally(() => {
+      defaultHomePromise = null;
+    });
+    return defaultHomePromise;
   }
 
   function renderStremioHomeRows() {
@@ -671,6 +743,7 @@ export function homeView(el, ctx) {
         else if (!activeAddons.length) setStremioNote('No Stremio addons are enabled. Showing the TMDB catalog — enable one in Settings to use its catalogs.');
         else setStremioNote('Enabled Stremio addons have no home catalogs. Showing the TMDB catalog.');
       }
+      loadDefaultHome();
       return;
     }
     // Active catalog addons replace the home page only while they have rows to show;
@@ -723,6 +796,7 @@ export function homeView(el, ctx) {
       } else {
         setStremioNote('');
       }
+      if (!stremioRowsActive) loadDefaultHome();
     }
 
     if (!fetchRows.length) {
@@ -766,64 +840,8 @@ export function homeView(el, ctx) {
     })();
   }
 
-  function paintHome(home, list, sig) {
-    currentHomeSig = sig;
-    ensureRoot();
-    paintDefaultHome(home, list);
-    renderStremioHomeRows();
-  }
-
-  async function refreshHome() {
-    let home;
-    let list = { continue: [] };
-    try {
-      const [homeRes, listRes] = await Promise.all([
-        prefetch ? prefetch.home : api.home(ac.signal),
-        prefetch
-          ? prefetch.list
-          : api.list(ac.signal).catch((err) => {
-              if (err?.name !== 'AbortError') console.warn('[home] list fetch failed', err);
-              return { continue: [] };
-            }),
-      ]);
-      home = homeRes;
-      list = listRes;
-    } catch (err) {
-      if (disposed || err?.name === 'AbortError') return;
-      if (!rootBuilt) {
-        mountKids(el, errorEl('Could not load the home page', err.message, () => ctx.navigate('/')));
-      } else {
-        console.warn('[home] background refresh failed', err);
-      }
-      return;
-    }
-    if (disposed) return;
-    const sig = homeCacheSig(home, list);
-    homeDataCache.set({ home, list }, sig);
-    if (!rootBuilt) {
-      paintHome(home, list, sig);
-    } else if (sig !== currentHomeSig) {
-      currentHomeSig = sig;
-      paintDefaultHome(home, list);
-    }
-  }
-
-  const cached = homeDataCache.peek();
-  if (cached) {
-    paintHome(cached.value.home, cached.value.list, cached.sig);
-    if (!cached.fresh) refreshHome();
-  } else {
-    mountKids(
-      el,
-      h(
-        'div',
-        { class: 'home-loading' },
-        h('div', { class: 'billboard billboard-skeleton', 'aria-hidden': 'true' }),
-        loadingEl('Loading home…'),
-      ),
-    );
-    refreshHome();
-  }
+  ensureRoot();
+  renderStremioHomeRows();
 
   return () => {
     disposed = true;
@@ -1133,6 +1151,7 @@ export function detailView(el, ctx, params = {}) {
   const slug = String(params.slug || '');
   const ac = new AbortController();
   let disposed = false;
+  let menuCleanup = null;
   ctx.setSearchInput('');
   mountKids(el, loadingEl('Loading title…'));
 
@@ -1154,16 +1173,23 @@ export function detailView(el, ctx, params = {}) {
     }
     if (disposed) return;
     ctx.setTitle(detail.title);
-    renderDetail(el, ctx, detail, () => disposed, ac.signal);
+    renderDetail(el, ctx, detail, () => disposed, ac.signal, (fn) => {
+      if (disposed) fn();
+      else menuCleanup = fn;
+    });
   })();
 
   return () => {
     disposed = true;
     ac.abort();
+    if (menuCleanup) {
+      menuCleanup();
+      menuCleanup = null;
+    }
   };
 }
 
-function renderDetail(el, ctx, detail, isDisposed, signal = undefined) {
+function renderDetail(el, ctx, detail, isDisposed, signal = undefined, registerCleanup = null) {
   const isSeries = detail.type === 'series';
   const target = watchTargetFor(detail);
   const primaryHref = watchHref(detail, target.season, target.episode);
@@ -1335,7 +1361,11 @@ function renderDetail(el, ctx, detail, isDisposed, signal = undefined) {
   const body = h('div', { class: 'detail-body' });
 
   if (isSeries) {
-    body.appendChild(buildSeriesSection(detail, isDisposed, signal));
+    const seriesSection = buildSeriesSection(detail, isDisposed, signal);
+    if (typeof registerCleanup === 'function' && typeof seriesSection.cleanup === 'function') {
+      registerCleanup(seriesSection.cleanup);
+    }
+    body.appendChild(seriesSection.el);
   }
 
   if (detail.similar?.length) {
@@ -1375,20 +1405,22 @@ function buildSeriesSection(detail, isDisposed, signal = undefined) {
     }
   }
 
-  const seasonSelect =
-    seasons.length > 1
-      ? createMenuSelect({
-          className: 'season-select',
-          ariaLabel: 'Season',
-          placeholder: 'Select season',
-          options: seasons.map((s) => ({
-            value: String(s.season),
-            label: s.name || `Season ${s.season}`,
-          })),
-          value: String(currentSeason),
-          onChange: (value) => loadSeason(Number(value)),
-        }).root
-      : null;
+  let seasonSelect = null;
+  let seasonMenu = null;
+  if (seasons.length > 1) {
+    seasonMenu = createMenuSelect({
+      className: 'season-select',
+      ariaLabel: 'Season',
+      placeholder: 'Select season',
+      options: seasons.map((s) => ({
+        value: String(s.season),
+        label: s.name || `Season ${s.season}`,
+      })),
+      value: String(currentSeason),
+      onChange: (value) => loadSeason(Number(value)),
+    });
+    seasonSelect = seasonMenu.root;
+  }
 
   function epState(ep) {
     if (!progress || progress.season !== ep.season || progress.episode !== ep.episode) {
@@ -1458,17 +1490,22 @@ function buildSeriesSection(detail, isDisposed, signal = undefined) {
 
   renderEpisodes();
 
-  return h(
-    'section',
-    { class: 'detail-section ep-section' },
-    h(
-      'div',
-      { class: 'section-head' },
-      h('h2', { class: 'section-title' }, 'Episodes'),
-      seasonSelect,
+  return {
+    el: h(
+      'section',
+      { class: 'detail-section ep-section' },
+      h(
+        'div',
+        { class: 'section-head' },
+        h('h2', { class: 'section-title' }, 'Episodes'),
+        seasonSelect,
+      ),
+      listHost,
     ),
-    listHost,
-  );
+    cleanup: () => {
+      if (seasonMenu) seasonMenu.close();
+    },
+  };
 }
 
 /* ---------------------------------- watch ---------------------------------- */
@@ -1483,6 +1520,7 @@ export function watchView(el, ctx, params = {}) {
   let prefsHandler = null;
   let stremioCleanup = null;
   let prefCleanup = null;
+  let seasonMenuCleanup = null;
   ctx.setSearchInput('');
   mountKids(el, loadingEl('Preparing player…'));
 
@@ -1906,13 +1944,29 @@ export function watchView(el, ctx, params = {}) {
     );
 
     let prefOpen = false;
+    const onPrefDocPointer = (e) => {
+      if (!prefWrap.contains(e.target)) closePrefNote();
+    };
+    const onPrefDocKey = (e) => {
+      if (e.key !== 'Escape') return;
+      closePrefNote();
+      prefTrigger.focus();
+    };
+    const onPrefViewport = () => closePrefNote();
     function closePrefNote() {
       if (!prefOpen) return;
       prefOpen = false;
       prefNote.classList.add('hidden');
       prefTrigger.setAttribute('aria-expanded', 'false');
+      // Battery: keep global scroll/key/pointer listeners attached only while
+      // the popover is actually open so playback/idle interaction stays quiet.
+      document.removeEventListener('pointerdown', onPrefDocPointer, true);
+      document.removeEventListener('keydown', onPrefDocKey, true);
+      window.removeEventListener('resize', onPrefViewport);
+      window.removeEventListener('scroll', onPrefViewport, true);
     }
     function openPrefNote() {
+      if (prefOpen) return;
       prefOpen = true;
       prefNote.classList.remove('hidden');
       prefTrigger.setAttribute('aria-expanded', 'true');
@@ -1928,37 +1982,20 @@ export function watchView(el, ctx, params = {}) {
       }
       prefNote.style.left = `${Math.round(left)}px`;
       prefNote.style.top = `${Math.round(top)}px`;
+      document.addEventListener('pointerdown', onPrefDocPointer, true);
+      document.addEventListener('keydown', onPrefDocKey, true);
+      window.addEventListener('resize', onPrefViewport);
+      window.addEventListener('scroll', onPrefViewport, { capture: true, passive: true });
     }
     prefTrigger.addEventListener('click', (e) => {
       e.stopPropagation();
       if (prefOpen) closePrefNote();
       else openPrefNote();
     });
-    const onPrefDocPointer = (e) => {
-      if (!prefOpen) return;
-      if (prefWrap.contains(e.target)) return;
-      closePrefNote();
-    };
-    const onPrefDocKey = (e) => {
-      if (!prefOpen) return;
-      if (e.key === 'Escape') {
-        closePrefNote();
-        prefTrigger.focus();
-      }
-    };
-    const onPrefViewport = () => closePrefNote();
-    document.addEventListener('pointerdown', onPrefDocPointer, true);
-    document.addEventListener('keydown', onPrefDocKey, true);
-    window.addEventListener('resize', onPrefViewport);
-    window.addEventListener('scroll', onPrefViewport, true);
     prefCleanup = () => {
       closePrefNote();
       sourceSelect.close();
       for (const menu of stremioSelects.values()) menu.close();
-      document.removeEventListener('pointerdown', onPrefDocPointer, true);
-      document.removeEventListener('keydown', onPrefDocKey, true);
-      window.removeEventListener('resize', onPrefViewport);
-      window.removeEventListener('scroll', onPrefViewport, true);
     };
     const sourcesHint = h('span', { class: 'form-hint hidden' });
 
@@ -2578,20 +2615,22 @@ export function watchView(el, ctx, params = {}) {
       const seasonOptions = (detail.seasons || [])
         .filter((s) => s.episodeCount > 0 || s.season === 0)
         .sort((a, b) => (a.season === 0 ? 1 : 0) - (b.season === 0 ? 1 : 0) || a.season - b.season);
-      const seasonSelect =
-        seasonOptions.length > 1
-          ? createMenuSelect({
-              className: 'season-select',
-              ariaLabel: 'Season',
-              placeholder: 'Select season',
-              options: seasonOptions.map((s) => ({
-                value: String(s.season),
-                label: s.name || `Season ${s.season}`,
-              })),
-              value: String(season),
-              onChange: (value) => ctx.navigate(watchSeasonHref(detail, Number(value))),
-            }).root
-          : null;
+      let seasonSelect = null;
+      if (seasonOptions.length > 1) {
+        const seasonMenu = createMenuSelect({
+          className: 'season-select',
+          ariaLabel: 'Season',
+          placeholder: 'Select season',
+          options: seasonOptions.map((s) => ({
+            value: String(s.season),
+            label: s.name || `Season ${s.season}`,
+          })),
+          value: String(season),
+          onChange: (value) => ctx.navigate(watchSeasonHref(detail, Number(value))),
+        });
+        seasonSelect = seasonMenu.root;
+        seasonMenuCleanup = () => seasonMenu.close();
+      }
       const strip = h(
         'div',
         { class: 'ep-strip', role: 'list' },
@@ -2723,6 +2762,10 @@ export function watchView(el, ctx, params = {}) {
     if (prefCleanup) {
       prefCleanup();
       prefCleanup = null;
+    }
+    if (seasonMenuCleanup) {
+      seasonMenuCleanup();
+      seasonMenuCleanup = null;
     }
     if (player) {
       try {

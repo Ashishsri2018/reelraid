@@ -193,10 +193,14 @@ test('generated poster/backdrop art serves SVG for known and unknown ids', async
   assert.match(poster.headers.get('content-type'), /^image\/svg\+xml/);
   assert.match(poster.text, /^<svg/);
   assert.match(poster.text, /Sintel/);
+  // Static dot pattern instead of a full-canvas feTurbulence filter (battery).
+  assert.match(poster.text, /<pattern id="grain"/);
+  assert.doesNotMatch(poster.text, /feTurbulence/);
 
   const backdrop = await s.get('/api/art/backdrop/unknown-title.svg');
   assert.equal(backdrop.status, 200);
   assert.match(backdrop.text, /^<svg/);
+  assert.doesNotMatch(backdrop.text, /feTurbulence/);
 
   const badKind = await s.get('/api/art/banner/anything.svg');
   assert.equal(badKind.status, 404);

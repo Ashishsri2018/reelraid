@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   STREMIO_CATALOG_FETCH_CONCURRENCY,
   STREMIO_ENRICH_BATCH_SIZE,
+  STREMIO_ENRICH_CONCURRENCY,
   STREMIO_MAX_ADDONS,
   STREMIO_MAX_CATALOG_ITEMS,
   STREMIO_MAX_STREAM_SCAN,
@@ -1090,7 +1091,8 @@ test('enrichStremioSources keeps only validated directUrl values', async () => {
   assert.equal(sources[0].url, 'https://cdn.example/a.mp4', 'input sources are not mutated');
 });
 
-test('enrichStremioSources batches at 20 in parallel and keeps order', async () => {
+test('enrichStremioSources batches at 20 with bounded concurrency and keeps order', async () => {
+  assert.equal(STREMIO_ENRICH_CONCURRENCY, 2);
   const count = STREMIO_ENRICH_BATCH_SIZE * 2 + 3;
   const sources = Array.from({ length: count }, (_, i) => ({
     id: `src-${i}`,
@@ -1100,14 +1102,17 @@ test('enrichStremioSources batches at 20 in parallel and keeps order', async () 
   }));
   const batchSizes = [];
   let started = 0;
+  let active = 0;
   let maxStarted = 0;
   const out = await enrichStremioSources(sources, {
     fetchImpl: async (_url, init) => {
       started += 1;
-      maxStarted = Math.max(maxStarted, started);
+      active += 1;
+      maxStarted = Math.max(maxStarted, active);
       const { items } = JSON.parse(init.body);
       batchSizes.push(items.length);
       await Promise.resolve();
+      active -= 1;
       return jsonResponse({
         results: items.map((item) => ({
           ok: true,
@@ -1120,7 +1125,7 @@ test('enrichStremioSources batches at 20 in parallel and keeps order', async () 
   assert.equal(out.ok, true);
   assert.equal(out.dropped, 0);
   assert.deepEqual(batchSizes, [20, 20, 3]);
-  assert.equal(maxStarted, 3, 'batches are posted concurrently');
+  assert.equal(maxStarted, STREMIO_ENRICH_CONCURRENCY, 'batches are bounded and posted concurrently');
   assert.equal(out.sources.length, count);
   for (let i = 0; i < count; i++) {
     assert.equal(out.sources[i].id, `src-${i}`);
@@ -1132,6 +1137,42 @@ test('enrichStremioSources batches at 20 in parallel and keeps order', async () 
     sources: [],
     dropped: 0,
   });
+});
+
+test('enrichStremioSources stops scheduling batches and aborts siblings after a batch fails', async () => {
+  const sources = Array.from({ length: STREMIO_ENRICH_BATCH_SIZE * 4 }, (_, i) => ({
+    id: `src-${i}`,
+    url: `https://cdn.example/movie-${i}.mp4`,
+    kind: 'mp4',
+    needsResolve: false,
+  }));
+  const calls = [];
+  const siblingAborted = [];
+  const out = await enrichStremioSources(sources, {
+    fetchImpl: async (_url, init) => {
+      const index = calls.length;
+      calls.push(index);
+      if (index === 0) {
+        return new Response('{"error":"down"}', { status: 503, headers: { 'Content-Type': 'application/json' } });
+      }
+      await new Promise((_resolve, reject) => {
+        init.signal.addEventListener(
+          'abort',
+          () => {
+            siblingAborted.push(init.signal.reason);
+            reject(init.signal.reason);
+          },
+          { once: true },
+        );
+      });
+      return jsonResponse({ results: [] });
+    },
+  });
+  assert.equal(out.ok, false);
+  assert.equal(out.code, 'http');
+  assert.equal(out.dropped, sources.length);
+  assert.equal(calls.length, STREMIO_ENRICH_CONCURRENCY, 'no further batches are started after a failure');
+  assert.equal(siblingAborted.length, 1, 'the in-flight sibling batch is aborted');
 });
 
 test('enrichStremioSources reports HTTP, JSON, shape, network, timeout and cancel failures', async () => {

@@ -1,5 +1,7 @@
 import { api } from './api.js';
-import { h, icon } from './ui.js';
+import { loadPrefs } from './prefs.js';
+import { activeStremioAddons, selectStremioCatalogs } from './stremio.js';
+import { h, icon, closeAllModals, closeMenuSelects } from './ui.js';
 import {
   homeView,
   browseView,
@@ -161,6 +163,10 @@ function render() {
     }
     cleanup = null;
   }
+  // Body-level overlays must not outlive the view that opened them: this stops
+  // trailer iframes, clears open modal timers, and drops menu document listeners.
+  closeAllModals();
+  closeMenuSelects();
   closeMobileNav();
   syncNavActive(path);
 
@@ -334,14 +340,20 @@ function buildShell() {
 
 /** Lazy /admin route: loads admin.js on first visit, then delegates. */
 function adminViewLazy(el, ctx, params) {
-  const run = async () => {
+  let cancelled = false;
+  let disposeAdmin = null;
+  (async () => {
     if (!adminViewImpl) {
       const mod = await loadAdminModule();
       adminViewImpl = mod.adminView;
     }
-    return adminViewImpl(el, ctx, params);
-  };
-  run().catch((err) => {
+    if (cancelled) return;
+    const result = adminViewImpl(el, ctx, params);
+    if (typeof result !== 'function') return;
+    if (cancelled) result();
+    else disposeAdmin = result;
+  })().catch((err) => {
+    if (cancelled) return;
     console.error('[admin] failed to load', err);
     el.replaceChildren(
       h(
@@ -357,7 +369,20 @@ function adminViewLazy(el, ctx, params) {
       ),
     );
   });
-  return null;
+  // Return cleanup immediately so navigating away before/after admin.js loads
+  // cancels the view instead of writing into the router's reused main element.
+  return () => {
+    cancelled = true;
+    if (disposeAdmin) {
+      const fn = disposeAdmin;
+      disposeAdmin = null;
+      try {
+        fn();
+      } catch (err) {
+        console.error('[router] admin cleanup failed', err);
+      }
+    }
+  };
 }
 
 async function boot() {
@@ -366,7 +391,12 @@ async function boot() {
   );
   let homePrefetch = null;
   const initialPath = currentLocation().path;
-  if (initialPath === '/' || initialPath === '/index.html') {
+  const prefs = loadPrefs();
+  const stremioHomeActive =
+    selectStremioCatalogs(activeStremioAddons(prefs.stremioAddons, prefs.stremioEnabled)).length > 0;
+  // Active Stremio catalogs replace the default home; keep TMDB/list home traffic
+  // off the boot path and let homeView fetch it lazily only for fallback.
+  if ((initialPath === '/' || initialPath === '/index.html') && !stremioHomeActive) {
     const ac = new AbortController();
     const home = api.home(ac.signal);
     const list = api.list(ac.signal).catch((err) => {

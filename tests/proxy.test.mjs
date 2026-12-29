@@ -458,6 +458,42 @@ test('proxy infers video/mp4 from the path when upstream sends octet-stream and 
   }
 });
 
+test('proxy aborts a stalled upstream body after the stream idle timeout', async () => {
+  const originalTimeout = config.proxyStreamIdleTimeoutMs;
+  config.proxyStreamIdleTimeoutMs = 150;
+  let aborted = false;
+  globalThis.fetch = async (_url, init = {}) => {
+    init.signal?.addEventListener(
+      'abort',
+      () => {
+        aborted = true;
+      },
+      { once: true },
+    );
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(bytes(1, 2, 3));
+        // Never close: simulate an upstream that stalls mid-video.
+      },
+    });
+    return new Response(body, { status: 200, headers: { 'Content-Type': 'video/mp4' } });
+  };
+  try {
+    const token = signProxyToken(`http://${PUBLIC_IP}/stalled.mp4`);
+    await assert.rejects(
+      Promise.race([
+        requestProxy(token),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('idle watchdog did not fire')), 3000)),
+      ]),
+    );
+    assert.equal(aborted, true, 'upstream fetch should be aborted on idle timeout');
+  } finally {
+    config.proxyStreamIdleTimeoutMs = originalTimeout;
+    globalThis.fetch = realFetch;
+    clearProxyCache();
+  }
+});
+
 test('proxy dl=1 answers with an attachment disposition and filename, without touching the segment cache', async () => {
   const calls = stubUpstream(({ url }) => {
     if (url.endsWith('/Holiday%20Clip.mp4')) {

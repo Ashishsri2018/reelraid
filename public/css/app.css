@@ -1204,14 +1204,9 @@ textarea.input {
   height: 100%;
   object-fit: cover;
   object-position: center 22%;
+  /* Static framing: a continuous Ken Burns transform kept the full-viewport
+     compositor busy on the idle home screen (GPU/battery). */
   transform: scale(1.04);
-}
-
-/* The 9s Ken Burns zoom only runs while the slide is actually visible:
-   inactive slides and an offscreen billboard stay still (GPU/battery). */
-.bb-slide.is-active .bb-img {
-  transform: scale(1.0);
-  transition: transform 9s linear;
 }
 
 /* Reserve hero height while /api/home is in flight (CLS): the skeleton
@@ -1226,18 +1221,16 @@ textarea.input {
   padding-top: 24px;
 }
 
-.billboard.is-offscreen .bb-img {
-  transition: none;
-  transform: scale(1.04);
-}
-
 .bb-shade {
   position: absolute;
   inset: 0;
-  background:
-    linear-gradient(90deg, rgba(5, 7, 11, 0.95) 0%, rgba(5, 7, 11, 0.72) 34%, rgba(5, 7, 11, 0.15) 66%, rgba(5, 7, 11, 0.1) 100%),
-    linear-gradient(0deg, var(--bg) 2%, rgba(8, 10, 15, 0.55) 26%, rgba(8, 10, 15, 0) 55%),
-    linear-gradient(180deg, rgba(5, 7, 11, 0.7) 0%, rgba(5, 7, 11, 0) 26%);
+  background: linear-gradient(
+    130deg,
+    rgba(5, 7, 11, 0.95) 0%,
+    rgba(5, 7, 11, 0.72) 38%,
+    rgba(5, 7, 11, 0.22) 68%,
+    rgba(5, 7, 11, 0.08) 100%
+  );
 }
 
 .bb-content {
@@ -1481,10 +1474,6 @@ textarea.input {
   transition: transform 0.2s var(--ease);
 }
 
-.card:hover {
-  transform: translateY(-4px);
-}
-
 .card-poster {
   position: relative;
   aspect-ratio: 2 / 3;
@@ -1499,14 +1488,21 @@ textarea.input {
   width: 100%;
   height: 100%;
   object-fit: cover;
-  transition:
-    transform 0.45s var(--ease),
-    filter 0.3s;
+  transition: transform 0.45s var(--ease);
 }
 
-.card:hover .card-poster img {
-  transform: scale(1.06);
-  filter: brightness(0.72);
+/* Hover-only motion/overlay: avoids sticky hover states and image-filter
+   repaints on touch devices while keeping the transform compositor-friendly. */
+@media (hover: hover) and (pointer: fine) {
+  .card:hover {
+    transform: translateY(-4px);
+  }
+  .card:hover .card-poster img {
+    transform: scale(1.06);
+  }
+  .card:hover .card-poster::after {
+    background: linear-gradient(180deg, rgba(5, 7, 11, 0.35) 0%, rgba(5, 7, 11, 0.72) 100%);
+  }
 }
 
 .card-poster::after {
@@ -1515,6 +1511,7 @@ textarea.input {
   inset: 0;
   background: linear-gradient(180deg, rgba(5, 7, 11, 0) 55%, rgba(5, 7, 11, 0.55) 100%);
   pointer-events: none;
+  transition: background 0.25s;
 }
 
 .card-rating {
@@ -1765,16 +1762,18 @@ textarea.input {
   object-fit: cover;
   object-position: center 18%;
   opacity: 0.55;
-  filter: saturate(1.05);
 }
 
 .detail-shade {
   position: absolute;
   inset: 0;
-  background:
-    linear-gradient(0deg, var(--bg) 1%, rgba(8, 10, 15, 0.82) 30%, rgba(8, 10, 15, 0.2) 70%),
-    linear-gradient(90deg, rgba(8, 10, 15, 0.9) 0%, rgba(8, 10, 15, 0.55) 45%, rgba(8, 10, 15, 0.1) 100%),
-    linear-gradient(180deg, rgba(5, 7, 11, 0.65) 0%, rgba(5, 7, 11, 0) 24%);
+  background: linear-gradient(
+    140deg,
+    rgba(8, 10, 15, 0.92) 0%,
+    rgba(8, 10, 15, 0.68) 42%,
+    rgba(8, 10, 15, 0.3) 72%,
+    rgba(8, 10, 15, 0.08) 100%
+  );
 }
 
 .detail-hero-inner {

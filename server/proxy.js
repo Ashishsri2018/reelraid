@@ -726,7 +726,18 @@ export async function fetchUpstream(startUrl, { method, range, providerHeaders, 
     }
 
     // Headers are in; keep the abort listener attached so a client disconnect cancels the body.
-    return { upstream, finalUrl: upstream.url || current, release: () => clientSignal.removeEventListener('abort', onClientAbort) };
+    return {
+      upstream,
+      finalUrl: upstream.url || current,
+      abort: (reason) => {
+        try {
+          controller.abort(reason || new Error('upstream aborted'));
+        } catch {
+          /* already aborted */
+        }
+      },
+      release: () => clientSignal.removeEventListener('abort', onClientAbort),
+    };
   }
   throw new ProxyError(502, 'Too many upstream redirects.');
 }
@@ -945,6 +956,43 @@ export async function proxyHandler(req, res) {
 
     res.writeHead(upstream.status, headers);
     const nodeStream = Readable.fromWeb(upstream.body);
+    // Body inactivity watchdog: a stalled upstream must not hold sockets open
+    // forever. Client backpressure (paused video / slow seek) is not a stall —
+    // only kill when data stops while the response can actually accept bytes.
+    let lastDataAt = Date.now();
+    let idleTimer = null;
+    const clearIdleTimer = () => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+    };
+    const checkStreamIdle = () => {
+      idleTimer = null;
+      if (finished || res.writableEnded) return;
+      if (nodeStream.isPaused() || res.writableNeedDrain) {
+        lastDataAt = Date.now();
+        idleTimer = setTimeout(checkStreamIdle, config.proxyStreamIdleTimeoutMs);
+        return;
+      }
+      const silentFor = Date.now() - lastDataAt;
+      if (silentFor >= config.proxyStreamIdleTimeoutMs) {
+        finished = true;
+        const err = new Error('upstream idle timeout');
+        fetched?.abort?.(err);
+        nodeStream.destroy(err);
+        if (!res.writableEnded) res.destroy();
+        return;
+      }
+      idleTimer = setTimeout(checkStreamIdle, Math.max(250, config.proxyStreamIdleTimeoutMs - silentFor));
+    };
+    const noteStreamData = () => {
+      lastDataAt = Date.now();
+    };
+    if (config.proxyStreamIdleTimeoutMs > 0) {
+      nodeStream.on('data', noteStreamData);
+      idleTimer = setTimeout(checkStreamIdle, config.proxyStreamIdleTimeoutMs);
+    }
     let cacheChunks = cacheable ? [] : null;
     let cacheBytes = 0;
     if (cacheChunks) {
@@ -968,15 +1016,18 @@ export async function proxyHandler(req, res) {
       });
     }
     nodeStream.on('error', () => {
+      clearIdleTimer();
       finished = true;
       if (!res.writableEnded) res.destroy();
     });
     res.on('close', () => {
+      clearIdleTimer();
       finished = true;
       nodeStream.destroy();
     });
     nodeStream.pipe(res);
     res.on('finish', () => {
+      clearIdleTimer();
       finished = true;
       fetched?.release();
     });

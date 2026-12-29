@@ -21,6 +21,8 @@ const { run } = await import('../server/db.js');
 
 const hits = new Map();
 const seenHeaders = [];
+let slowActive = 0;
+let slowMaxActive = 0;
 let server;
 let base;
 
@@ -93,6 +95,14 @@ test.before(async () => {
         return res.end();
       case '/slow':
         setTimeout(() => send(200, {}, page('Slow Player')), 1400);
+        return undefined;
+      case '/slow-ok':
+        slowActive += 1;
+        slowMaxActive = Math.max(slowMaxActive, slowActive);
+        setTimeout(() => {
+          slowActive -= 1;
+          send(200, {}, page('Player', '<video></video>'));
+        }, 80);
         return undefined;
       default:
         return send(404, {}, page('Missing'));
@@ -290,6 +300,20 @@ test('annotateEmbedSources attaches probes to embeds only and leaves direct sour
   assert.match(lines.frame, /Cloudflare check/);
   assert.match(lines.challenge, /Cloudflare check \(HTTP 403\)/);
   assert.match(lines.unreachable, /Probe timed out/);
+});
+
+test('annotateEmbedSources bounds concurrent embed probes', async () => {
+  slowActive = 0;
+  slowMaxActive = 0;
+  const sources = Array.from({ length: 9 }, (_, i) => ({
+    id: `slow-${i}`,
+    mode: 'embed',
+    url: `${base}/slow-ok?i=${i}`,
+  }));
+  await waf.annotateEmbedSources(sources, { useCache: false });
+  assert.equal(sources.every((s) => s.embedProbe?.status === 'ok'), true);
+  assert.ok(slowMaxActive <= 4, `expected at most 4 concurrent probes, saw ${slowMaxActive}`);
+  assert.ok(slowMaxActive >= 2, `expected probes to overlap, saw ${slowMaxActive}`);
 });
 
 test('direct stream check reports WAF blocks and captcha pages instead of hiding them as generic web pages', async () => {

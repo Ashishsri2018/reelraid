@@ -131,6 +131,7 @@ export const config = {
   seedEmbeds: env.SEED_EMBED_PROVIDERS !== 'false',
   proxyTokenTtlMs: hours(env.PROXY_TOKEN_TTL_HOURS, 24),
   proxyConnectTimeoutMs: positiveInt(env.PROXY_CONNECT_TIMEOUT_MS, 20000, 100, 120000),
+  proxyStreamIdleTimeoutMs: positiveInt(env.PROXY_STREAM_IDLE_TIMEOUT_MS, 60000, 1000, 600000),
   proxyCacheBytes: Math.max(0, int(env.PROXY_CACHE_MB, 32)) * 1024 * 1024,
   proxyAllowHosts: (env.PROXY_ALLOW_HOSTS || '')
     .split(',')

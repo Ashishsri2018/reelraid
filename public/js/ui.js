@@ -272,6 +272,19 @@ export function toast(message, kind = 'info', ms = 3600) {
 
 /* ----------------------------------- modals ----------------------------------- */
 
+const openModals = new Set();
+
+/** Closes every open modal (and runs its onClose cleanup: trailer iframe teardown, etc.). */
+export function closeAllModals() {
+  for (const modal of [...openModals]) {
+    try {
+      modal.close();
+    } catch (err) {
+      console.error('[ui] modal close failed', err);
+    }
+  }
+}
+
 export function openModal({ title, body, footer, wide = false, onClose }) {
   const previouslyFocused = document.activeElement;
   const closeBtn = h('button', { class: 'icon-btn modal-close', type: 'button', 'aria-label': 'Close' }, icon('close', 20));
@@ -285,31 +298,35 @@ export function openModal({ title, body, footer, wide = false, onClose }) {
   const backdrop = h('div', { class: 'modal-backdrop' }, modal);
 
   let closing = false;
+  let api = null;
+  const onKey = (e) => {
+    if (e.key === 'Escape') {
+      e.stopPropagation();
+      api.close();
+    }
+  };
   const close = () => {
     if (closing) return; // double-close within the fade window must not re-fire onClose (L25)
     closing = true;
     document.removeEventListener('keydown', onKey, true);
+    if (api) openModals.delete(api);
     backdrop.classList.remove('show');
     setTimeout(() => backdrop.remove(), 160);
     if (typeof onClose === 'function') onClose();
     if (previouslyFocused && typeof previouslyFocused.focus === 'function') previouslyFocused.focus();
   };
-  const onKey = (e) => {
-    if (e.key === 'Escape') {
-      e.stopPropagation();
-      close();
-    }
-  };
+  api = { close, modal, backdrop };
   closeBtn.addEventListener('click', close);
   backdrop.addEventListener('mousedown', (e) => {
     if (e.target === backdrop) close();
   });
   document.addEventListener('keydown', onKey, true);
+  openModals.add(api);
   document.body.appendChild(backdrop);
   requestAnimationFrame(() => backdrop.classList.add('show'));
   const focusEl = modal.querySelector('input, textarea, select, button:not(.modal-close)');
   if (focusEl) focusEl.focus();
-  return { close, modal, backdrop };
+  return api;
 }
 
 /* ------------------------------ custom select menu ------------------------------ */
@@ -318,6 +335,20 @@ export function openModal({ title, body, footer, wide = false, onClose }) {
 // Keeps ARIA listbox semantics, keyboard navigation, outside-click/Escape dismiss
 // and viewport-aware flipping.
 let openMenuSelect = null;
+
+/** Closes the currently open custom select menu (route changes use this to drop global listeners). */
+export function closeMenuSelects({ restoreFocus = false } = {}) {
+  const menu = openMenuSelect;
+  if (!menu) return;
+  menu.close();
+  if (restoreFocus) {
+    try {
+      menu.trigger.focus();
+    } catch {
+      /* trigger detached */
+    }
+  }
+}
 
 export function createMenuSelect({
   className = '',
@@ -474,7 +505,8 @@ export function createMenuSelect({
     document.addEventListener('pointerdown', onDocPointerDown, true);
     document.addEventListener('keydown', onDocKeyDown, true);
     window.addEventListener('resize', onViewportChange);
-    window.addEventListener('scroll', onViewportChange, true);
+    // Passive: dismissing on scroll must not block compositor scrolling.
+    window.addEventListener('scroll', onViewportChange, { capture: true, passive: true });
     const focusTarget =
       menu.querySelector('.menu-select-option[aria-selected="true"]:not(:disabled)') ||
       menu.querySelector('.menu-select-option:not(:disabled)');
@@ -633,13 +665,20 @@ export function rowSection(title, items, { seeAllHref = null, renderItem = null 
   prev.addEventListener('click', () => step(-1));
   next.addEventListener('click', () => step(1));
 
+  // Coalesce scroll events into one layout read per animation frame.
+  let arrowRaf = 0;
   const updateArrows = () => {
+    arrowRaf = 0;
     const max = track.scrollWidth - track.clientWidth;
     prev.classList.toggle('is-hidden', track.scrollLeft <= 4);
     next.classList.toggle('is-hidden', track.scrollLeft >= max - 4 || max <= 0);
   };
-  track.addEventListener('scroll', updateArrows, { passive: true });
-  requestAnimationFrame(updateArrows);
+  const scheduleArrowUpdate = () => {
+    if (arrowRaf) return;
+    arrowRaf = requestAnimationFrame(updateArrows);
+  };
+  track.addEventListener('scroll', scheduleArrowUpdate, { passive: true });
+  scheduleArrowUpdate();
 
   return h(
     'section',

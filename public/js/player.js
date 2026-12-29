@@ -289,6 +289,10 @@ export function createPlayer({
   let manualSubtitleChoice = null; // null → viewer prefs; { mode: 'off' } or { mode: 'track', lang, label }
   let openMenuName = null; // 'subtitles' | 'quality' | null
   let externalReturn = null; // { index, openedAt } — set when "Open in new tab" is clicked for a WAF check
+  let externalReturnTimer = null;
+  let lastFinalAt = 0;
+  let lastFinalPos = -1;
+  let lastPointerControlsAt = 0;
   let bannerDismissedFor = -1; // source id whose WAF banner was explicitly dismissed
   const suppressedProbes = new Set(); // source ids whose probe hint should not pop again during this load
   const failed = new Set();
@@ -685,6 +689,7 @@ export function createPlayer({
   function setLoading(show, label) {
     if (label) loadingLabel.textContent = label;
     loading.classList.toggle('hidden', !show);
+    syncStallWatchdog();
   }
 
   function showBigPlay(show) {
@@ -695,9 +700,41 @@ export function createPlayer({
     return typeof document !== 'undefined' && document.visibilityState === 'hidden';
   }
 
-  function hideEndOverlays() {
+  function stopCountdown() {
     clearInterval(countdownTimer);
     countdownTimer = null;
+  }
+
+  // Up-next countdown ticks only while the tab is visible and playback is ended;
+  // hidden tabs clear the interval and resume from `countdownLeft` on return.
+  function startCountdownTicker() {
+    stopCountdown();
+    if (destroyed || navigated || isPageHidden() || !next || countdownLeft <= 0) return;
+    nextLabel.textContent = next.label;
+    nextCount.textContent = `Playing in ${countdownLeft}s`;
+    nextOverlay.classList.remove('hidden');
+    countdownTimer = setInterval(() => {
+      if (isPageHidden()) {
+        stopCountdown();
+        return;
+      }
+      countdownLeft -= 1;
+      if (countdownLeft <= 0) {
+        stopCountdown();
+        goNext();
+      } else {
+        nextCount.textContent = `Playing in ${countdownLeft}s`;
+      }
+    }, 1000);
+  }
+
+  function beginEndCountdown() {
+    countdownLeft = 6;
+    startCountdownTicker();
+  }
+
+  function hideEndOverlays() {
+    stopCountdown();
     nextOverlay.classList.add('hidden');
     replayOverlay.classList.add('hidden');
     root.classList.remove('is-ended');
@@ -721,6 +758,15 @@ export function createPlayer({
         }
       }, 4000);
     }
+  }
+
+  // pointermove can fire at 60-120 Hz; keep controls visible while throttling the
+  // idle-timer reset/DOM class work to at most a few updates per second.
+  function showControlsFromPointer() {
+    const now = Date.now();
+    if (!root.classList.contains('is-idle') && now - lastPointerControlsAt < 500) return;
+    lastPointerControlsAt = now;
+    showControls();
   }
 
   function updatePlayButton() {
@@ -769,6 +815,13 @@ export function createPlayer({
     if (!Number.isFinite(d) || d <= 0 || !Number.isFinite(p) || p < 0) return;
     const now = Date.now();
     if (!force && now - lastSentAt < PROGRESS_SAVE_MS) return;
+    // Collapse duplicate final flushes (e.g. pause + hide/pagehide in the same tick)
+    // into one network beacon at the same playback position.
+    if (force && lastFinalPos >= 0 && Math.abs(p - lastFinalPos) < 0.05 && now - lastFinalAt < 1000) return;
+    if (force) {
+      lastFinalAt = now;
+      lastFinalPos = p;
+    }
     lastSentAt = now;
     if (typeof onProgress === 'function') onProgress(p, d, { final: force });
   }
@@ -922,6 +975,10 @@ export function createPlayer({
     document.body.appendChild(a);
     a.click();
     a.remove();
+    if (externalReturnTimer) {
+      clearTimeout(externalReturnTimer);
+      externalReturnTimer = null;
+    }
     externalReturn = { index, openedAt: Date.now() };
   }
 
@@ -930,8 +987,11 @@ export function createPlayer({
     if (document.visibilityState === 'hidden') return;
     const wait = 900 - (Date.now() - externalReturn.openedAt);
     if (wait > 0) {
-      // Focus events can fire before the new tab takes over; re-check once the gesture has settled.
-      setTimeout(() => {
+      // Focus events can fire before the new tab takes over; re-check once the gesture
+      // has settled. Keep one handle so focus + visibilitychange cannot stack timers.
+      if (externalReturnTimer) clearTimeout(externalReturnTimer);
+      externalReturnTimer = setTimeout(() => {
+        externalReturnTimer = null;
         if (!destroyed) maybeReloadAfterExternal();
       }, wait + 50);
       return;
@@ -997,10 +1057,25 @@ export function createPlayer({
     return false;
   }
 
+  // The 2s stall interval only runs while playback/loading actually needs
+  // watching; paused, ended, embed, failed, hidden and big-play-idle players
+  // let the timer queue go quiet.
+  function syncStallWatchdog() {
+    if (destroyed || !stallWatchActive()) {
+      if (stallCheckTimer) {
+        clearInterval(stallCheckTimer);
+        stallCheckTimer = null;
+      }
+      return;
+    }
+    if (!stallCheckTimer) stallCheckTimer = setInterval(checkStallWatchdog, STALL_TICK_MS);
+  }
+
   function checkStallWatchdog() {
     if (destroyed) return;
     if (isPageHidden() || !stallWatchActive()) {
       resetStallClock();
+      syncStallWatchdog();
       return;
     }
     const t = playbackTime();
@@ -1065,13 +1140,21 @@ export function createPlayer({
     setLoading(false);
     root.dataset.state = 'idle';
     autoplayTried = false;
+    hlsStarted = false;
     hlsNetworkRetries = 0;
     hlsMediaRetries = 0;
     hlsNetworkErrors = 0;
     loadResume = resumePoint;
     loadSeekDone = false;
     sentFinal = false;
+    lastFinalAt = 0;
+    lastFinalPos = -1;
+    if (externalReturnTimer) {
+      clearTimeout(externalReturnTimer);
+      externalReturnTimer = null;
+    }
     resetStallClock();
+    syncStallWatchdog();
   }
 
   function fallbackKeyFor(source) {
@@ -1275,14 +1358,45 @@ export function createPlayer({
     }
   }
 
+  function startHlsLoad() {
+    if (!hls || destroyed || hlsStarted) return;
+    try {
+      hls.startLoad();
+      hlsStarted = true;
+    } catch {
+      /* instance gone */
+    }
+  }
+
+  function stopHlsLoad() {
+    if (!hls) return;
+    try {
+      hls.stopLoad();
+    } catch {
+      /* already stopped */
+    }
+    hlsStarted = false;
+  }
+
   function tryAutoplay() {
     if (autoplayTried || destroyed) return;
+    // A tab opened in the background should not start playing audio/video or
+    // downloading HLS until the viewer actually returns to it.
+    if (
+      isPageHidden() &&
+      loadPrefs().pauseWhenHidden !== false &&
+      mode === 'video' &&
+      currentSource?.mode !== 'embed'
+    ) {
+      return;
+    }
     autoplayTried = true;
     // Data-saver / slow-connection viewers get the big-play button instead of
     // an immediate stream download they may not have asked for yet.
     if (baseSaver().skipAutoplay) {
       showBigPlay(true);
       updatePlayButton();
+      syncStallWatchdog();
       return;
     }
     const attemptAt = mediaAttempt;
@@ -1300,6 +1414,7 @@ export function createPlayer({
         // AbortError means a newer load()/pause() superseded this attempt — ignore it.
       });
     }
+    syncStallWatchdog();
   }
 
   /* --------------------------- subtitles & quality --------------------------- */
@@ -1840,13 +1955,18 @@ export function createPlayer({
         const instance = new Hls({
           enableWorker: true,
           lowLatencyMode: false,
+          // Only fetch the manifest up front; segments start when playback is
+          // allowed (saver big-play gate / visible tab / explicit play), so a
+          // deferred player never buffers video in the background.
+          autoStartLoad: false,
           // Saver mode buffers less far ahead, so pause/quit/seek wastes less data.
-          backBufferLength: saver.capHeight ? 10 : 30,
-          maxBufferLength: saver.capHeight ? 15 : 40,
+          backBufferLength: saver.capHeight ? 10 : 20,
+          maxBufferLength: saver.capHeight ? 15 : 30,
           capLevelToPlayerSize: true,
           startLevel: -1,
         });
         hls = instance;
+        hlsStarted = false;
         instance.on(Hls.Events.MANIFEST_PARSED, () => {
           if (hls !== instance || destroyed) return;
           noteStallProgress();
@@ -1854,6 +1974,19 @@ export function createPlayer({
           applyHlsSubtitleState(instance);
           updateQualityUi();
           setLoading(false);
+          // Hidden tab: stay unloaded/deferred until visibility returns (and
+          // tryAutoplay still re-checks the saver gate on visible).
+          if (
+            isPageHidden() &&
+            loadPrefs().pauseWhenHidden !== false &&
+            currentSource?.mode !== 'embed'
+          ) {
+            pausedForHidden = true;
+            updatePlayButton();
+            syncStallWatchdog();
+            return;
+          }
+          if (!baseSaver().skipAutoplay) startHlsLoad();
           tryAutoplay();
         });
         instance.on(Hls.Events.LEVEL_SWITCHED, () => {
@@ -1896,7 +2029,12 @@ export function createPlayer({
           }
           if (data.type === Hls.ErrorTypes.NETWORK_ERROR && hlsNetworkRetries < 1) {
             hlsNetworkRetries += 1;
-            instance.startLoad();
+            try {
+              instance.startLoad();
+              hlsStarted = true;
+            } catch {
+              /* instance gone */
+            }
             return;
           }
           if (data.type === Hls.ErrorTypes.MEDIA_ERROR && hlsMediaRetries < 1) {
@@ -1970,6 +2108,7 @@ export function createPlayer({
     resumePoint = 0;
     loadResume = 0;
     userPaused = false;
+    if (hls) startHlsLoad();
     try {
       video.currentTime = 0;
     } catch {
@@ -1983,14 +2122,14 @@ export function createPlayer({
   function goNext() {
     if (navigated || !next) return;
     navigated = true;
-    clearInterval(countdownTimer);
+    stopCountdown();
     if (typeof next.onPlay === 'function') next.onPlay();
   }
 
   function goPrev() {
     if (navigated || destroyed || !prev) return;
     navigated = true;
-    clearInterval(countdownTimer);
+    stopCountdown();
     if (typeof prev.onPlay === 'function') prev.onPlay();
   }
 
@@ -2049,6 +2188,7 @@ export function createPlayer({
       root.dataset.state = 'playing';
       updatePlayButton();
       showControls();
+      syncStallWatchdog();
       setMediaSessionState('playing');
       syncMediaPosition(true);
     },
@@ -2071,6 +2211,7 @@ export function createPlayer({
       showBigPlay(false);
       updatePlayButton();
       showControls();
+      syncStallWatchdog();
     },
     sig,
   );
@@ -2100,6 +2241,7 @@ export function createPlayer({
         showBigPlay(true);
         emitProgress(true);
       }
+      syncStallWatchdog();
     },
     sig,
   );
@@ -2140,23 +2282,10 @@ export function createPlayer({
       root.classList.add('is-ended');
       setMediaSessionState('paused');
       syncMediaPosition(true);
+      syncStallWatchdog();
       if (typeof onEnded === 'function') onEnded();
       if (next) {
-        countdownLeft = 6;
-        nextLabel.textContent = next.label;
-        nextCount.textContent = `Playing in ${countdownLeft}s`;
-        nextOverlay.classList.remove('hidden');
-        clearInterval(countdownTimer);
-        countdownTimer = setInterval(() => {
-          if (isPageHidden()) return; // don't auto-advance an unseen tab (L20)
-          countdownLeft -= 1;
-          if (countdownLeft <= 0) {
-            clearInterval(countdownTimer);
-            goNext();
-          } else {
-            nextCount.textContent = `Playing in ${countdownLeft}s`;
-          }
-        }, 1000);
+        beginEndCountdown();
       } else {
         replayOverlay.classList.remove('hidden');
       }
@@ -2205,6 +2334,7 @@ export function createPlayer({
     if (mode !== 'video' || root.classList.contains('is-failed') || root.classList.contains('is-ended')) return;
     if (video.paused) {
       userPaused = false;
+      if (hls) startHlsLoad();
       const attemptAt = mediaAttempt;
       const attemptSource = currentSource;
       const p = video.play();
@@ -2314,7 +2444,7 @@ export function createPlayer({
     showControls();
   });
 
-  root.addEventListener('pointermove', showControls, sig);
+  root.addEventListener('pointermove', showControlsFromPointer, sig);
   root.addEventListener('pointerdown', showControls, sig);
   root.addEventListener('pointerleave', (e) => {
     // Touch/pen pointers have no hover persistence: a tap fires pointerleave right
@@ -2445,49 +2575,41 @@ export function createPlayer({
   // Picture-in-picture is exempt (the viewer is watching the floating video).
   function handleVisibilityChange() {
     if (isPageHidden()) {
+      const videoSource = mode === 'video' && !destroyed && currentSource?.mode !== 'embed';
       wasPlayingWhenHidden =
-        mode === 'video' &&
-        !destroyed &&
+        videoSource &&
         !video.paused &&
         !video.ended &&
-        !root.classList.contains('is-failed') &&
-        currentSource?.mode !== 'embed';
+        !root.classList.contains('is-failed');
       const inPip = typeof document !== 'undefined' && Boolean(document.pictureInPictureElement);
-      if (
-        wasPlayingWhenHidden &&
-        !inPip &&
-        loadPrefs().pauseWhenHidden !== false
-      ) {
-        emitProgress(true);
-        try {
-          video.pause();
-        } catch {
-          /* ignore */
-        }
-        if (hls) {
-          // Only HLS needs an explicit restart on return; native <video>
-          // resumes through the shouldResume path below. Marking non-HLS
-          // sources would leave this flag stuck on for them.
-          pausedForHidden = true;
+      if (videoSource && loadPrefs().pauseWhenHidden !== false && !inPip) {
+        if (wasPlayingWhenHidden) {
+          // Pause without a second final beacon: the pause event flushes it.
           try {
-            hls.stopLoad();
+            video.pause();
           } catch {
-            /* already stopped */
+            /* ignore */
           }
         }
+        // Stop segment/manifest fetching while hidden even when playback was
+        // still loading or waiting at the big-play gate.
+        if (hls && hlsStarted) {
+          pausedForHidden = true;
+          stopHlsLoad();
+        }
       }
+      // The up-next countdown must not keep waking a hidden tab (L20).
+      stopCountdown();
+      syncStallWatchdog();
       return;
     }
-    if (pausedForHidden || wasPlayingWhenHidden) {
-      // HLS was stopped on hide: restart loading so resuming does not wait
-      // on a stalled loader. Native sources just replay via shouldResume.
+    if (pausedForHidden) {
       pausedForHidden = false;
-      if (hls && !destroyed && typeof document !== 'undefined' && !document.pictureInPictureElement) {
-        try {
-          hls.startLoad();
-        } catch {
-          /* instance gone */
-        }
+      const inPip = typeof document !== 'undefined' && Boolean(document.pictureInPictureElement);
+      // Restart loading unless this was the saver big-play gate (autoplay was
+      // never allowed and the viewer has not pressed play yet).
+      if (hls && !destroyed && !inPip && (wasPlayingWhenHidden || !baseSaver().skipAutoplay)) {
+        startHlsLoad();
       }
     }
     const shouldResume =
@@ -2503,6 +2625,7 @@ export function createPlayer({
     hlsNetworkErrors = 0;
     resetStallClock();
     if (shouldResume) {
+      if (hls) startHlsLoad();
       const attemptAt = mediaAttempt;
       const attemptSource = currentSource;
       const attempt = video.play();
@@ -2517,7 +2640,31 @@ export function createPlayer({
           }
         });
       }
+    } else if (
+      mode === 'video' &&
+      !destroyed &&
+      currentSource?.mode !== 'embed' &&
+      !autoplayTried &&
+      !video.ended &&
+      !root.classList.contains('is-failed') &&
+      loading.classList.contains('hidden')
+    ) {
+      // Tab opened/loaded while hidden: rerun the autoplay gate now that it is visible.
+      if (hls && !baseSaver().skipAutoplay) startHlsLoad();
+      tryAutoplay();
     }
+    if (
+      mode === 'video' &&
+      !destroyed &&
+      root.classList.contains('is-ended') &&
+      next &&
+      !navigated &&
+      !countdownTimer
+    ) {
+      if (countdownLeft <= 0) countdownLeft = 6;
+      startCountdownTicker();
+    }
+    syncStallWatchdog();
     maybeReloadAfterExternal();
   }
 
@@ -2588,7 +2735,7 @@ export function createPlayer({
     try { teardownMedia({ keepResume: false, blankEmbed: false }); } catch { /* ignore */ }
     throw err;
   }
-  stallCheckTimer = setInterval(checkStallWatchdog, STALL_TICK_MS);
+  syncStallWatchdog();
 
   return {
     selectSource,
@@ -2601,21 +2748,7 @@ export function createPlayer({
       if (ms) setupMediaSession();
       if (next && root.classList.contains('is-ended') && !navigated) {
         replayOverlay.classList.add('hidden');
-        countdownLeft = 6;
-        nextLabel.textContent = next.label;
-        nextCount.textContent = `Playing in ${countdownLeft}s`;
-        nextOverlay.classList.remove('hidden');
-        clearInterval(countdownTimer);
-        countdownTimer = setInterval(() => {
-          if (isPageHidden()) return;
-          countdownLeft -= 1;
-          if (countdownLeft <= 0) {
-            clearInterval(countdownTimer);
-            goNext();
-          } else {
-            nextCount.textContent = `Playing in ${countdownLeft}s`;
-          }
-        }, 1000);
+        beginEndCountdown();
       }
     },
     /**
@@ -2774,12 +2907,18 @@ export function createPlayer({
       emitProgress(true);
       teardownMediaSession();
       destroyed = true;
+      hideDirectConsent({ restoreFocus: false });
       externalReturn = null;
+      if (externalReturnTimer) {
+        clearTimeout(externalReturnTimer);
+        externalReturnTimer = null;
+      }
       closeMenus({ quiet: true });
       wasPlayingWhenHidden = false;
+      pausedForHidden = false;
       clearTimeout(idleTimer);
       clearTimeout(resumeTimer);
-      clearInterval(countdownTimer);
+      stopCountdown();
       clearInterval(stallCheckTimer);
       stallCheckTimer = null;
       hlsNetworkErrors = 0;

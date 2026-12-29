@@ -49,7 +49,14 @@ function execFfprobe(args, timeoutMs) {
 
 async function probeCodecs(url, headers) {
   if (!(await ffprobeAvailable())) return { available: false, ok: false };
-  const args = ['-v', 'error', '-rw_timeout', '15000000'];
+  // Cap analysis effort: stream codec checks must not pull/parse megabytes of
+  // media or spawn long-lived ffprobe sessions per candidate source.
+  const args = [
+    '-v', 'error',
+    '-rw_timeout', '15000000',
+    '-probesize', '2000000',
+    '-analyzeduration', '3000000',
+  ];
   const ua = headers['User-Agent'] || DEFAULT_UA;
   args.push('-user_agent', ua);
   if (headers.Referer) args.push('-referer', headers.Referer);

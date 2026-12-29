@@ -28,12 +28,17 @@ function wrapTitle(text, maxChars) {
   return lines.slice(0, 4);
 }
 
-function grain(id) {
+// Lightweight static grain texture: a handful of dots in a repeating pattern
+// rasterizes cheaply, unlike a full-canvas feTurbulence SVG filter (which made
+// every generated poster/backdrop expensive to decode/paint on the client).
+function grainPattern(id) {
   return `
-  <filter id="${id}" x="0" y="0" width="100%" height="100%">
-    <feTurbulence type="fractalNoise" baseFrequency="0.85" numOctaves="2" stitchTiles="stitch"/>
-    <feColorMatrix type="saturate" values="0"/>
-  </filter>`;
+  <pattern id="${id}" width="14" height="14" patternUnits="userSpaceOnUse">
+    <circle cx="2" cy="3" r="0.7" fill="#ffffff"/>
+    <circle cx="9" cy="6" r="0.6" fill="#ffffff"/>
+    <circle cx="5" cy="11" r="0.5" fill="#ffffff"/>
+    <circle cx="12" cy="12" r="0.4" fill="#ffffff"/>
+  </pattern>`;
 }
 
 const FONT = `'Inter','Segoe UI',Roboto,Helvetica,Arial,sans-serif`;
@@ -69,7 +74,7 @@ export function posterSvg({ title, year, type, tagline, rating }) {
       <stop offset="0.45" stop-color="${palette.a}" stop-opacity="0"/>
       <stop offset="1" stop-color="#05060a" stop-opacity="0.92"/>
     </linearGradient>
-    ${grain('grain')}
+    ${grainPattern('grain')}
   </defs>
   <rect width="600" height="900" fill="url(#bg)"/>
   <rect width="600" height="900" fill="url(#glow)"/>
@@ -87,8 +92,8 @@ export function posterSvg({ title, year, type, tagline, rating }) {
       <text font-size="13" font-weight="700" letter-spacing="2.6" fill="${palette.accent}" opacity="0.95">${xmlEscape(kindLabel)}${year ? ` · ${xmlEscape(year)}` : ''}</text>
     </g>
   </g>
-  <g opacity="0.09" filter="url(#grain)">
-    <rect width="600" height="900"/>
+  <g opacity="0.09">
+    <rect width="600" height="900" fill="url(#grain)"/>
   </g>
   <rect y="470" width="600" height="430" fill="url(#fade)"/>
   <g font-family="${FONT}" font-size="${fontSize}" font-weight="850" fill="#ffffff" letter-spacing="-1.2">
@@ -117,7 +122,7 @@ export function backdropSvg({ title, year, type, tagline }) {
       <stop offset="0.5" stop-color="${palette.c}" stop-opacity="0.32"/>
       <stop offset="1" stop-color="${palette.a}" stop-opacity="0"/>
     </radialGradient>
-    ${grain('grain')}
+    ${grainPattern('grain')}
   </defs>
   <rect width="1280" height="720" fill="url(#bg)"/>
   <rect width="1280" height="720" fill="url(#glow)"/>
@@ -131,7 +136,7 @@ export function backdropSvg({ title, year, type, tagline }) {
     <rect x="120" y="96" width="128" height="36" rx="18" fill="#05060a" opacity="0.4"/>
     <text x="184" y="120" text-anchor="middle" font-family="${FONT}" font-size="14" font-weight="800" letter-spacing="2.4" fill="#ffffff" opacity="0.92">REELRAID</text>
   </g>
-  <g opacity="0.08" filter="url(#grain)"><rect width="1280" height="720"/></g>
+  <g opacity="0.08"><rect width="1280" height="720" fill="url(#grain)"/></g>
   <g font-family="${FONT}" font-size="74" font-weight="850" fill="#ffffff" letter-spacing="-1.5" opacity="0.92">
     ${lines.map((l, i) => `<tspan x="88" y="${548 + i * 80}">${xmlEscape(l)}</tspan>`).join('')}
   </g>

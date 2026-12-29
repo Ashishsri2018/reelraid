@@ -314,3 +314,27 @@ Running log of changes shipped each session.
 
 - Custom menu popover is constrained to the trigger width and truncates long labels with `title` tooltips.
 - Commit on `main`; no push/deploy unless requested.
+
+## 2026-12-29 — Full-codebase battery audit + Stremio/Cinemeta catalog pass
+
+### What changed
+
+- **Player (`public/js/player.js`)** — battery/network and lifecycle fixes: HLS `autoStartLoad: false` gated by data-saver and hidden-tab `pauseWhenHidden` (`startHlsLoad`/`stopHlsLoad`), hidden-init autoplay deferred, visibility hide/return stops/restarts HLS and countdown, stall watchdog only runs via `syncStallWatchdog()`, progress cadence reduced to 30 s (`PROGRESS_SAVE_MS`) with duplicate final beacons deduped, `destroy()` cleans consent/timers, external-return timer deduped, pointer wakeup throttled, HLS buffers lowered to 30 s forward/20 s back (saver 15/10).
+- **UI/router/views (`ui.js`, `app.js`, `views.js`)** — modal/menu teardown on route change (`openModals`/`closeAllModals`, `closeMenuSelects`), rAF-coalesced row scroll arrows, passive scroll dismiss, pref-popover/season listeners only while mounted, lazy admin cleanup honors cancellation, and Stremio home takeover skips `/api/home` + `/api/list` boot prefetch, keeps `.home-default` empty/hidden while catalog rows render, and lazy-loads the TMDB fallback (cached/loading/error, reuses prefetch once).
+- **Stremio (`public/js/stremio.js`)** — `enrichStremioSources` now uses a 20-item batch worker pool bounded to `STREMIO_ENRICH_CONCURRENCY = 2`; the first batch failure stops scheduling further batches and aborts in-flight siblings. Server `/api/stremio/resolve` and `/api/stremio/proxy` audited; existing rate limits, caches, concurrency 4, 9 s per-item timeout kept. Home catalogs already have 60 s SWR + 128-entry LRU + no-store fetch; Cinemeta catalog smoke confirms zero home/list traffic with active catalogs.
+- **CSS/art (`public/css/app.css`, `server/art.js`)** — removed continuous billboard Ken Burns animation, single-gradient hero scrims, removed detail `saturate()`, card hover effects gated to `@media (hover: hover) and (pointer: fine)` via overlay instead of `filter`, generated art uses a repeating dot `<pattern id="grain">` instead of `feTurbulence`.
+- **Server (`server/waf.js`, `streamcheck.js`, `proxy.js`, `config.js`, `.env.example`)** — embed probe annotation bounded to concurrency 4; ffprobe capped with `-probesize 2000000 -analyzeduration 3000000`; proxy response-body idle watchdog `PROXY_STREAM_IDLE_TIMEOUT_MS` (default 60000, range 1000–600000) with `fetchUpstream()` abort and client-backpressure exemption.
+- **Tests** — `tests/proxy.test.mjs` idle-abort + upstream abort; `tests/waf.test.mjs` bounded embed probe concurrency (<=4); `tests/api.test.mjs` static grain pattern/no `feTurbulence`; `tests/stremio.test.mjs` enrich concurrency 2 and first-failure sibling abort/scheduling stop.
+- **Docs** — README, architecture, AGENTS, known-issues and `.env.example` updated for the new env var, proxy idle timeout, ffprobe caps, probe concurrency, HLS/tab battery behavior, lazy TMDB fallback, bounded link prep, and caveats (one-shot saver detection, HLS manifest still fetched, uncached ffprobe, probe fanout, backpressure idle exemption, lazy fallback wait on failing catalogs).
+
+### Verification
+
+- `npm test`: 138/138 pass across 13 suites (~26 s).
+- `node --check` on all modified client/server/test JS and `git diff --check` clean.
+- Playwright smokes: `/tmp/opencode/smoke-ui.mjs` (`SMOKE OK`, page errors `[]`); `/tmp/opencode/stremio-home-smoke.mjs` (4/4: 4 catalog requests / 0 home+list with hidden empty default; fallback lazy-loads once; toggling Stremio off lazily fetches once; no active Stremio still prefetches).
+
+### Decisions / open follow-ups
+
+- Deferred: live Battery/connection-change listeners, TMDB stale-while-revalidate server refresh, Docker healthcheck interval, opt-in tail-prefetch flag.
+- Existing tradeoffs kept: 30 s progress cadence, default MP4 tail prefetch, `no-cache` asset revalidation, hidden-tab embeds (iframes keep running).
+- Commit on `main`; no push/deploy unless requested.

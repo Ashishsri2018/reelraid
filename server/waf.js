@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { config } from './config.js';
 import { get, run } from './db.js';
+import { mapWithConcurrency } from './util.js';
 
 /**
  * Embed WAF/framing probe.
@@ -400,18 +401,21 @@ export async function probeEmbed(url, headers = {}, { useCache = true } = {}) {
   return job;
 }
 
+// Bounded fan-out for advisory embed probes: a single watch request with many
+// embed providers must not burst every provider connection at once (battery /
+// bandwidth burst + competing with playback startup).
+const EMBED_PROBE_CONCURRENCY = 4;
+
 /**
- * Adds `embedProbe` to every embed source in place, in parallel.
+ * Adds `embedProbe` to every embed source in place with bounded concurrency.
  * Direct sources are untouched. Provider headers live on a non-enumerable `_probeHeaders`
  * property set by resolveSources so they are never serialized to the browser.
  */
 export async function annotateEmbedSources(sources, { useCache = true } = {}) {
   const embeds = (sources || []).filter((s) => s && s.mode === 'embed' && typeof s.url === 'string');
-  await Promise.all(
-    embeds.map(async (s) => {
-      s.embedProbe = await probeEmbed(s.url, s._probeHeaders || {}, { useCache });
-    }),
-  );
+  await mapWithConcurrency(embeds, EMBED_PROBE_CONCURRENCY, async (s) => {
+    s.embedProbe = await probeEmbed(s.url, s._probeHeaders || {}, { useCache });
+  });
   return sources;
 }
 

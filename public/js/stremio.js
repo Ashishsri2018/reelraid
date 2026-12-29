@@ -20,6 +20,7 @@ export const STREMIO_MANIFEST_BODY_LIMIT = 512 * 1024;
 export const STREMIO_CATALOG_TIMEOUT_MS = 15000;
 export const STREMIO_MANIFEST_TIMEOUT_MS = 15000;
 export const STREMIO_ENRICH_BATCH_SIZE = 20;
+export const STREMIO_ENRICH_CONCURRENCY = 2;
 export const STREMIO_FETCH_ATTEMPTS = 3;
 export const STREMIO_FETCH_RETRY_DELAYS_MS = Object.freeze([180, 420]);
 
@@ -905,6 +906,40 @@ async function postStremioBatch(items, { signal, fetchImpl, endpoint }) {
   return payload.results;
 }
 
+async function postStremioBatches(bodies, { signal, fetchImpl, endpoint }) {
+  const responses = new Array(bodies.length);
+  const abort = new AbortController();
+  const requestSignal = signal ? anySignal([signal, abort.signal]) : abort.signal;
+  let next = 0;
+  let failure = null;
+  const worker = async () => {
+    while (!failure) {
+      const index = next;
+      next += 1;
+      if (index >= bodies.length) return;
+      try {
+        responses[index] = await postStremioBatch(bodies[index], {
+          signal: requestSignal,
+          fetchImpl,
+          endpoint,
+        });
+      } catch (err) {
+        if (!failure) {
+          failure = err;
+          // Stop scheduling further batches and cancel sibling requests once one fails.
+          abort.abort('stremio-batch-failed');
+        }
+        return;
+      }
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(STREMIO_ENRICH_CONCURRENCY, bodies.length) }, () => worker()),
+  );
+  if (failure) throw failure;
+  return responses;
+}
+
 /**
  * Turns browser-fetched Stremio sources into playable proxy sources. Direct media links are
  * signed by `POST /api/stremio/proxy`; known pages are resolved there first. Sources are sent in
@@ -938,9 +973,7 @@ export async function enrichStremioSources(
   );
 
   try {
-    const responses = await Promise.all(
-      bodies.map((items) => postStremioBatch(items, { signal, fetchImpl, endpoint })),
-    );
+    const responses = await postStremioBatches(bodies, { signal, fetchImpl, endpoint });
     const enriched = [];
     let dropped = invalidCount;
     for (let b = 0; b < batches.length; b++) {
