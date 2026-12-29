@@ -962,6 +962,37 @@ test('manifest-only HLS proxy always GETs, rewrites direct URIs and skips caches
   }
 });
 
+test('manifest body reads time out and abort a stalled upstream', async () => {
+  const originalTimeout = config.proxyStreamIdleTimeoutMs;
+  config.proxyStreamIdleTimeoutMs = 120;
+  const signals = [];
+  globalThis.fetch = async (url, init = {}) => {
+    signals.push(init.signal);
+    const type = String(url).endsWith('.mpd') ? 'application/dash+xml' : 'application/vnd.apple.mpegurl';
+    const stalled = new ReadableStream({ start() {} });
+    return new Response(stalled, { status: 200, headers: { 'Content-Type': type } });
+  };
+  try {
+    for (const [token, expected] of [
+      [signProxyToken(`http://${PUBLIC_IP}/stalled.m3u8`, {}, 60_000, { manifestOnly: true }), 'manifest-only'],
+      [signProxyToken(`http://${PUBLIC_IP}/stalled.mpd`), 'full'],
+    ]) {
+      const started = Date.now();
+      const res = await requestProxy(token);
+      const elapsed = Date.now() - started;
+      assert.equal(res.status, 504, expected);
+      assert.equal(res.json.error.code, 'proxy_error');
+      assert.match(res.json.error.message, /Upstream timed out/);
+      assert.ok(elapsed >= 80 && elapsed < 3000, `${expected} elapsed=${elapsed}`);
+    }
+    assert.equal(signals.length, 2);
+    assert.ok(signals.every((signal) => signal.aborted), 'upstream request controllers were aborted');
+  } finally {
+    config.proxyStreamIdleTimeoutMs = originalTimeout;
+    globalThis.fetch = realFetch;
+  }
+});
+
 test('manifest-only proxy reports manifest validation and upstream errors', async () => {
   const token = (path) => signProxyToken(`http://${PUBLIC_IP}${path}`, {}, 60_000, { manifestOnly: true });
   try {
@@ -1444,12 +1475,95 @@ test('DASH template path proxy rejects encoded traversal values', async () => {
     assert.equal(resolvePathProxyTarget(payload, bad), null, bad);
   }
 
-  // Double-encoded traversal arrives decoded once at the route handler
-  // (`%252e` -> `%2e`) and must be rejected with 403 before any fetch.
+  // Double-encoded traversal must be rejected with 403 before any fetch.
   const traversalUrl = mediaUrl.replace('$Number$', '%252e%252e');
   const res = await realFetch(`${baseUrl}${traversalUrl}`);
   assert.equal(res.status, 403);
   assert.equal((await res.json()).error.code, 'bad_token');
+});
+
+test('DASH path proxy pins the signed origin and rejects encoded host escapes', async () => {
+  const token = signProxyToken(`http://${PUBLIC_IP}/dash/`);
+  const payload = verifyProxyToken(token);
+  assert.ok(payload);
+  assert.equal(resolvePathProxyTarget(payload, '/dash/seg.m4s'), `http://${PUBLIC_IP}/dash/seg.m4s`);
+  for (const bad of [
+    '/%255Cevil.example/dash/seg.m4s',
+    '/dash/%255Cevil.example/seg.m4s',
+    '/dash/%5Cevil.example/seg.m4s',
+    '/dash/%00seg.m4s',
+    '/dash/%0aseg.m4s',
+    '/dash/%252e%252e/seg.m4s',
+    '/%2F%2Fevil.example/seg.m4s',
+    '/dash/%ZZseg.m4s',
+  ]) {
+    assert.equal(resolvePathProxyTarget(payload, bad), null, bad);
+  }
+
+  // Raw request route path: encoded/double-encoded backslashes never become a
+  // separator or a Host escape, and rejected suffixes trigger no upstream fetch.
+  const calls = stubUpstream(
+    () => new Response('ok', { status: 200, headers: { 'Content-Type': 'video/mp4' } }),
+  );
+  try {
+    for (const suffix of [
+      '/%255Cevil.example/dash/seg.m4s',
+      '/dash/%255Cevil.example/seg.m4s',
+      '/dash/%5Cevil.example/seg.m4s',
+      '/dash/%00seg.m4s',
+    ]) {
+      const res = await realFetch(`${baseUrl}/api/proxy/p/${token}${suffix}`);
+      assert.equal(res.status, 403, suffix);
+      assert.equal((await res.json()).error.code, 'bad_token');
+    }
+    assert.equal(calls.length, 0);
+  } finally {
+    globalThis.fetch = realFetch;
+    clearProxyCache();
+  }
+});
+
+test('DASH template path proxy matches percent-encoded fixed path segments', async () => {
+  const mpd = [
+    "<?xml version='1.0' encoding='UTF-8'?>",
+    "<MPD type='static' mediaPresentationDuration='PT60S'>",
+    `<BaseURL>http://${PUBLIC_IP}/my%20dir/</BaseURL>`,
+    '<Period>',
+    "<AdaptationSet mimeType='video/mp4'>",
+    "<SegmentTemplate timescale='1' media='seg-$Number$.m4s'/>",
+    "<Representation id='v1' bandwidth='1000000'/>",
+    '</AdaptationSet>',
+    '</Period>',
+    '</MPD>',
+  ].join('\n');
+  const out = rewriteDash(mpd, `http://${PUBLIC_IP}/my%20dir/manifest.mpd`, {}, {});
+  const mediaUrl = out.match(/media='([^']+)'/)?.[1];
+  assert.ok(mediaUrl, out);
+  assert.match(mediaUrl, /\/api\/proxy\/p\/[^/]+\/my%20dir\/seg-\$Number\$\.m4s$/);
+  const rest = mediaUrl.slice('/api/proxy/p/'.length);
+  const payload = verifyProxyToken(rest.slice(0, rest.indexOf('/')));
+  assert.ok(payload);
+  assert.equal(payload.u, `http://${PUBLIC_IP}/my%20dir/seg-__rrp0__.m4s`);
+  assert.equal(
+    resolvePathProxyTarget(payload, '/my%20dir/seg-7.m4s'),
+    `http://${PUBLIC_IP}/my%20dir/seg-7.m4s`,
+  );
+
+  const calls = stubUpstream(({ url }) => {
+    if (url === `http://${PUBLIC_IP}/my%20dir/seg-7.m4s`) {
+      return new Response(bytes(7, 2), { status: 200, headers: { 'Content-Type': 'video/iso.segment' } });
+    }
+    return new Response('missing', { status: 404 });
+  });
+  try {
+    const seg = await realFetch(`${baseUrl}${mediaUrl.replace('$Number$', '7')}`);
+    assert.equal(seg.status, 200);
+    assert.deepEqual([...Buffer.from(await seg.arrayBuffer())], [7, 2]);
+    assert.deepEqual(calls.map((c) => c.url), [`http://${PUBLIC_IP}/my%20dir/seg-7.m4s`]);
+  } finally {
+    globalThis.fetch = realFetch;
+    clearProxyCache();
+  }
 });
 
 test('proxy preserves query strings in DASH template path requests', async () => {

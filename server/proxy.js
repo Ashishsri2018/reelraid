@@ -492,16 +492,64 @@ export async function fetchPublic(startUrl, { method = 'GET', headers = {}, sign
   throw err;
 }
 
-/** Reads a Response body up to `maxBytes`; throws `too_large` past the cap. Client aborts propagate. */
-export async function readBodyCapped(res, maxBytes) {
+/**
+ * Reads a Response body up to `maxBytes`; throws `too_large` past the cap,
+ * `timeout` when the optional idle/overall limits expire, and propagates
+ * client aborts. `options.onTimeout` lets the caller abort the upstream fetch
+ * so a stalled socket is closed in addition to cancelling the reader.
+ */
+export async function readBodyCapped(res, maxBytes, options = {}) {
+  const idleTimeoutMs = Math.max(0, Number(options?.idleTimeoutMs) || 0);
+  const overallTimeoutMs = Math.max(0, Number(options?.overallTimeoutMs) || 0);
+  const onTimeout = typeof options?.onTimeout === 'function' ? options.onTimeout : null;
   const chunks = [];
   let total = 0;
   const body = res?.body;
   if (body && typeof body.getReader === 'function') {
     const reader = body.getReader();
+    let idleTimer = null;
+    let overallTimer = null;
+    let timedOut = false;
+    let rejectTimeout;
+    const timeoutPromise = new Promise((_, reject) => {
+      rejectTimeout = reject;
+    });
+    // Avoid an unhandled rejection when the body finishes before any timeout.
+    timeoutPromise.catch(() => {});
+    const clearTimer = (timer) => timer && clearTimeout(timer);
+    const triggerTimeout = (kind) => {
+      if (timedOut) return;
+      timedOut = true;
+      const err = new Error(`Response body ${kind} timeout.`);
+      err.code = 'timeout';
+      if (rejectTimeout) rejectTimeout(err);
+      try {
+        onTimeout?.(err);
+      } catch {
+        /* caller cleanup must not mask the timeout */
+      }
+      Promise.resolve(reader.cancel()).catch(() => {});
+    };
     try {
+      if (overallTimeoutMs > 0) {
+        overallTimer = setTimeout(() => triggerTimeout('overall'), overallTimeoutMs);
+      }
       for (;;) {
-        const { done, value } = await reader.read();
+        if (idleTimeoutMs > 0) {
+          idleTimer = setTimeout(() => triggerTimeout('idle'), idleTimeoutMs);
+        }
+        const readPromise = reader.read();
+        let result;
+        try {
+          result = await Promise.race([readPromise, timeoutPromise]);
+        } catch (err) {
+          readPromise.catch(() => {});
+          throw err;
+        } finally {
+          clearTimer(idleTimer);
+          idleTimer = null;
+        }
+        const { done, value } = result;
         if (done) break;
         if (!value) continue;
         total += value.byteLength ?? value.length ?? 0;
@@ -518,6 +566,8 @@ export async function readBodyCapped(res, maxBytes) {
         chunks.push(Buffer.isBuffer(value) ? value : Buffer.from(value));
       }
     } finally {
+      clearTimer(idleTimer);
+      clearTimer(overallTimer);
       try {
         reader.releaseLock();
       } catch {
@@ -526,7 +576,33 @@ export async function readBodyCapped(res, maxBytes) {
     }
     return Buffer.concat(chunks, total);
   }
-  const buf = Buffer.from(await res.text());
+  const textPromise = res.text();
+  let buf;
+  const positive = [idleTimeoutMs, overallTimeoutMs].filter((ms) => ms > 0);
+  if (positive.length) {
+    let timer = null;
+    const timeout = Math.min(...positive);
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const err = new Error('Response body timeout.');
+        err.code = 'timeout';
+        try {
+          onTimeout?.(err);
+        } catch {
+          /* caller cleanup must not mask the timeout */
+        }
+        reject(err);
+      }, timeout);
+    });
+    textPromise.catch(() => {});
+    try {
+      buf = Buffer.from(await Promise.race([textPromise, timeoutPromise]));
+    } finally {
+      clearTimeout(timer);
+    }
+  } else {
+    buf = Buffer.from(await textPromise);
+  }
   if (buf.length > maxBytes) {
     const err = new Error('Response body too large.');
     err.code = 'too_large';
@@ -978,6 +1054,23 @@ function mergeSearches(...searches) {
   return parts.length ? `?${parts.join('&')}` : '';
 }
 
+function manifestBodyError(res, err, label, clientAborted) {
+  if (err?.code === 'too_large') {
+    return res.status(502).json({
+      error: { code: 'manifest_too_large', message: `${label} manifest is unreasonably large.` },
+    });
+  }
+  if (clientAborted) return undefined;
+  if (err?.code === 'timeout') {
+    return res.status(504).json({
+      error: { code: 'proxy_error', message: 'Upstream timed out.' },
+    });
+  }
+  return res.status(502).json({
+    error: { code: 'upstream_error', message: `Failed to read ${label} manifest.` },
+  });
+}
+
 /**
  * Resolves a path-proxy request (`/api/proxy/p/<token><suffix>`) to a concrete
  * upstream URL. The suffix may include a query string. When the signed URL
@@ -990,12 +1083,38 @@ function mergeSearches(...searches) {
  */
 export function resolvePathProxyTarget(payload, suffix) {
   if (!payload || payload.m === true) return null;
-  const signed = new URL(payload.u);
+  let signed;
+  try {
+    signed = new URL(payload.u);
+  } catch {
+    return null;
+  }
   const suffixText = String(suffix || '');
   if (!suffixText || suffixText.includes('\\') || /[\u0000-\u001f\u007f]/.test(suffixText)) return null;
   const qAt = suffixText.indexOf('?');
   const requestPath = qAt >= 0 ? suffixText.slice(0, qAt) : suffixText;
   const requestQuery = qAt >= 0 ? suffixText.slice(qAt) : '';
+  // The suffix stays percent-encoded for URL resolution (decoding twice would
+  // let `%255C` become a path separator and escape the signed host). Decode
+  // once only for validation of characters that must never reach upstream.
+  let decodedPath;
+  try {
+    decodedPath = decodeURIComponent(requestPath);
+  } catch {
+    return null;
+  }
+  // Reject double-encoded traversal/separator/control sequences as defense in
+  // depth: resolution still uses the raw suffix, so they could never escape
+  // the signed origin, but there is no legitimate DASH segment name needing
+  // them.
+  if (
+    decodedPath.includes('\\') ||
+    /[\u0000-\u001f\u007f]/.test(decodedPath) ||
+    decodedPath.startsWith('//') ||
+    /%(?:2e|2f|5c|00|0[0-9a-f]|1[0-9a-f]|7f)/i.test(decodedPath)
+  ) {
+    return null;
+  }
   if (templateIdentifiersIn(signed.pathname + signed.search).length) return null;
 
   const signedPath = signed.pathname;
@@ -1007,9 +1126,13 @@ export function resolvePathProxyTarget(payload, suffix) {
     if (!values) return null;
     const substituted = substituteSentinelValues(signedFull, values);
     if (!substituted) return null;
-    const target = new URL(substituted, `${signed.protocol}//${signed.host}`);
-    target.host = signed.host;
-    target.protocol = signed.protocol;
+    let target;
+    try {
+      target = new URL(substituted, signed.origin);
+    } catch {
+      return null;
+    }
+    if (target.origin !== signed.origin || target.username || target.password) return null;
     // Defense in depth: even with safe template values, the resolved pathname
     // must stay under the fixed directory prefix preceding the first template
     // segment (never normalized out of the signed template's directory).
@@ -1030,23 +1153,18 @@ export function resolvePathProxyTarget(payload, suffix) {
     return target.href;
   }
 
-  // BaseURL wrapper: suffix relative to the signed URL's directory.
-  let rel = requestPath;
-  try {
-    rel = decodeURIComponent(requestPath);
-  } catch {
-    /* keep raw */
-  }
-  if (rel.startsWith('//')) return null;
-  // A signed template token must never be replayed against sibling paths:
-  // the suffix must stay under the signed URL's directory.
+  // BaseURL wrapper: suffix relative to the signed URL's directory. Resolve the
+  // still-encoded path once so WHATWG URL dot-segment normalization is checked
+  // against the signed directory, then pin the result to the signed origin.
+  if (requestPath.startsWith('//')) return null;
   const baseDir = signedPath.slice(0, signedPath.lastIndexOf('/') + 1);
   let target;
   try {
-    target = new URL(rel, `${signed.protocol}//${signed.host}${baseDir}`);
+    target = new URL(requestPath, `${signed.protocol}//${signed.host}${baseDir}`);
   } catch {
     return null;
   }
+  if (target.origin !== signed.origin || target.username || target.password) return null;
   if (!target.pathname.startsWith(baseDir)) return null;
   target.search = mergeSearches(signed.search, target.search, requestQuery);
   return target.href;
@@ -1070,16 +1188,11 @@ export async function proxyHandler(req, res) {
       return res.status(403).json({ error: { code: 'bad_token', message: 'Stream link is invalid or expired. Reload the page.' } });
     }
     const suffix = rawUrl.slice(markerAt + marker.length);
-    const qAt = suffix.indexOf('?');
-    const rawPath = qAt >= 0 ? suffix.slice(0, qAt) : suffix;
-    const rawQuery = qAt >= 0 ? suffix.slice(qAt) : '';
-    let decodedPath = rawPath;
-    try {
-      decodedPath = decodeURIComponent(rawPath);
-    } catch {
-      /* keep raw segment */
-    }
-    const target = resolvePathProxyTarget(verified, decodedPath + rawQuery);
+    // Keep the raw percent-encoded suffix: the resolver validates one decode
+    // but resolves URLs from the encoded form, so encoded separators cannot
+    // be double-decoded into a host escape, and encoded fixed template paths
+    // match the signed sentinel form.
+    const target = resolvePathProxyTarget(verified, suffix);
     if (!target) {
       return res.status(403).json({ error: { code: 'bad_token', message: 'Stream link is invalid or expired. Reload the page.' } });
     }
@@ -1134,6 +1247,7 @@ export async function proxyHandler(req, res) {
   }
 
   let fetched = null;
+  let keepAbortListener = false;
   try {
     fetched = await fetchUpstream(payload.u, {
       method: manifestOnly ? 'GET' : req.method,
@@ -1142,6 +1256,15 @@ export async function proxyHandler(req, res) {
       clientSignal: clientAbort.signal,
     });
     const { upstream, finalUrl } = fetched;
+    const idleTimeoutMs = Math.max(0, Number(config.proxyStreamIdleTimeoutMs) || 0);
+    const connectTimeoutMs = Math.max(0, Number(config.proxyConnectTimeoutMs) || 0);
+    const manifestBodyOptions = {
+      idleTimeoutMs,
+      overallTimeoutMs: idleTimeoutMs > 0 || connectTimeoutMs > 0
+        ? Math.max(idleTimeoutMs * 2, connectTimeoutMs * 2)
+        : 0,
+      onTimeout: (err) => fetched?.abort?.(err),
+    };
 
     if (upstream.status >= 400 || ![200, 206, 416].includes(upstream.status)) {
       upstream.body?.cancel().catch(() => {});
@@ -1173,13 +1296,9 @@ export async function proxyHandler(req, res) {
         }
         let buf;
         try {
-          buf = await readBodyCapped(upstream, 4 * 1024 * 1024);
+          buf = await readBodyCapped(upstream, 4 * 1024 * 1024, manifestBodyOptions);
         } catch (err) {
-          if (err?.code === 'too_large') {
-            return res.status(502).json({ error: { code: 'manifest_too_large', message: 'DASH manifest is unreasonably large.' } });
-          }
-          if (clientAbort.signal.aborted) return undefined;
-          return res.status(502).json({ error: { code: 'upstream_error', message: 'Failed to read DASH manifest.' } });
+          return manifestBodyError(res, err, 'DASH', clientAbort.signal.aborted);
         }
         let rewritten;
         try {
@@ -1211,13 +1330,9 @@ export async function proxyHandler(req, res) {
           upstream.body?.cancel().catch(() => {});
           return res.status(502).json({ error: { code: 'not_hls', message: 'Expected an HLS manifest but got video data.' } });
         }
-        buf = await readBodyCapped(upstream, 4 * 1024 * 1024);
+        buf = await readBodyCapped(upstream, 4 * 1024 * 1024, manifestBodyOptions);
       } catch (err) {
-        if (err?.code === 'too_large') {
-          return res.status(502).json({ error: { code: 'manifest_too_large', message: 'HLS manifest is unreasonably large.' } });
-        }
-        if (clientAbort.signal.aborted) return undefined;
-        return res.status(502).json({ error: { code: 'upstream_error', message: 'Failed to read HLS manifest.' } });
+        return manifestBodyError(res, err, 'HLS', clientAbort.signal.aborted);
       }
       const text = buf.toString('utf8');
       if (!text.trimStart().startsWith('#EXTM3U')) {
@@ -1257,13 +1372,9 @@ export async function proxyHandler(req, res) {
           upstream.body?.cancel().catch(() => {});
           return res.status(502).json({ error: { code: 'not_dash', message: 'Expected a DASH manifest but got video data.' } });
         }
-        buf = await readBodyCapped(upstream, 4 * 1024 * 1024);
+        buf = await readBodyCapped(upstream, 4 * 1024 * 1024, manifestBodyOptions);
       } catch (err) {
-        if (err?.code === 'too_large') {
-          return res.status(502).json({ error: { code: 'manifest_too_large', message: 'DASH manifest is unreasonably large.' } });
-        }
-        if (clientAbort.signal.aborted) return undefined;
-        return res.status(502).json({ error: { code: 'upstream_error', message: 'Failed to read DASH manifest.' } });
+        return manifestBodyError(res, err, 'DASH', clientAbort.signal.aborted);
       }
       let rewritten;
       try {
@@ -1296,13 +1407,9 @@ export async function proxyHandler(req, res) {
           upstream.body?.cancel().catch(() => {});
           return res.status(502).json({ error: { code: 'not_hls', message: 'Expected an HLS manifest but got video data.' } });
         }
-        buf = await readBodyCapped(upstream, 4 * 1024 * 1024);
+        buf = await readBodyCapped(upstream, 4 * 1024 * 1024, manifestBodyOptions);
       } catch (err) {
-        if (err?.code === 'too_large') {
-          return res.status(502).json({ error: { code: 'manifest_too_large', message: 'HLS manifest is unreasonably large.' } });
-        }
-        if (clientAbort.signal.aborted) return undefined;
-        return res.status(502).json({ error: { code: 'upstream_error', message: 'Failed to read HLS manifest.' } });
+        return manifestBodyError(res, err, 'HLS', clientAbort.signal.aborted);
       }
       const text = buf.toString('utf8');
       if (!text.trimStart().startsWith('#EXTM3U')) {
@@ -1427,29 +1534,47 @@ export async function proxyHandler(req, res) {
     nodeStream.on('error', () => {
       clearIdleTimer();
       finished = true;
+      fetched?.release();
       if (!res.writableEnded) res.destroy();
     });
     res.on('close', () => {
       clearIdleTimer();
       finished = true;
       nodeStream.destroy();
+      fetched?.release();
     });
-    nodeStream.pipe(res);
     res.on('finish', () => {
       clearIdleTimer();
       finished = true;
       fetched?.release();
     });
+    keepAbortListener = true;
+    try {
+      nodeStream.pipe(res);
+    } catch (err) {
+      keepAbortListener = false;
+      throw err;
+    }
     return undefined;
   } catch (err) {
     if (err instanceof ProxyError) {
-      if (err.status === 499 || res.headersSent || res.destroyed) return undefined;
+      if (err.status === 499 || res.destroyed) return undefined;
+      if (res.headersSent) {
+        res.destroy();
+        return undefined;
+      }
       return res.status(err.status).json({ error: { code: 'proxy_error', message: err.message } });
     }
     console.error('[proxy] unexpected error:', err?.message || err);
-    if (!res.headersSent && !res.destroyed) {
-      return res.status(502).json({ error: { code: 'proxy_error', message: 'Proxy request failed.' } });
+    if (!res.destroyed) {
+      if (res.headersSent) {
+        res.destroy();
+      } else {
+        return res.status(502).json({ error: { code: 'proxy_error', message: 'Proxy request failed.' } });
+      }
     }
     return undefined;
+  } finally {
+    if (fetched && !keepAbortListener) fetched.release();
   }
 }
