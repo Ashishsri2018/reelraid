@@ -86,18 +86,27 @@ export function compactNumber(n) {
   return Number(n) || 0;
 }
 
-/** Runs `fn` over `items` with at most `limit` in flight; results keep input order. */
+/** Runs `fn` over `items` with at most `limit` in flight; results keep input order.
+ *  On the first rejection no new items are scheduled (in-flight ones settle, but
+ *  queued upstream probes/checks stop instead of running to completion pointlessly). */
 export async function mapWithConcurrency(items, limit, fn) {
   const list = Array.isArray(items) ? items : [];
   if (!list.length) return [];
   const workers = Math.min(list.length, Math.max(1, Math.floor(Number(limit)) || 1));
   const results = new Array(list.length);
   let next = 0;
+  let failed = false;
   async function worker() {
     while (true) {
+      if (failed) return;
       const index = next++;
       if (index >= list.length) return;
-      results[index] = await fn(list[index], index);
+      try {
+        results[index] = await fn(list[index], index);
+      } catch (err) {
+        failed = true;
+        throw err;
+      }
     }
   }
   await Promise.all(Array.from({ length: workers }, () => worker()));

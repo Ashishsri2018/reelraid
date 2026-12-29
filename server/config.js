@@ -29,9 +29,18 @@ loadDotEnv(path.join(ROOT, '.env'));
 
 const env = process.env;
 
+function strictNumber(value) {
+  if (value === null || value === undefined) return NaN;
+  const text = String(value).trim();
+  // Reject partial parses (`32abc` -> 32) and hex (`0x10`): only plain decimal
+  // integers/floats count as configuration.
+  if (!/^-?\d+(\.\d+)?$/.test(text)) return NaN;
+  return Number(text);
+}
+
 function int(value, fallback) {
-  const n = Number.parseInt(value ?? '', 10);
-  return Number.isFinite(n) ? n : fallback;
+  const n = strictNumber(value);
+  return Number.isFinite(n) ? Math.trunc(n) : fallback;
 }
 
 function positiveInt(value, fallback, min = 1, max = Number.MAX_SAFE_INTEGER) {
@@ -39,14 +48,20 @@ function positiveInt(value, fallback, min = 1, max = Number.MAX_SAFE_INTEGER) {
   return Number.isFinite(n) && n >= min && n <= max ? n : fallback;
 }
 
+// Hours/minutes TTLs: reject absurd values (`1e-300` -> ~0 ms instantly-expired
+// tokens, `1e9` -> effectively infinite) by clamping to a sane range.
+function boundedDuration(value, fallback, unitMs, minHoursOrMinutes, maxHoursOrMinutes) {
+  const n = strictNumber(value);
+  const valid = Number.isFinite(n) && n >= minHoursOrMinutes && n <= maxHoursOrMinutes;
+  return (valid ? n : fallback) * unitMs;
+}
+
 function hours(value, fallback) {
-  const n = Number.parseFloat(value ?? '');
-  return (Number.isFinite(n) && n > 0 ? n : fallback) * 3600 * 1000;
+  return boundedDuration(value, fallback, 3600 * 1000, 0.01, 24 * 365);
 }
 
 function minutes(value, fallback) {
-  const n = Number.parseFloat(value ?? '');
-  return (Number.isFinite(n) && n > 0 ? n : fallback) * 60 * 1000;
+  return boundedDuration(value, fallback, 60 * 1000, 0.1, 60 * 24 * 365);
 }
 
 const dataDir = path.resolve(ROOT, env.DATA_DIR || 'data');
@@ -72,10 +87,15 @@ function loadOrCreate(fileName, bytes, envValue) {
     const existing = readExisting();
     if (existing) return { value: existing, source: 'file' };
     // Pre-existing EMPTY file (e.g. `touch data/secret.key`): regenerate
-    // instead of crashing on the 'wx' EEXIST below (L7 residue). The file
-    // holds no secret yet, so overwriting it is safe.
+    // instead of crashing on the 'wx' EEXIST below (L7 residue). Re-check the
+    // size immediately before removing: another process may have just won the
+    // first-boot race and written a real secret into this path.
     try {
-      fs.rmSync(file, { force: true });
+      if (fs.statSync(file).size === 0) fs.rmSync(file, { force: true });
+      else {
+        const existing = readExisting();
+        if (existing) return { value: existing, source: 'file' };
+      }
     } catch {
       /* fall through to the wx write, which will surface any real error */
     }
@@ -111,7 +131,10 @@ warnWeakAdminToken(adminToken.value, adminToken.source);
 export const config = {
   root: ROOT,
   dataDir,
-  dbFile: env.DB_FILE || path.join(dataDir, 'reelraid.db'),
+  // Relative DB_FILE resolves against DATA_DIR (like every other data path), not
+  // the process cwd — starting the server from another directory must not create
+  // a fresh ./custom.db with no providers/catalog.
+  dbFile: env.DB_FILE ? path.resolve(dataDir, env.DB_FILE) : path.join(dataDir, 'reelraid.db'),
   port: positiveInt(env.PORT, 8080, 1, 65535),
   host: env.HOST || '0.0.0.0',
   siteName: env.SITE_NAME || 'Reelraid',

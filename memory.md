@@ -539,3 +539,33 @@ Running log of changes shipped each session.
 
 - Remaining accepted residuals tracked from the audit: M1 (unauthenticated TMDB quota/DB growth), L5 (weak env admin token), L6 (no season/episode existence check), L8 (legacy unsigned cookie upgrade), L28 (`h()` static `html:` caller), L32 (32-bit FNV ids), L40 (legacy `res.text()` fallback). Other player/frontend findings from this session are fixed.
 - No push/deploy.
+
+## 2026-12-29 — Full-codebase review: Stremio dual-prefix, enrichment, hidden-tab battery, server hardening
+
+### What changed (uncommitted on this session's branch; 221/221 tests)
+
+- **Stremio dual-prefix fallback (`public/js/stremio.js`, `views.js`)** — `planStremioStreams` now keeps per-addon `streamAltIds` (other supported id prefixes, episode-suffixed); `fetchStreamsFromAddon` tries them only while earlier ids succeed with zero playable sources, sharing the caller's signal/deadline/dedupe set. Verified live against Unified Streams: series `tt0903740:1:1` → 0 streams before, 39 sources via `tmdb:1396:1:1` after. Cinemeta (catalog-only, `tt`) correctly excluded from stream planning; its required-extra catalogs (`year`, `last-videos`, `calendar-videos`) skipped, 4 home rows render.
+- **Enrichment partial success** — one failed `POST /api/stremio/proxy` batch no longer drops the whole addon's links; prepared batches survive with `partialError` surfaced on the addon card. Caller timeout/abort still cancels all siblings.
+- **Stored-addon repair + manifest validation** — `cleanStoredAddons` falls back to manifest-level `idPrefixes` (legacy IMDb-only addons no longer become wildcard addons); empty resource `types: []` falls back to manifest types; `catalogNeedsExtra` accepts string `extraRequired`; `normalizeManifest` rejects manifests with no usable `stream`/`catalog` resource or no types.
+- **Hidden-tab watch deferral (battery)** — `watchView` now mirrors home: opening a watch link in a background tab defers player creation (no embed autoplay/src assignment), Stremio addon searches, adjacent-season lookups and the lazy embed-probe refetch until the tab becomes visible. Player auto-consent timer parks while hidden (no unseen proxy playback) and re-arms on return; row-arrow smooth scroll respects `prefers-reduced-motion` live.
+- **Saver re-evaluation** — `baseSaver()` recomputes at most every 30 s and the Battery API re-evaluates on `levelchange`/`chargingchange`, so Data Saver changes and low-battery upgrades/relaxations apply mid-session instead of being cached forever.
+- **Admin backoff covers every route** — failure recording moved into `requireAdmin` (shared per-IP state in `auth.js`); wrong guesses against any bearer endpoint now throttle, hard block after 10 failures/10 min; a correct token still clears sub-block counts. Previously unlimited guessing via e.g. `GET /api/admin/overview`.
+- **DASH BaseURL fixes** — sibling `<BaseURL>`s resolve against the parent's declared base (no `cdn1/cdn2/` chaining); templated BaseURLs fail closed (`dash_unsupported`) instead of being left live; relative templates under a templated base reject instead of silently returning.
+- **TMDB negative cache** — transient detail/season failures negative-cache 5 min instead of the 7-day TTL (definitive 404s keep the long TTL), so a brief TMDB outage no longer pins stale data for days.
+- **Rate limits** — evict oldest/expired buckets instead of `clear()`-all on overflow; added limits to title detail (120/min), sources (120/min), list (120), watchlist write (120), progress write (300)/delete (120), reports (30).
+- **Config/DB hardening** — strict decimal parsing (`32abc`/`0x10` no longer partially accepted), bounded TTL hours/minutes (no ~0 ms or infinite TTLs), relative `DB_FILE` resolves against `DATA_DIR`, first-boot `secret.key` re-stat before remove (no deleting a just-written secret), DB file `chmod 0600`, legacy providers rebuild wrapped in one transaction with leftover `providers_new` recovery.
+- **Proxy/DNS** — pinned undici agents are destroyed on eviction (new `closePinnedAgents()`), DNS lookups coalesced per host with a 5 s timeout and addresses capped at 16, gzip negotiation honors `q=0`.
+- **Provider resolution** — templates not using `{tmdb}` now resolve for titles without a TMDB id (only `{tmdb}` templates skip); `mapWithConcurrency` stops scheduling new items after the first rejection.
+- **Payload trim (battery/data)** — `serializeCard` no longer carries an unused per-card `backdrop` URL; billboard/detail add their own `w1280` backdrop.
+- **Stremio resolve conflict** — when both ids are supplied and disagree, the IMDb id wins over a stale TMDB id.
+
+### Verification
+
+- `npm test` **221/221 pass** (was 217; +admin backoff, enrich partial/abort, dual-prefix plan+fallback, DASH sibling/templated BaseURL tests).
+- Live checks against the user's two addons (Cinemeta + Unified Streams): manifest normalization, home rows, movie/series stream plans, and the `tmdb:` series fallback (41 raw → 39 playable sources) confirmed through Reelraid's own client code.
+- Player audit (self-done after the subagent pool refused): HLS recovery budgets capped per category and refilled only on fragment load, stall watchdog visibility-gated, DASH error classification structured-code-first, transport chain advances one step at a time, `destroy()` clears all timers/listeners — no additional player bug found beyond the consent-timer hidden-tab case fixed above.
+
+### Decisions / open follow-ups
+
+- Remaining known limitations (documented in `known-issues.md`): no manifest refresh/replace UI, external Stremio subtitles not imported, catalog genre/search/skip pagination not implemented, `mal:`/`kitsu:`/`tvdb:` catalog ids cannot be opened, in-flight segment/streamcheck coalescing and `TRUST_PROXY` handling not changed.
+- No push/deploy.

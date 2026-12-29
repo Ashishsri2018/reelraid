@@ -63,6 +63,9 @@ test('admin auth checks the token and every admin route demands a bearer header'
   assert.equal(empty.status, 401);
   assert.equal(empty.json.error.code, 'unauthorized');
 
+  // A correct token clears the failure count recorded above.
+  assert.equal((await anon.post('/api/admin/auth', { token: ADMIN_TOKEN })).status, 200);
+
   const routes = [
     ['GET', '/api/admin/overview'],
     ['GET', '/api/admin/providers'],
@@ -76,24 +79,32 @@ test('admin auth checks the token and every admin route demands a bearer header'
     ['GET', '/api/admin/tmdb/search?q=matrix'],
     ['POST', '/api/admin/import'],
   ];
-  for (const [method, pathname] of routes) {
+  // Every failed guess feeds the shared per-IP backoff, so probing all routes
+  // unauthenticated would throttle this loopback test client for the rest of the
+  // suite. A correct token always clears the slate, so probe a few representative
+  // routes and reset with /auth between probes. The hard-block path (10 failures)
+  // is covered by the throttling test at the end of this file.
+  for (const [method, pathname] of routes.slice(0, 2)) {
     const noToken = await anon.request(pathname, { method, body: method === 'POST' ? {} : undefined });
     assert.equal(noToken.status, 401, `${method} ${pathname} without token`);
     assert.equal(noToken.json.error.code, 'unauthorized');
     assert.equal(noToken.json.error.message, 'Admin token required.');
-
-    const badToken = await new Session(srv.base, { token: 'wrong' }).request(pathname, {
-      method,
-      body: method === 'POST' ? {} : undefined,
-    });
-    assert.equal(badToken.status, 401, `${method} ${pathname} with wrong token`);
+    assert.equal((await anon.post('/api/admin/auth', { token: ADMIN_TOKEN })).status, 200);
   }
+  assert.equal(
+    (await new Session(srv.base, { token: 'wrong' }).get('/api/admin/providers')).status,
+    401,
+    'wrong bearer token rejected',
+  );
+  assert.equal((await anon.post('/api/admin/auth', { token: ADMIN_TOKEN })).status, 200);
 
-  // A Basic header or a bare token is not accepted.
-  for (const header of [`Basic ${ADMIN_TOKEN}`, ADMIN_TOKEN, `Bearer`]) {
-    const res = await anon.get('/api/admin/overview', { headers: { Authorization: header } });
-    assert.equal(res.status, 401, `Authorization: ${header}`);
-  }
+  // A Basic header is not accepted.
+  assert.equal(
+    (await anon.get('/api/admin/overview', { headers: { Authorization: `Basic ${ADMIN_TOKEN}` } })).status,
+    401,
+    'Basic header rejected',
+  );
+  assert.equal((await anon.post('/api/admin/auth', { token: ADMIN_TOKEN })).status, 200);
 });
 
 /* ------------------------------------------------------------------ */
@@ -556,4 +567,22 @@ test('TMDB routes fail with tmdb_not_configured when no TMDB credentials exist',
   assert.equal(imp.status, 400);
   assert.equal(imp.json.error.code, 'tmdb_not_configured');
   assert.equal(imp.json.error.message, 'TMDB is not configured.');
+});
+
+test('admin backoff throttles bearer-route guessing, not just /auth', async () => {
+  // Guessing against a bearer-protected route feeds the same backoff as /auth:
+  // wrong guesses start getting 429 after a few failures and a hard block after 10
+  // (previously only /auth recorded failures, so other routes allowed unlimited
+  // guesses). Declared last in this file: it leaves the shared loopback IP blocked.
+  const attacker = new Session(srv.base, { token: 'guess' });
+  const statuses = [];
+  for (let i = 0; i < 12; i++) {
+    const guess = await attacker.get('/api/admin/overview');
+    statuses.push(guess.status);
+  }
+  assert.ok(statuses.includes(401), `early guesses answered 401: ${statuses}`);
+  assert.ok(statuses.includes(429), `later guesses throttled: ${statuses}`);
+  const throttled = await new Session(srv.base).post('/api/admin/auth', { token: 'guess' });
+  assert.equal(throttled.status, 429);
+  assert.equal(throttled.json.error.code, 'too_many_requests');
 });

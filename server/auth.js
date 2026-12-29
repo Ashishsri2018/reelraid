@@ -151,12 +151,83 @@ export function clientId(req, res, next) {
   next();
 }
 
-export function requireAdmin(req, _res, next) {
+/* ------------------------------------------------------------------ */
+/* Admin brute-force backoff (shared by /auth and every bearer route).  */
+/* Recording failures only in POST /auth let an attacker guess against  */
+/* e.g. GET /overview at full speed, bypassing the delay entirely.      */
+/* ------------------------------------------------------------------ */
+
+const AUTH_WINDOW_MS = 10 * 60 * 1000;
+const authAttempts = new Map(); // ip -> { failures, blockedUntil, firstAt }
+
+function clientIp(req) {
+  return req.ip || req.socket?.remoteAddress || 'unknown';
+}
+
+function authEntry(req) {
+  const ip = clientIp(req);
+  const entry = authAttempts.get(ip);
+  if (!entry) return null;
+  if (Date.now() - entry.firstAt > AUTH_WINDOW_MS) {
+    authAttempts.delete(ip);
+    return null;
+  }
+  return entry;
+}
+
+/** Remaining hard-block time (10+ failures inside the window), or 0. */
+export function authBlockedMs(req) {
+  const entry = authEntry(req);
+  if (!entry?.blockedUntil) return 0;
+  return Math.max(0, entry.blockedUntil - Date.now());
+}
+
+/** Exponential delay owed by the next *wrong* guess, or 0. A correct token is
+ *  never delayed by this (it clears the slate); only wrong guesses queue behind it. */
+export function authBackoffMs(req) {
+  const entry = authEntry(req);
+  if (!entry || entry.failures <= 2) return 0;
+  return Math.min(2000 * 2 ** Math.min(entry.failures - 3, 6), 120_000);
+}
+
+export function recordAuthSuccess(req) {
+  authAttempts.delete(clientIp(req));
+}
+
+export function recordAuthFailure(req) {
+  const ip = clientIp(req);
+  let entry = authAttempts.get(ip);
+  if (!entry || Date.now() - entry.firstAt > AUTH_WINDOW_MS) {
+    entry = { failures: 0, blockedUntil: 0, firstAt: Date.now() };
+  }
+  entry.failures += 1;
+  if (entry.failures >= 10) entry.blockedUntil = Date.now() + AUTH_WINDOW_MS;
+  // Evict the oldest entry instead of clearing every bucket (a flood of source
+  // IPs must not reset the backoff state of everyone else).
+  if (!authAttempts.has(ip) && authAttempts.size > 512) {
+    authAttempts.delete(authAttempts.keys().next().value);
+  }
+  authAttempts.set(ip, entry);
+}
+
+export function requireAdmin(req, res, next) {
+  const blocked = authBlockedMs(req);
+  if (blocked > 0) {
+    res.set('Retry-After', String(Math.ceil(blocked / 1000)));
+    return next(new ApiError(429, 'too_many_requests', 'Too many failed attempts. Try again later.'));
+  }
   const header = req.headers.authorization || '';
   const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
   if (!token || !safeEqual(token, config.adminToken)) {
+    const wait = authBackoffMs(req);
+    if (wait > 0) {
+      res.set('Retry-After', String(Math.ceil(wait / 1000)));
+      return next(new ApiError(429, 'too_many_requests', 'Too many failed attempts. Try again later.'));
+    }
+    recordAuthFailure(req);
     return next(new ApiError(401, 'unauthorized', 'Admin token required.'));
   }
+  recordAuthSuccess(req);
   next();
 }
 

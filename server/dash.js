@@ -357,7 +357,19 @@ export function substituteSentinelValues(text, values) {
 export function rewriteDashManifest(text, tokens, manifestUrl, signRef) {
   const edits = [];
   // Open-element stack: { localName, tokenIndex, baseUrl, baseIsTemplate }
-  const stack = [{ localName: '#root', tokenIndex: -1, baseUrl: manifestUrl, rawBaseUrl: null, baseIsTemplate: false }];
+  const stack = [
+    {
+      localName: '#root',
+      tokenIndex: -1,
+      baseUrl: manifestUrl,
+      // Resolution base for <BaseURL> children: siblings must NOT chain onto each
+      // other (each resolves against the parent's pre-BaseURL base), while child
+      // refs use the effective base. `declaredBaseUrl` tracks the pre-sibling base.
+      declaredBaseUrl: manifestUrl,
+      rawBaseUrl: null,
+      baseIsTemplate: false,
+    },
+  ];
   const currentBase = () => stack[stack.length - 1].baseUrl;
 
   const resolveAbs = (ref, base) => {
@@ -392,8 +404,11 @@ export function rewriteDashManifest(text, tokens, manifestUrl, signRef) {
       // Absolute/protocol-relative templates are resolved like relative ones so
       // signRef's host policy decides: same-host/proxy-allowed refs are
       // rewritten through the path proxy; rejected refs fail the manifest.
+      // A relative template under a templated base cannot be signed faithfully
+      // (the base tokens would be lost), so fail closed instead of leaving a
+      // live relative template in the proxied MPD.
       const base = currentBase();
-      if (!/^[a-z][a-z0-9+.-]*:/i.test(raw) && !raw.startsWith('//') && templateIdentifiersIn(base).length) return;
+      if (!/^[a-z][a-z0-9+.-]*:/i.test(raw) && !raw.startsWith('//') && templateIdentifiersIn(base).length) rejectRef();
       const absTemplate = resolveAbs(raw, base);
       if (!absTemplate) rejectRef();
       const signed = signRef(absTemplate, { template: true, parentUrl: manifestUrl });
@@ -416,11 +431,17 @@ export function rewriteDashManifest(text, tokens, manifestUrl, signRef) {
         const next = tokens[idx + 1];
         const textToken = next && next.type === 'text' ? next : null;
         const rawText = textToken ? textToken.value.trim() : '';
-        const abs = rawText ? resolveAbs(rawText, parentEntry.baseUrl) : parentEntry.baseUrl;
+        // Sibling <BaseURL>s resolve against the parent's declared (pre-BaseURL)
+        // base, never against a previous sibling: two siblings `cdn1/` + `cdn2/`
+        // must not combine into `cdn1/cdn2/`.
+        const resolutionBase = parentEntry.declaredBaseUrl ?? parentEntry.baseUrl;
+        if (rawText && templateIdentifiersIn(rawText).length) rejectRef();
+        const abs = rawText ? resolveAbs(rawText, resolutionBase) : parentEntry.baseUrl;
         // DASH semantics: a <BaseURL> sets the base for its PARENT element's
         // subtree (it is a sibling of Period/AdaptationSet, not an ancestor),
         // so it mutates the parent frame rather than pushing its own. Frames
-        // pushed afterwards inherit the updated values.
+        // pushed afterwards inherit the updated effective base; the last
+        // sibling wins for child refs, each signed against its own resolution.
         if (textToken) {
           if (!abs) rejectRef();
           const signed = signRef(abs, { template: false, baseUrl: true, parentUrl: manifestUrl });
@@ -460,8 +481,10 @@ export function rewriteDashManifest(text, tokens, manifestUrl, signRef) {
           localName: token.localName,
           tokenIndex: idx,
           // Children inherit the enclosing base-resolution state: the nearest
-          // BaseURL frame's baseUrl already reflects the effective base.
+          // BaseURL frame's baseUrl already reflects the effective base, and
+          // declaredBaseUrl is that frame's pre-BaseURL base for sibling refs.
           baseUrl: parentEntry.baseUrl,
+          declaredBaseUrl: parentEntry.declaredBaseUrl ?? parentEntry.baseUrl,
           rawBaseUrl: parentEntry.rawBaseUrl || null,
           baseIsTemplate: false,
         });

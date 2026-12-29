@@ -1684,6 +1684,48 @@ test('rewriteDash rewrites same-host absolute and protocol-relative templates', 
   assert.match(allowed, /initialization='\/api\/proxy\/p\/[^']*\/video\/init-\$RepresentationID\$\.m4s'/);
 });
 
+test('rewriteDash resolves sibling BaseURLs against the parent base, not each other', () => {
+  const mpd = [
+    "<?xml version='1.0' encoding='UTF-8'?>",
+    "<MPD type='static' mediaPresentationDuration='PT60S'>",
+    '<Period>',
+    "<AdaptationSet mimeType='video/mp4'>",
+    `<BaseURL>http://${PUBLIC_IP}/cdn1/</BaseURL>`,
+    `<BaseURL>cdn2/</BaseURL>`,
+    "<SegmentTemplate timescale='1' media='seg-$Number$.m4s' initialization='init.mp4'/>",
+    "<Representation id='v1' bandwidth='1000000'/>",
+    '</AdaptationSet>',
+    '</Period>',
+    '</MPD>',
+  ].join('\n');
+  const out = rewriteDash(mpd, `http://${PUBLIC_IP}/dash/manifest.mpd`, {}, {});
+  // Second sibling resolves against the manifest directory, NOT under cdn1/.
+  assert.doesNotMatch(out, /cdn1\/cdn2/);
+  const baseUrls = [...out.matchAll(/<BaseURL>([^<]+)<\/BaseURL>/g)].map((m) => m[1]);
+  assert.equal(baseUrls.length, 2);
+  const payloads = baseUrls.map((u) => {
+    const rest = u.slice('/api/proxy/p/'.length);
+    const slash = rest.indexOf('/');
+    return verifyProxyToken(slash === -1 ? rest : rest.slice(0, slash));
+  });
+  assert.equal(payloads[0].u, `http://${PUBLIC_IP}/cdn1/`);
+  assert.equal(payloads[1].u, `http://${PUBLIC_IP}/dash/cdn2/`);
+  // Child refs inherit the last sibling's effective base.
+  const mediaUrl = out.match(/media='([^']+)'/)?.[1];
+  assert.ok(mediaUrl);
+  const rest = mediaUrl.slice('/api/proxy/p/'.length);
+  const slash = rest.indexOf('/');
+  const mediaPayload = verifyProxyToken(rest.slice(0, slash));
+  assert.match(mediaPayload.u, /\/dash\/cdn2\/seg-__rrp0__\.m4s$/);
+
+  // A templated BaseURL fails closed rather than being signed or left live.
+  const templated = mpd.replace('<BaseURL>cdn2/</BaseURL>', '<BaseURL>cdn-$Number$/</BaseURL>');
+  assert.throws(
+    () => rewriteDash(templated, `http://${PUBLIC_IP}/dash/manifest.mpd`, {}, {}),
+    (err) => err.code === 'dash_unsupported',
+  );
+});
+
 test('rewriteDash rejects mixed or cross-host refs and BaseURLs without crossHost', () => {
   // Cross-host BaseURL is rejected instead of left live for dash.js to fetch.
   const foreignBase = DASH_MPD.replace(`http://${PUBLIC_IP}/dash/`, 'https://cdn.example/dash/');

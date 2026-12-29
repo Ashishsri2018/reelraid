@@ -687,7 +687,12 @@ export function rowSection(title, items, { seeAllHref = null, renderItem = null 
   const next = h('button', { class: 'row-arrow row-next icon-btn', type: 'button', 'aria-label': 'Scroll right' }, icon('chevronRight', 26));
 
   const step = (dir) => {
-    track.scrollBy({ left: dir * Math.max(280, track.clientWidth * 0.82), behavior: 'smooth' });
+    const reduced =
+      typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+    track.scrollBy({
+      left: dir * Math.max(280, track.clientWidth * 0.82),
+      behavior: reduced ? 'auto' : 'smooth',
+    });
   };
   prev.addEventListener('click', () => step(-1));
   next.addEventListener('click', () => step(1));

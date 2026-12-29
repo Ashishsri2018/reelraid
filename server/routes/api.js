@@ -30,7 +30,15 @@ function rateLimitHit(key, limit) {
     return Math.max(1, Math.ceil((RATE_WINDOW_MS - (now - kept[0])) / 1000));
   }
   kept.push(now);
-  if (RATE_LIMITS.size > 2048) RATE_LIMITS.clear();
+  // Evict expired/oldest buckets instead of clearing everything: a flood of source
+  // IPs must not reset every other client's limits.
+  if (!RATE_LIMITS.has(key) && RATE_LIMITS.size > 2048) {
+    for (const [entryKey, stamps] of RATE_LIMITS) {
+      if (!stamps.length || now - stamps[stamps.length - 1] >= RATE_WINDOW_MS) RATE_LIMITS.delete(entryKey);
+      if (RATE_LIMITS.size <= 2048) break;
+    }
+    while (RATE_LIMITS.size > 2048) RATE_LIMITS.delete(RATE_LIMITS.keys().next().value);
+  }
   RATE_LIMITS.set(key, kept);
   return 0;
 }
@@ -195,7 +203,7 @@ api.get('/search', rateLimit(120, 'search'), async (req, res) => {
   res.json({ query: q, items: await catalog.searchTitles(q) });
 });
 
-api.get('/titles/:slug', async (req, res) => {
+api.get('/titles/:slug', rateLimit(120, 'title-detail'), async (req, res) => {
   res.json(await catalog.getTitleDetail(req.params.slug, { clientId: req.clientId }));
 });
 
@@ -217,7 +225,7 @@ function limitEmbedProbe(req, res, next) {
   next();
 }
 
-api.get('/titles/:slug/sources', limitEmbedProbe, async (req, res) => {
+api.get('/titles/:slug/sources', rateLimit(120, 'sources'), limitEmbedProbe, async (req, res) => {
   let row = catalog.getTitleRow(req.params.slug);
   if (!row) throw new ApiError(404, 'not_found', 'Title not found.');
   let season = null;
@@ -245,27 +253,27 @@ api.get('/titles/:slug/sources', limitEmbedProbe, async (req, res) => {
 
 /* ------------------------------- watchlist / progress ------------------------------- */
 
-api.post('/watchlist/:id', (req, res) => {
+api.post('/watchlist/:id', rateLimit(120, 'watchlist-write'), (req, res) => {
   res.json(catalog.toggleWatchlist(req.clientId, req.params.id));
 });
 
-api.get('/list', (req, res) => {
+api.get('/list', rateLimit(120, 'list'), (req, res) => {
   res.json({
     watchlist: catalog.getWatchlist(req.clientId),
     continue: catalog.getContinueWatching(req.clientId),
   });
 });
 
-api.post('/progress', (req, res) => {
+api.post('/progress', rateLimit(300, 'progress-write'), (req, res) => {
   const body = req.body || {};
   res.json(catalog.saveProgress(req.clientId, body));
 });
 
-api.delete('/progress/:id', (req, res) => {
+api.delete('/progress/:id', rateLimit(120, 'progress-delete'), (req, res) => {
   res.json(catalog.removeProgress(req.clientId, req.params.id));
 });
 
-api.post('/reports', (req, res) => {
+api.post('/reports', rateLimit(30, 'report-write'), (req, res) => {
   const body = req.body || {};
   res.status(201).json(catalog.addReport(req.clientId, body));
 });

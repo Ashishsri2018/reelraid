@@ -1607,6 +1607,15 @@ export function watchView(el, ctx, params = {}) {
   let playerLoading = false;
   let reportHandler = null;
   let prefsHandler = null;
+  // Background tabs must not start players, embeds or addon searches: opening a watch
+  // link in a new tab used to load/autoplay embeds and burn radio on Stremio probes for
+  // up to the 180 s addon timeout, unseen. All of that defers until visibility returns.
+  let watchPageVisible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
+  let watchDeferredWorkPending = false;
+  let watchVisibilityHandler = null;
+  let watchDeferredStremio = false;
+  let watchDeferredNeighbors = false;
+  let watchDeferredEmbedProbe = false;
   let stremioCleanup = null;
   let prefCleanup = null;
   let seasonMenuCleanup = null;
@@ -2455,6 +2464,12 @@ export function watchView(el, ctx, params = {}) {
     }
 
     function startStremioFor(plan) {
+      if (plan && !disposed && !watchPageVisible) {
+        watchDeferredStremio = true;
+        renderStremioStatus();
+        paintPendingPanel();
+        return;
+      }
       if (!plan || disposed) {
         renderStremioStatus();
         paintPendingPanel();
@@ -2477,8 +2492,11 @@ export function watchView(el, ctx, params = {}) {
             res = await fetchStreamsFromAddon(addon, {
               type: plan.type,
               // Each addon asks for the id prefix it supports (IMDb or TMDB); fall back to
-              // the plan-level id for callers/tests that pass a plain addon.
+              // the plan-level id for callers/tests that pass a plain addon. When the
+              // preferred prefix answers with no streams, the addon's other supported
+              // prefixes (streamAltIds) are tried under the same deadline.
               id: addon.streamId || plan.id,
+              altIds: addon.streamAltIds,
               signal: controller.signal,
               // The per-addon controller timer is the single deadline for fetch + enrichment;
               // disable the default 15 s fetch timer so it cannot cut a 5–180 s pref short.
@@ -2497,7 +2515,11 @@ export function watchView(el, ctx, params = {}) {
                   error: prepared.error,
                 };
               } else {
-                res = { ...res, sources: prepared.sources };
+                res = {
+                  ...res,
+                  sources: prepared.sources,
+                  ...(prepared.partialError ? { partialError: prepared.partialError } : {}),
+                };
               }
             }
           } catch (err) {
@@ -2516,6 +2538,7 @@ export function watchView(el, ctx, params = {}) {
             const accepted = applyStremioSources(res.sources);
             entry.count = accepted;
             entry.state = accepted ? 'ok' : 'empty';
+            if (res.partialError) entry.error = `Some links could not be prepared — ${res.partialError}`;
           } else if (
             (controller.signal.aborted && controller.signal.reason === 'stremio-timeout') ||
             res.code === 'timeout'
@@ -2619,6 +2642,10 @@ export function watchView(el, ctx, params = {}) {
 
     function ensurePlayer() {
       if (player || disposed || !sources.length || playerLoading) return player;
+      if (!watchPageVisible) {
+        watchDeferredWorkPending = true;
+        return player;
+      }
       playerLoading = true;
       loadPlayerModule()
         .then((mod) => {
@@ -2833,10 +2860,43 @@ export function watchView(el, ctx, params = {}) {
 
     /* ---------------------------------- player ---------------------------------- */
 
-    if (sources.length) ensurePlayer();
+    function runDeferredWatchWork() {
+      if (disposed || !watchPageVisible) return;
+      if (watchDeferredWorkPending) {
+        watchDeferredWorkPending = false;
+        if (sources.length) ensurePlayer();
+      }
+      if (watchDeferredNeighbors) {
+        watchDeferredNeighbors = false;
+        runNeighborLookups();
+      }
+      if (watchDeferredStremio) {
+        watchDeferredStremio = false;
+        startStremioFor(stremioPlan);
+      }
+      if (watchDeferredEmbedProbe) {
+        watchDeferredEmbedProbe = false;
+        runEmbedProbeFetch();
+      }
+    }
+
+    watchVisibilityHandler = () => {
+      const nowVisible = document.visibilityState !== 'hidden';
+      if (nowVisible === watchPageVisible) return;
+      watchPageVisible = nowVisible;
+      if (nowVisible) runDeferredWatchWork();
+    };
+    document.addEventListener('visibilitychange', watchVisibilityHandler);
+
+    if (watchPageVisible) {
+      if (sources.length) ensurePlayer();
+    } else {
+      watchDeferredWorkPending = true;
+    }
 
     // Adjacent-season lookups only decorate Prev/Next + Up next; never delay the page or player.
-    for (const lookup of neighborLookups) {
+    function runNeighborLookups() {
+      for (const lookup of neighborLookups) {
       api
         .season(slug, lookup.season, ac.signal)
         .then((res) => {
@@ -2857,13 +2917,23 @@ export function watchView(el, ctx, params = {}) {
           if (disposed || err?.name === 'AbortError') return;
           console.warn('[watch] adjacent season lookup failed', err);
         });
+      }
     }
 
-    startStremioFor(stremioPlan);
+    if (neighborLookups.length) {
+      if (watchPageVisible) runNeighborLookups();
+      else watchDeferredNeighbors = true;
+    }
+
+    if (watchPageVisible) {
+      startStremioFor(stremioPlan);
+    } else {
+      watchDeferredStremio = true;
+    }
     if (!sources.length) showEmptyStage();
 
     // Embed WAF/framing hints load lazily so the player never waits on the probe round-trip.
-    if (sources.some((s) => s.mode === 'embed')) {
+    function runEmbedProbeFetch() {
       api
         .sources(slug, { ...(isSeries ? { season, episode } : {}), embedProbe: 1 }, ac.signal)
         .then((probeData) => {
@@ -2883,6 +2953,11 @@ export function watchView(el, ctx, params = {}) {
           paintSourceMeta();
         })
         .catch(() => {});
+    }
+
+    if (sources.some((s) => s.mode === 'embed')) {
+      if (watchPageVisible) runEmbedProbeFetch();
+      else watchDeferredEmbedProbe = true;
     }
 
     reportHandler = () => openReport();
@@ -2916,6 +2991,14 @@ export function watchView(el, ctx, params = {}) {
   return () => {
     disposed = true;
     ac.abort();
+    watchDeferredWorkPending = false;
+    watchDeferredNeighbors = false;
+    watchDeferredStremio = false;
+    watchDeferredEmbedProbe = false;
+    if (watchVisibilityHandler && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', watchVisibilityHandler);
+      watchVisibilityHandler = null;
+    }
     if (reportHandler) {
       window.removeEventListener('rr:report-source', reportHandler);
       reportHandler = null;

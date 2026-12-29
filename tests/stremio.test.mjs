@@ -582,6 +582,35 @@ test('planStremioStreams plans per-addon ids, prefers imdb at top level and buil
   assert.equal(tmdbFallback.baseId, 'tmdb:550');
   assert.equal(tmdbFallback.id, 'tmdb:550');
   assert.equal(tmdbFallback.addons[0].streamId, 'tmdb:550');
+  assert.deepEqual(tmdbFallback.addons[0].streamAltIds, []);
+
+  // An addon advertising both prefixes keeps the other as a fallback id (series-suffixed):
+  // Unified Streams answers tmdb: series ids while its tt…:1:1 form returns no streams.
+  const dualAddon = streamAddon(
+    {
+      id: 'org.dual',
+      name: 'Dual Addon',
+      resources: [
+        {
+          name: 'stream',
+          types: ['movie', 'series'],
+          idPrefixes: ['tt', 'tmdb:', 'tvdb:'],
+        },
+      ],
+    },
+    'https://dual.example/manifest.json',
+  );
+  const dualSeries = planStremioStreams([dualAddon], {
+    type: 'series',
+    imdbId: 'tt0903740',
+    tmdbId: 1396,
+    season: 1,
+    episode: 1,
+  });
+  assert.equal(dualSeries.addons[0].streamId, 'tt0903740:1:1');
+  assert.deepEqual(dualSeries.addons[0].streamAltIds, ['tmdb:1396:1:1']);
+  const dualMovie = planStremioStreams([dualAddon], { type: 'movie', imdbId: 'tt0111161', tmdbId: 278 });
+  assert.deepEqual(dualMovie.addons[0].streamAltIds, ['tmdb:278']);
 
   // Unprefixed manifests accept every id prefix.
   const openAddon = normalizeManifest(
@@ -1097,6 +1126,72 @@ test('fetchStreamsFromAddon fetches in the browser, converts streams and never t
   assert.equal(noBase.code, 'bad_addon');
 });
 
+test('fetchStreamsFromAddon falls back to alt ids only when the preferred id yields no playable streams', async () => {
+  const addon = streamAddon({ name: 'Dual Addon' });
+  const calls = [];
+  const res = await fetchStreamsFromAddon(addon, {
+    type: 'series',
+    id: 'tt0903740:1:1',
+    altIds: ['tmdb:1396:1:1'],
+    fetchImpl: async (url) => {
+      calls.push(url);
+      if (url.includes('/stream/series/tt0903740%3A1%3A1.json') || url.includes('tt0903740:1:1.json')) {
+        return jsonResponse({ streams: [] });
+      }
+      return jsonResponse({ streams: [{ name: 'HLS 1080p', url: 'https://cdn.example/master.m3u8' }] });
+    },
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.sources.length, 1);
+  assert.equal(calls.length, 2);
+  assert.match(calls[1], /tmdb:1396:1:1\.json$/);
+
+  // No fallback request when the preferred id already returns playable streams.
+  const calls2 = [];
+  const firstHit = await fetchStreamsFromAddon(addon, {
+    type: 'movie',
+    id: 'tt0111161',
+    altIds: ['tmdb:278'],
+    fetchImpl: async (url) => {
+      calls2.push(url);
+      return jsonResponse({ streams: [{ name: 'MP4', url: 'https://cdn.example/movie.mp4' }] });
+    },
+  });
+  assert.equal(firstHit.ok, true);
+  assert.equal(calls2.length, 1);
+
+  // A failing preferred id does not hide a later id that answers.
+  const calls3 = [];
+  const recovered = await fetchStreamsFromAddon(addon, {
+    type: 'movie',
+    id: 'tt0111161',
+    altIds: ['tmdb:278'],
+    fetchImpl: async (url) => {
+      calls3.push(url);
+      if (url.includes('tt0111161')) return jsonResponse({ error: 'boom' }, { status: 500 });
+      return jsonResponse({ streams: [{ name: 'MP4', url: 'https://cdn.example/movie.mp4' }] });
+    },
+  });
+  assert.equal(recovered.ok, true);
+  assert.equal(recovered.sources.length, 1);
+  assert.equal(calls3.length, 2);
+
+  // All ids empty: still an ok-empty result, and no id is fetched twice.
+  const calls4 = [];
+  const empty = await fetchStreamsFromAddon(addon, {
+    type: 'movie',
+    id: 'tt0111161',
+    altIds: ['tmdb:278', 'tmdb:278'],
+    fetchImpl: async (url) => {
+      calls4.push(url);
+      return jsonResponse({ streams: [] });
+    },
+  });
+  assert.equal(empty.ok, true);
+  assert.equal(empty.sources.length, 0);
+  assert.equal(calls4.length, 2);
+});
+
 test('fetchStreamsFromAddon distinguishes timeout aborts from cancellations', async () => {
   const addon = streamAddon();
 
@@ -1569,7 +1664,7 @@ test('enrichStremioSources splits batches by serialized body bytes below the ser
   assert.ok(calls.some((call) => call.count < STREMIO_ENRICH_BATCH_SIZE), 'large items split below 20');
 });
 
-test('enrichStremioSources stops scheduling batches and aborts siblings after a batch fails', async () => {
+test('enrichStremioSources keeps prepared batches when one batch fails', async () => {
   const sources = Array.from({ length: STREMIO_ENRICH_BATCH_SIZE * 4 }, (_, i) => ({
     id: `src-${i}`,
     url: `https://cdn.example/movie-${i}.mp4`,
@@ -1577,13 +1672,52 @@ test('enrichStremioSources stops scheduling batches and aborts siblings after a 
     needsResolve: false,
   }));
   const calls = [];
-  const siblingAborted = [];
   const out = await enrichStremioSources(sources, {
     fetchImpl: async (_url, init) => {
       const index = calls.length;
       calls.push(index);
       if (index === 0) {
         return new Response('{"error":"down"}', { status: 503, headers: { 'Content-Type': 'application/json' } });
+      }
+      const items = JSON.parse(init.body).items;
+      return jsonResponse({
+        results: items.map((item, i) => ({
+          ok: true,
+          url: `/api/proxy?t=token${index}-${i}.sig`,
+          kind: 'mp4',
+          directUrl: item.url,
+        })),
+      });
+    },
+  });
+  assert.equal(out.ok, true);
+  assert.equal(out.sources.length, sources.length - STREMIO_ENRICH_BATCH_SIZE);
+  assert.equal(out.dropped, STREMIO_ENRICH_BATCH_SIZE);
+  assert.match(out.partialError || '', /HTTP 503/);
+  assert.equal(calls.length, 4, 'later batches still run after one batch fails');
+  assert.deepEqual(
+    out.sources.map((s) => s.id),
+    sources.slice(STREMIO_ENRICH_BATCH_SIZE).map((s) => s.id),
+  );
+});
+
+test('enrichStremioSources aborts siblings when the caller signal cancels enrichment', async () => {
+  const sources = Array.from({ length: STREMIO_ENRICH_BATCH_SIZE * 4 }, (_, i) => ({
+    id: `src-${i}`,
+    url: `https://cdn.example/movie-${i}.mp4`,
+    kind: 'mp4',
+    needsResolve: false,
+  }));
+  const controller = new AbortController();
+  const calls = [];
+  const siblingAborted = [];
+  const out = await enrichStremioSources(sources, {
+    signal: controller.signal,
+    fetchImpl: async (_url, init) => {
+      const index = calls.length;
+      calls.push(index);
+      if (index === 0) {
+        queueMicrotask(() => controller.abort());
       }
       await new Promise((_resolve, reject) => {
         init.signal.addEventListener(
@@ -1599,10 +1733,10 @@ test('enrichStremioSources stops scheduling batches and aborts siblings after a 
     },
   });
   assert.equal(out.ok, false);
-  assert.equal(out.code, 'http');
+  assert.equal(out.code, 'aborted');
   assert.equal(out.dropped, sources.length);
-  assert.equal(calls.length, STREMIO_ENRICH_CONCURRENCY, 'no further batches are started after a failure');
-  assert.equal(siblingAborted.length, 1, 'the in-flight sibling batch is aborted');
+  assert.equal(calls.length, STREMIO_ENRICH_CONCURRENCY, 'no further batches are started after a caller abort');
+  assert.ok(siblingAborted.length >= 1, 'in-flight sibling batches are aborted');
 });
 
 test('enrichStremioSources reports HTTP, JSON, shape, network, timeout and cancel failures', async () => {

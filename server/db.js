@@ -7,6 +7,14 @@ fs.mkdirSync(path.dirname(config.dbFile), { recursive: true });
 
 export const db = new DatabaseSync(config.dbFile);
 
+// The DB holds provider headers/reports/progress: match the 0600 used for
+// secret.key/admin-token.txt instead of inheriting the umask default.
+try {
+  fs.chmodSync(config.dbFile, 0o600);
+} catch {
+  /* best-effort */
+}
+
 db.exec(`
   PRAGMA journal_mode = WAL;
   PRAGMA foreign_keys = ON;
@@ -160,10 +168,13 @@ db.exec(`
 
 // Legacy databases carried a builtin flag and a demo provider kind. Rebuild the table without
 // either, dropping demo rows and any invalid kinds, then purge demo titles/reports.
+// The rebuild runs in ONE transaction: a crash mid-rebuild must not leave an empty
+// `providers` table with the copied rows orphaned in `providers_new`.
 {
   const sql = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'providers'").get()?.sql || '';
   if (/builtin/i.test(sql) || /'demo'/.test(sql)) {
     db.exec(`
+      BEGIN IMMEDIATE;
       DROP TABLE IF EXISTS providers_new;
       CREATE TABLE providers_new (
         id TEXT PRIMARY KEY,
@@ -186,7 +197,25 @@ db.exec(`
         WHERE id != 'demo' AND kind IN ('direct', 'embed');
       DROP TABLE providers;
       ALTER TABLE providers_new RENAME TO providers;
+      COMMIT;
     `);
+  }
+  // Recover from an interrupted pre-transactional rebuild (older builds): if a leftover
+  // providers_new holds rows but providers is missing/empty, restore it.
+  const leftover = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'providers_new'").get();
+  if (leftover) {
+    const current = db.prepare('SELECT COUNT(*) AS n FROM providers').get()?.n || 0;
+    const staged = db.prepare('SELECT COUNT(*) AS n FROM providers_new').get()?.n || 0;
+    if (current === 0 && staged > 0) {
+      db.exec(`
+        BEGIN IMMEDIATE;
+        DROP TABLE providers;
+        ALTER TABLE providers_new RENAME TO providers;
+        COMMIT;
+      `);
+    } else {
+      db.exec('DROP TABLE IF EXISTS providers_new');
+    }
   }
   db.exec(`
     DELETE FROM reports WHERE provider_id = 'demo' OR title_id LIKE 'demo:%';

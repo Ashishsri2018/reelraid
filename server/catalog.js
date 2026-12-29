@@ -53,6 +53,14 @@ const seasonInFlight = new Map(); // `${titleId}:${season}` -> Promise<episodes>
 const detailMisses = new Map(); // titleId -> last failed fetch ts (L3 negative cache)
 const NEGATIVE_CACHE_MAX = 512;
 const COLLECTION_RETRY_BACKOFF_MS = 5 * 60 * 1000;
+// Transient TMDB failures (timeouts, 5xx, network) only negative-cache for this long,
+// so a brief TMDB outage does not pin stale detail/season data for the full 7-day TTL.
+// Definitive 404s (the title/season does not exist) keep the long TTL.
+const TRANSIENT_MISS_TTL_MS = 5 * 60 * 1000;
+
+function missTtlFor(err, longTtlMs) {
+  return err?.status === 404 ? longTtlMs : Math.min(longTtlMs, TRANSIENT_MISS_TTL_MS);
+}
 
 // Negative caches are bounded and expire in insertion order (oldest first), so
 // arbitrary title ids cannot grow process memory without limit.
@@ -66,7 +74,17 @@ function rememberMiss(map, key, ttlMs) {
   }
   map.delete(key);
   while (map.size >= NEGATIVE_CACHE_MAX) map.delete(map.keys().next().value);
-  map.set(key, now);
+  map.set(key, { at: now, ttlMs });
+}
+
+function recentMiss(map, key) {
+  const entry = map.get(key);
+  if (!entry) return false;
+  if (Date.now() - entry.at >= entry.ttlMs) {
+    map.delete(key);
+    return false;
+  }
+  return true;
 }
 
 /* ------------------------------------------------------------------ */
@@ -174,9 +192,9 @@ export function serializeCard(row) {
     genres: parseJson(row.genres, []),
     overview: row.overview,
     poster: posterUrl(row),
-    // Cards render at ≤184 CSS px wide; w780 backdrops were only needed by the
-    // billboard/detail hero, where createPlayer/poster slots override with w1280.
-    backdrop: backdropUrl(row, 'w780'),
+    // No backdrop here: cards render only the poster, so carrying a second image URL per
+    // item on every home/browse payload is pure JSON weight. Billboard and detail heroes
+    // add their own w1280 backdrop (getHome/getTitleDetail).
     seasonsCount: row.seasons_count,
     source: row.source,
   };
@@ -336,10 +354,10 @@ export async function getHome() {
     }
   }
   const pool = rows.find((r) => r.key === 'trending_movies')?.items || rows[0]?.items || [];
-  // The billboard renders full-width heroes: upgrade its backdrops to w1280
-  // (card rows keep the smaller w780 from serializeCard).
+  // The billboard is the only home consumer of backdrops: add a full-width w1280
+  // URL to its (≤5) items instead of every card.
   const billboard = pool
-    .filter((i) => i.backdrop && i.overview)
+    .filter((i) => i.overview)
     .slice(0, 5)
     .map((item) => {
       const row = get('SELECT * FROM titles WHERE id = ?', item.id);
@@ -518,9 +536,8 @@ export async function ensureDetail(row, { force = false } = {}) {
   if (!stale && !missingRuntime && !missingSeasons) return row;
   if (!stale && row.detail_synced_at) return row;
   // Negative cache: a detail fetch that just failed must not retry on every
-  // request until the TTL boundary (L3 residue).
-  const missedAt = detailMisses.get(row.id);
-  if (!force && missedAt && Date.now() - missedAt < config.detailTtlMs) return row;
+  // request; transient failures only suppress retries for a few minutes.
+  if (!force && recentMiss(detailMisses, row.id)) return row;
   const inFlightKey = row.id;
   if (!force && detailInFlight.has(inFlightKey)) return detailInFlight.get(inFlightKey);
   const job = ensureDetailInner(row, { force });
@@ -565,7 +582,7 @@ async function ensureDetailInner(row, { force = false } = {}) {
     return get('SELECT * FROM titles WHERE id = ?', updated.id);
   } catch (err) {
     console.error(`[tmdb] detail ${row.id}: ${err.message}`);
-    rememberMiss(detailMisses, row.id, config.detailTtlMs);
+    rememberMiss(detailMisses, row.id, missTtlFor(err, config.detailTtlMs));
     return row;
   }
 }
@@ -581,8 +598,7 @@ export async function ensureSeason(titleRow, season, { force = false } = {}) {
   const seasonRow = get('SELECT * FROM seasons WHERE title_id = ? AND season = ?', titleRow.id, season);
   const fresh = seasonRow && seasonRow.synced_at && Date.now() - seasonRow.synced_at < config.seasonTtlMs;
   if (fresh && !force) return listEpisodes(titleRow, season);
-  const missedAt = seasonMisses.get(`${titleRow.id}:${season}`);
-  if (!force && missedAt && Date.now() - missedAt < config.seasonTtlMs) return listEpisodes(titleRow, season);
+  if (!force && recentMiss(seasonMisses, `${titleRow.id}:${season}`)) return listEpisodes(titleRow, season);
   if (!force && seasonInFlight.has(`${titleRow.id}:${season}`)) {
     return seasonInFlight.get(`${titleRow.id}:${season}`);
   }
@@ -595,11 +611,9 @@ export async function ensureSeason(titleRow, season, { force = false } = {}) {
 }
 
 async function ensureSeasonInner(titleRow, season, { force = false } = {}) {
-  // Negative cache (L3): a failed/missing season is retried only after the season TTL.
-  if (!force) {
-    const missedAt = seasonMisses.get(`${titleRow.id}:${season}`);
-    if (missedAt && Date.now() - missedAt < config.seasonTtlMs) return listEpisodes(titleRow, season);
-  }
+  // Negative cache (L3): a failed/missing season is retried after its miss TTL;
+  // transient failures recover within minutes, definitive 404s use the season TTL.
+  if (!force && recentMiss(seasonMisses, `${titleRow.id}:${season}`)) return listEpisodes(titleRow, season);
 
   try {
     const raw = await tmdb.season(titleRow.tmdb_id, season);
@@ -651,7 +665,7 @@ async function ensureSeasonInner(titleRow, season, { force = false } = {}) {
     seasonMisses.delete(`${titleRow.id}:${season}`);
   } catch (err) {
     console.error(`[tmdb] season ${titleRow.id} S${season}: ${err.message}`);
-    rememberMiss(seasonMisses, `${titleRow.id}:${season}`, config.seasonTtlMs);
+    rememberMiss(seasonMisses, `${titleRow.id}:${season}`, missTtlFor(err, config.seasonTtlMs));
   }
   return listEpisodes(titleRow, season);
 }
@@ -1028,7 +1042,12 @@ export async function resolveStremioTitle({ type, imdbId = '', tmdbId = null } =
   let row = null;
   if (tmdbNum !== null) {
     row = get('SELECT * FROM titles WHERE id = ?', `tmdb:${type}:${tmdbNum}`);
-    if (row) return stremioTitlePayload(row);
+    // When both ids are supplied and disagree, the IMDb id wins: a catalog meta with a
+    // stale/wrong tmdb id must not silently open a different title.
+    if (row && !(imdb && row.imdb_id && row.imdb_id.toLowerCase() !== imdb)) {
+      return stremioTitlePayload(row);
+    }
+    if (row) row = null;
   }
   if (imdb) {
     row = get('SELECT * FROM titles WHERE imdb_id = ? AND type = ? LIMIT 1', imdb, type);

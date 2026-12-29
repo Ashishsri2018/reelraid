@@ -1,6 +1,13 @@
 import express from 'express';
 import { config, tmdbConfigured } from '../config.js';
-import { checkAdminToken, requireAdmin } from '../auth.js';
+import {
+  authBackoffMs,
+  authBlockedMs,
+  checkAdminToken,
+  recordAuthFailure,
+  recordAuthSuccess,
+  requireAdmin,
+} from '../auth.js';
 import { get } from '../db.js';
 import * as catalog from '../catalog.js';
 import {
@@ -16,52 +23,24 @@ import { getMemoryStats } from '../memory.js';
 
 export const adminApi = express.Router();
 
-// Online guessing backoff (L5): exponential delay + temporary block per source IP.
-// In-memory only (single-process server); cleared on success or after the window.
-const AUTH_WINDOW_MS = 10 * 60 * 1000;
-const authAttempts = new Map(); // ip -> { failures, blockedUntil }
-function authBackoffMs(ip) {
-  const entry = authAttempts.get(ip);
-  if (!entry) return 0;
-  // Expire stale entries so a quiet IP's failure count does not linger forever (L5).
-  if (Date.now() - entry.firstAt > AUTH_WINDOW_MS) {
-    authAttempts.delete(ip);
-    return 0;
-  }
-  if (entry.blockedUntil && Date.now() < entry.blockedUntil) {
-    return Math.max(0, entry.blockedUntil - Date.now());
-  }
-  if (entry.failures <= 2) return 0;
-  return Math.min(2000 * 2 ** Math.min(entry.failures - 3, 6), 120_000);
-}
-function recordAuthSuccess(ip) {
-  authAttempts.delete(ip);
-}
-function recordAuthFailure(ip) {
-  const entry = authAttempts.get(ip) || { failures: 0, blockedUntil: 0, firstAt: Date.now() };
-  if (Date.now() - entry.firstAt > AUTH_WINDOW_MS) {
-    entry.failures = 0;
-    entry.blockedUntil = 0;
-    entry.firstAt = Date.now();
-  }
-  entry.failures += 1;
-  if (entry.failures >= 10) entry.blockedUntil = Date.now() + AUTH_WINDOW_MS;
-  if (authAttempts.size > 512) authAttempts.clear();
-  authAttempts.set(ip, entry);
-}
-
+// The /auth endpoint shares the backoff state in auth.js with requireAdmin below,
+// so guessing against any admin route counts the same as guessing here.
 adminApi.post('/auth', async (req, res, next) => {
-  const ip = req.ip || req.socket?.remoteAddress || 'unknown';
-  const wait = authBackoffMs(ip);
-  if (wait > 0) {
-    res.set('Retry-After', String(Math.ceil(wait / 1000)));
+  const blocked = authBlockedMs(req);
+  if (blocked > 0) {
+    res.set('Retry-After', String(Math.ceil(blocked / 1000)));
     return next(new ApiError(429, 'too_many_requests', 'Too many failed attempts. Try again later.'));
   }
   if (!checkAdminToken(req.body?.token)) {
-    recordAuthFailure(ip);
+    const wait = authBackoffMs(req);
+    if (wait > 0) {
+      res.set('Retry-After', String(Math.ceil(wait / 1000)));
+      return next(new ApiError(429, 'too_many_requests', 'Too many failed attempts. Try again later.'));
+    }
+    recordAuthFailure(req);
     return next(new ApiError(401, 'unauthorized', 'That admin token is not right.'));
   }
-  recordAuthSuccess(ip);
+  recordAuthSuccess(req);
   res.json({ ok: true });
 });
 

@@ -32,28 +32,76 @@ export function saverProfile(navLike) {
 }
 
 let cachedSaver = null;
+let cachedSaverAt = 0;
+const SAVER_CACHE_TTL_MS = 30000;
 function baseSaver() {
-  if (!cachedSaver) {
-    cachedSaver = saverProfile(typeof navigator !== 'undefined' ? navigator : undefined);
+  const now = Date.now();
+  // Recompute periodically: Data Saver / effectiveType changes mid-session (and
+  // a draining battery) were previously ignored for the whole tab lifetime.
+  if (!cachedSaver || now - cachedSaverAt > SAVER_CACHE_TTL_MS) {
+    const fresh = saverProfile(typeof navigator !== 'undefined' ? navigator : undefined);
+    // A low-battery upgrade is sticky only while it is stricter than the fresh profile.
+    if (cachedSaver?.reason === 'low-battery' && cachedSaver.capHeight && !fresh.capHeight) {
+      // keep cachedSaver as-is
+    } else {
+      cachedSaver = fresh;
+    }
+    cachedSaverAt = now;
   }
   return cachedSaver;
 }
 
-let batteryChecked = false;
+let batteryListenerBound = false;
 /**
- * One-shot Battery API probe (Chromium/Firefox; absent elsewhere): discharging
- * at ≤20% upgrades the saver to a 720p cap. `onUpdate` lets a live player
- * re-apply the cap to its current HLS instance.
+ * Battery API probe (Chromium/Firefox; absent elsewhere): discharging at ≤20%
+ * upgrades the saver to a 720p cap, and level/charging changes re-evaluate live
+ * so plugging in relaxes it again. `onUpdate` lets a live player re-apply the
+ * cap to its current HLS instance.
  */
 function refreshBatterySaver(onUpdate) {
-  if (batteryChecked || typeof navigator === 'undefined' || typeof navigator.getBattery !== 'function') return;
-  batteryChecked = true;
+  if (typeof navigator === 'undefined' || typeof navigator.getBattery !== 'function') return;
+  const evaluate = (b) => {
+    if (!b) return;
+    const low = !b.charging && Number(b.level) <= 0.2;
+    if (low && !baseSaver().capHeight) {
+      cachedSaver = { capHeight: 720, skipAutoplay: false, reason: 'low-battery' };
+      cachedSaverAt = Date.now();
+      if (typeof onUpdate === 'function') onUpdate();
+    } else if (!low && cachedSaver?.reason === 'low-battery') {
+      cachedSaver = { capHeight: 0, skipAutoplay: false, reason: '' };
+      cachedSaverAt = Date.now();
+      if (typeof onUpdate === 'function') onUpdate();
+    }
+  };
+  if (batteryListenerBound) {
+    // Still allow the newest player's callback by re-binding on levelchange.
+    try {
+      navigator.getBattery().then((b) => {
+        if (!b || typeof b.addEventListener !== 'function') return;
+        const handler = () => {
+          evaluate(b);
+          if (typeof onUpdate === 'function') onUpdate();
+        };
+        b.addEventListener('levelchange', handler);
+        b.addEventListener('chargingchange', handler);
+      }).catch(() => {});
+    } catch {
+      /* ignore */
+    }
+    return;
+  }
+  batteryListenerBound = true;
   navigator
     .getBattery()
     .then((b) => {
-      if (b && !b.charging && Number(b.level) <= 0.2 && !baseSaver().capHeight) {
-        cachedSaver = { capHeight: 720, skipAutoplay: false, reason: 'low-battery' };
-        if (typeof onUpdate === 'function') onUpdate();
+      evaluate(b);
+      if (b && typeof b.addEventListener === 'function') {
+        const handler = () => {
+          evaluate(b);
+          if (typeof onUpdate === 'function') onUpdate();
+        };
+        b.addEventListener('levelchange', handler);
+        b.addEventListener('chargingchange', handler);
       }
     })
     .catch(() => {});
@@ -1722,6 +1770,16 @@ export function createPlayer({
     }
   }
 
+  function autoConsentTick() {
+    consentTimer = null;
+    if (!pendingConsent || destroyed) return;
+    if (isPageHidden()) return; // parked; re-armed by handleVisibilityChange on return
+    const resolved = resolvePendingConsent(pendingConsent, sources);
+    hideDirectConsent();
+    if (!resolved) return;
+    loadSource(resolved.index, { auto: true, skipConsent: true });
+  }
+
   function showDirectConsent(index, source, { auto = false, manual = false } = {}) {
     pendingConsent = { source, index, auto, manual };
     if (consentTimer) {
@@ -1756,22 +1814,19 @@ export function createPlayer({
     } catch {
       consentReturnFocus = null;
     }
-    try {
-      consentDirectBtn.focus();
-    } catch {
-      /* focus unsupported */
+    if (!isPageHidden()) {
+      try {
+        consentDirectBtn.focus();
+      } catch {
+        /* focus unsupported */
+      }
     }
     // Auto-failover chains must never stall unattended at the prompt: after a
     // grace period, continue through the proxy WITHOUT persisting a choice.
+    // In a hidden tab the timer must not fire unseen playback: park it and
+    // re-arm on visibility return (the countdown ticker uses the same pattern).
     if (auto && !manual) {
-      consentTimer = setTimeout(() => {
-        consentTimer = null;
-        if (!pendingConsent || destroyed) return;
-        const resolved = resolvePendingConsent(pendingConsent, sources);
-        hideDirectConsent();
-        if (!resolved) return;
-        loadSource(resolved.index, { auto: true, skipConsent: true });
-      }, 15000);
+      consentTimer = setTimeout(autoConsentTick, 15000);
       if (consentTimer && typeof consentTimer.unref === 'function') consentTimer.unref();
     }
   }
@@ -3287,8 +3342,17 @@ export function createPlayer({
       }
       // The up-next countdown must not keep waking a hidden tab (L20).
       stopCountdown();
+      if (consentTimer) {
+        clearTimeout(consentTimer);
+        consentTimer = null;
+      }
       syncStallWatchdog();
       return;
+    }
+    // A parked auto-consent prompt gets a fresh grace period now that the tab is visible.
+    if (pendingConsent?.auto && !pendingConsent.manual && !consentTimer) {
+      consentTimer = setTimeout(autoConsentTick, 15000);
+      if (consentTimer && typeof consentTimer.unref === 'function') consentTimer.unref();
     }
     if (pendingHlsError) {
       const pending = pendingHlsError;

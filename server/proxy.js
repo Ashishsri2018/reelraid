@@ -39,6 +39,22 @@ export function loadUndiciAgent() {
 // One dispatcher per validated hostname set; keyed by the sorted address list so a
 // re-resolution never silently reuses a stale pin for a changed answer.
 const pinnedAgents = new Map();
+
+function destroyAgent(agent) {
+  if (!agent) return;
+  try {
+    if (typeof agent.destroy === 'function') agent.destroy();
+    else if (typeof agent.close === 'function') agent.close();
+  } catch {
+    /* already gone */
+  }
+}
+
+/** Destroys every pinned dispatcher (shutdown/tests). */
+export function closePinnedAgents() {
+  for (const agent of pinnedAgents.values()) destroyAgent(agent);
+  pinnedAgents.clear();
+}
 export async function pinnedDispatcherFor(addresses) {
   const Agent = await loadUndiciAgent();
   if (!Agent) return undefined;
@@ -58,8 +74,15 @@ export async function pinnedDispatcherFor(addresses) {
       }
     };
     agent = new Agent({ connect: { lookup } });
-    if (pinnedAgents.size > 64) pinnedAgents.clear();
     pinnedAgents.set(key, agent);
+    // Evict oldest-first and DESTROY evicted agents: clearing the map alone leaks
+    // their sockets/pools unreachable (DNS churn past 64 sets grew agents forever).
+    while (pinnedAgents.size > 64) {
+      const oldestKey = pinnedAgents.keys().next().value;
+      const evicted = pinnedAgents.get(oldestKey);
+      pinnedAgents.delete(oldestKey);
+      destroyAgent(evicted);
+    }
   }
   return agent;
 }
@@ -363,6 +386,7 @@ export function isBlockedAddress(address) {
 }
 
 const dnsCache = new Map();
+const dnsInFlight = new Map(); // host -> Promise<string[]|null> (coalesced lookups)
 
 /** Resolves and validates a hostname; returns the validated address list for pinning. */
 export async function resolvePublic(hostname) {
@@ -380,13 +404,27 @@ export async function resolvePublic(hostname) {
   if (cached && Date.now() - cached.at < 30_000) {
     addresses = cached.addresses;
   } else {
-    try {
-      const list = await dns.lookup(host, { all: true, verbatim: true });
-      addresses = list.map((a) => a.address);
-    } catch {
-      throw new ProxyError(502, `Could not resolve host ${host}.`);
+    // Coalesce concurrent misses for one host and bound the wait: a hanging
+    // resolver must not stall the request (or leak tail-prefetch state) forever.
+    let pending = dnsInFlight.get(host);
+    if (!pending) {
+      pending = (async () => {
+        const timeout = AbortSignal.timeout(5000);
+        const list = await dns.lookup(host, { all: true, verbatim: true, signal: timeout });
+        // Cap retained addresses: every retained address joins the pinned-agent
+        // key, and undici happily tries dozens of dead IPs per connect.
+        return list.slice(0, 16).map((a) => a.address);
+      })()
+        .catch(() => null)
+        .finally(() => dnsInFlight.delete(host));
+      dnsInFlight.set(host, pending);
     }
-    if (dnsCache.size > 500) dnsCache.clear();
+    addresses = await pending;
+    if (!addresses || !addresses.length) throw new ProxyError(502, `Could not resolve host ${host}.`);
+    // Evict oldest instead of clearing all buckets on overflow.
+    if (!dnsCache.has(host) && dnsCache.size > 500) {
+      dnsCache.delete(dnsCache.keys().next().value);
+    }
     dnsCache.set(host, { addresses, at: Date.now() });
   }
   if (!addresses.length) throw new ProxyError(502, `Could not resolve host ${host}.`);

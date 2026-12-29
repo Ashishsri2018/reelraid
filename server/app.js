@@ -44,7 +44,16 @@ function etagFor(body) {
 }
 
 function wantsGzip(req) {
-  return /(?:^|,)\s*gzip\s*(?:;|$)/i.test(String(req.headers['accept-encoding'] || ''));
+  // Honor q-values: `gzip;q=0` explicitly refuses gzip.
+  const header = String(req.headers['accept-encoding'] || '');
+  return header.split(',').some((part) => {
+    const [token, ...params] = part.trim().split(';').map((s) => s.trim());
+    if (!/^gzip$/i.test(token)) return false;
+    const q = params.find((p) => /^q=/i.test(p));
+    if (!q) return true;
+    const value = Number(q.slice(2));
+    return Number.isFinite(value) ? value > 0 : true;
+  });
 }
 
 function etagMatches(headerValue, etag) {

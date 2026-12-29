@@ -497,7 +497,10 @@ export async function resolveSources(row, { season = null, episode = null } = {}
     const p = providers[index];
     const template = row.type === 'movie' ? p.movieUrl : p.seriesUrl;
     if (!template) continue;
-    if (!row.tmdb_id) {
+    // No blanket TMDB-id requirement: templates using only {id}/{title}/{type}/{imdb}
+    // can resolve for locally-created titles too. fillTemplate below reports any
+    // actually-missing variable ({tmdb} with no tmdb_id included).
+    if (!row.tmdb_id && /\{tmdb\}/.test(template)) {
       outcomes[index] = { skipped: { providerId: p.id, reason: 'needs a TMDB id' } };
       continue;
     }

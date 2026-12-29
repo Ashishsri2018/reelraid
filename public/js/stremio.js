@@ -297,12 +297,21 @@ function normalizeResources(raw) {
   return entries;
 }
 
+function manifestIdPrefixes(item) {
+  return Array.isArray(item?.idPrefixes) ? cleanStringList(item.idPrefixes, { max: 40, maxLen: 40 }) : [];
+}
+
 function catalogNeedsExtra(cat) {
   const extra = Array.isArray(cat?.extra) ? cat.extra : [];
   if (extra.some((e) => e && typeof e === 'object' && e.isRequired === true)) return true;
   // Legacy manifests (e.g. Cinemeta's year/last-videos rows) declare required extras as
-  // an array of names instead of `extra[].isRequired`.
-  const legacy = Array.isArray(cat?.extraRequired) ? cat.extraRequired : [];
+  // an array of names (or, in some variants, a single string) instead of `extra[].isRequired`.
+  const legacy =
+    typeof cat?.extraRequired === 'string'
+      ? [cat.extraRequired]
+      : Array.isArray(cat?.extraRequired)
+        ? cat.extraRequired
+        : [];
   return legacy.some((name) => typeof name === 'string' && name.trim() !== '');
 }
 
@@ -339,14 +348,22 @@ export function normalizeManifest(raw, manifestUrl) {
     throw new StremioFetchError('Not a Stremio addon manifest (missing id or name).', 'bad_manifest');
   }
   const types = cleanStringList(raw.types, { max: 20, maxLen: 40, lower: true });
+  if (!types.length) {
+    throw new StremioFetchError('Not a Stremio addon manifest (missing types).', 'bad_manifest');
+  }
   const resourceEntries = normalizeResources(raw.resources);
+  if (!resourceEntries.some((e) => e.name === 'stream' || e.name === 'catalog')) {
+    throw new StremioFetchError('Addon declares no stream or catalog resource Reelraid can use.', 'bad_manifest');
+  }
   const resources = resourceEntries.map((e) => e.name);
   const manifestPrefixes = cleanStringList(raw.idPrefixes, { max: 40, maxLen: 40 });
   const streamEntry = resourceEntries.find((e) => e.name === 'stream') || null;
-  const streamTypes = streamEntry?.types ?? types;
-  const streamIdPrefixes = streamEntry?.idPrefixes ?? manifestPrefixes;
+  const streamTypes = streamEntry?.types?.length ? streamEntry.types : types;
+  const streamIdPrefixes = streamEntry?.idPrefixes?.length ? streamEntry.idPrefixes : manifestPrefixes;
   const catalogEntry = resourceEntries.find((e) => e.name === 'catalog') || null;
-  const catalogTypes = catalogEntry?.types ?? types;
+  // An explicitly empty resource `types: []` must not veto every catalog/stream:
+  // treat it as "not declared" and fall back to the manifest types.
+  const catalogTypes = catalogEntry?.types?.length ? catalogEntry.types : types;
   const catalogIdPrefixes = catalogEntry?.idPrefixes ?? manifestPrefixes;
   const hints = raw.behaviorHints && typeof raw.behaviorHints === 'object' ? raw.behaviorHints : {};
   const base = baseFromManifestUrl(url);
@@ -387,16 +404,21 @@ export function cleanStoredAddons(value) {
     if (!id || !name) continue;
     const types = cleanStringList(item.types, { max: 20, maxLen: 40, lower: true });
     const resources = cleanStringList(item.resources, { max: 20, maxLen: 40, lower: true });
+    const manifestPrefixes = manifestIdPrefixes(item);
     const streamRaw = item.stream && typeof item.stream === 'object' ? item.stream : {};
-    const streamTypesRaw = Array.isArray(streamRaw.types) ? streamRaw.types : types;
+    const streamTypesRaw = Array.isArray(streamRaw.types) && streamRaw.types.length ? streamRaw.types : types;
     const streamTypes = cleanStringList(streamTypesRaw, { max: 20, maxLen: 40, lower: true });
-    const streamIdPrefixes = cleanStringList(streamRaw.idPrefixes, { max: 40, maxLen: 40 });
+    // Older stored rows only carry manifest-level `idPrefixes`. Without this fallback
+    // an IMDb-only addon repairs to `[]` (= match every prefix) and receives TMDB ids.
+    const streamIdPrefixes = Array.isArray(streamRaw.idPrefixes)
+      ? cleanStringList(streamRaw.idPrefixes, { max: 40, maxLen: 40 })
+      : manifestPrefixes;
     const catalogRaw = item.catalog && typeof item.catalog === 'object' ? item.catalog : {};
-    const catalogTypesRaw = Array.isArray(catalogRaw.types) ? catalogRaw.types : types;
+    const catalogTypesRaw = Array.isArray(catalogRaw.types) && catalogRaw.types.length ? catalogRaw.types : types;
     const catalogTypes = cleanStringList(catalogTypesRaw, { max: 20, maxLen: 40, lower: true });
     const catalogIdPrefixes = Array.isArray(catalogRaw.idPrefixes)
       ? cleanStringList(catalogRaw.idPrefixes, { max: 40, maxLen: 40 })
-      : [];
+      : manifestPrefixes;
     const hints = item.behaviorHints && typeof item.behaviorHints === 'object' ? item.behaviorHints : {};
     const catalogs = [];
     for (const cat of Array.isArray(item.catalogs) ? item.catalogs : []) {
@@ -500,10 +522,18 @@ export function planStremioStreams(addons, { type, imdbId = '', tmdbId = null, s
   for (const addon of list) {
     const streamBaseId = candidates.find((candidate) => addonSupportsStream(addon, type, candidate));
     if (!streamBaseId) continue;
+    // Some addons advertise several id prefixes but only answer for one of them
+    // (e.g. Unified Streams returns no series streams for `tt...:1:1` yet answers
+    // `tmdb:...:1:1`). Keep the other supported candidates as ordered fallbacks:
+    // fetchStreamsFromAddon tries them only when the preferred id yields nothing.
+    const streamAltIds = candidates
+      .filter((candidate) => candidate !== streamBaseId && addonSupportsStream(addon, type, candidate))
+      .map((candidate) => (isSeries ? `${candidate}:${Number(season)}:${Number(episode)}` : candidate));
     addonsWithIds.push({
       ...addon,
       streamBaseId,
       streamId: isSeries ? `${streamBaseId}:${Number(season)}:${Number(episode)}` : streamBaseId,
+      streamAltIds,
     });
   }
   if (!addonsWithIds.length) return null;
@@ -949,45 +979,86 @@ export async function fetchManifest(
 /**
  * Fetches one source addon's streams in the viewer's browser. Never throws for network,
  * HTTP, size, JSON or abort failures — returns `{ ok: false, error, code, aborted }`.
+ *
+ * `altIds` (usually `streamAltIds` from planStremioStreams) name the same title under the
+ * addon's other supported id prefix. They are tried in order only while earlier attempts
+ * succeed with zero playable sources, sharing the caller's signal/deadline and dedupe set,
+ * so an addon that ignores its IMDb id for series still answers via its TMDB id.
  */
 export async function fetchStreamsFromAddon(
   addon,
-  { type, id, signal, fetchImpl, maxBytes, maxStreams, seenUrls, retryDelaysMs, timeoutMs = STREMIO_CATALOG_TIMEOUT_MS } = {},
+  {
+    type,
+    id,
+    altIds,
+    signal,
+    fetchImpl,
+    maxBytes,
+    maxStreams,
+    seenUrls,
+    retryDelaysMs,
+    timeoutMs = STREMIO_CATALOG_TIMEOUT_MS,
+  } = {},
 ) {
   if (!addon || typeof addon !== 'object' || !addon.base) {
     return { ok: false, error: 'Addon is missing a base URL.', code: 'bad_addon' };
   }
-  const url = streamUrl(addon.base, type, id);
-  try {
-    const payload = await fetchAddonJson(url, {
-      signal,
-      timeoutMs,
-      maxBytes: maxBytes ?? STREMIO_STREAM_BODY_LIMIT,
-      fetchImpl,
-      retryDelaysMs,
-    });
-    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-      return { ok: false, error: 'Addon returned an unexpected payload.', code: 'bad_payload' };
+  const ids = [id, ...(Array.isArray(altIds) ? altIds : [])].filter(
+    (candidate, index, all) =>
+      typeof candidate === 'string' && candidate.trim() !== '' && all.indexOf(candidate) === index,
+  );
+  const fetchOne = async (oneId) => {
+    const url = streamUrl(addon.base, type, oneId);
+    try {
+      const payload = await fetchAddonJson(url, {
+        signal,
+        timeoutMs,
+        maxBytes: maxBytes ?? STREMIO_STREAM_BODY_LIMIT,
+        fetchImpl,
+        retryDelaysMs,
+      });
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        return { ok: false, error: 'Addon returned an unexpected payload.', code: 'bad_payload' };
+      }
+      if (payload.streams !== undefined && !Array.isArray(payload.streams)) {
+        return { ok: false, error: 'Addon returned an unexpected payload.', code: 'bad_payload' };
+      }
+      const extracted = extractPlayableSources(payload, addon, { seenUrls, maxStreams });
+      return { ok: true, addonId: addon.id, addonName: addon.name, ...extracted };
+    } catch (err) {
+      if (signal?.aborted && signal.reason === 'stremio-timeout') {
+        return { ok: false, aborted: false, error: 'Timed out waiting for the addon.', code: 'timeout' };
+      }
+      if (err?.aborted || err?.code === 'aborted' || signal?.aborted) {
+        return { ok: false, aborted: true, error: 'Cancelled.', code: 'aborted' };
+      }
+      return {
+        ok: false,
+        error: err?.message || 'Addon request failed.',
+        code: err?.code || 'error',
+        aborted: false,
+      };
     }
-    if (payload.streams !== undefined && !Array.isArray(payload.streams)) {
-      return { ok: false, error: 'Addon returned an unexpected payload.', code: 'bad_payload' };
+  };
+
+  let firstError = null;
+  let emptyOk = null;
+  for (const oneId of ids) {
+    if (signal?.aborted) {
+      // Caller deadline/cancel owns the outcome; surface it via the usual mapping.
+      return fetchOne(oneId);
     }
-    const extracted = extractPlayableSources(payload, addon, { seenUrls, maxStreams });
-    return { ok: true, addonId: addon.id, addonName: addon.name, ...extracted };
-  } catch (err) {
-    if (signal?.aborted && signal.reason === 'stremio-timeout') {
-      return { ok: false, aborted: false, error: 'Timed out waiting for the addon.', code: 'timeout' };
+    const res = await fetchOne(oneId);
+    if (res.ok) {
+      if (res.sources.length) return res;
+      if (!emptyOk) emptyOk = res;
+      continue;
     }
-    if (err?.aborted || err?.code === 'aborted' || signal?.aborted) {
-      return { ok: false, aborted: true, error: 'Cancelled.', code: 'aborted' };
-    }
-    return {
-      ok: false,
-      error: err?.message || 'Addon request failed.',
-      code: err?.code || 'error',
-      aborted: false,
-    };
+    if (res.aborted || res.code === 'timeout' || res.code === 'aborted') return res;
+    if (!firstError) firstError = res;
   }
+  // An answered-but-empty addon is a firmer result than a later id failing outright.
+  return emptyOk || firstError || { ok: true, addonId: addon.id, addonName: addon.name, sources: [], scanned: 0, rejected: 0, truncated: false };
 }
 
 /* ------------------------------ link enrichment ------------------------------ */
@@ -1060,9 +1131,12 @@ async function postStremioBatches(bodies, { signal, fetchImpl, endpoint }) {
   const abort = new AbortController();
   const requestSignal = signal ? anySignal([signal, abort.signal]) : abort.signal;
   let next = 0;
-  let failure = null;
+  let fatalFailure = null;
+  let batchFailure = null;
+  let succeeded = 0;
   const worker = async () => {
-    while (!failure) {
+    for (;;) {
+      if (signal?.aborted) return;
       const index = next;
       next += 1;
       if (index >= bodies.length) return;
@@ -1072,21 +1146,27 @@ async function postStremioBatches(bodies, { signal, fetchImpl, endpoint }) {
           fetchImpl,
           endpoint,
         });
+        succeeded += 1;
       } catch (err) {
-        if (!failure) {
-          failure = err;
-          // Stop scheduling further batches and cancel sibling requests once one fails.
-          abort.abort('stremio-batch-failed');
+        // Caller abort/timeout cancels everything; one batch's HTTP/network failure
+        // must not drop sources another batch already prepared successfully.
+        if (signal?.aborted || err?.code === 'timeout' || err?.code === 'aborted') {
+          if (!fatalFailure) {
+            fatalFailure = signal?.aborted ? enrichmentErrorForAbort(signal) : err;
+            abort.abort('stremio-batch-failed');
+          }
+          return;
         }
-        return;
+        if (!batchFailure) batchFailure = err;
       }
     }
   };
   await Promise.all(
     Array.from({ length: Math.min(STREMIO_ENRICH_CONCURRENCY, bodies.length) }, () => worker()),
   );
-  if (failure) throw failure;
-  return responses;
+  if (!fatalFailure && signal?.aborted) throw enrichmentErrorForAbort(signal);
+  if (fatalFailure) throw fatalFailure;
+  return { responses, succeeded, failure: batchFailure };
 }
 
 /**
@@ -1136,12 +1216,21 @@ export async function enrichStremioSources(
   flushBatch();
 
   try {
-    const responses = await postStremioBatches(bodies, { signal, fetchImpl, endpoint });
+    const { responses, failure: batchFailure } = await postStremioBatches(bodies, {
+      signal,
+      fetchImpl,
+      endpoint,
+    });
     const enriched = [];
     let dropped = invalidCount;
     for (let b = 0; b < batches.length; b++) {
       const batch = batches[b];
       const results = responses[b];
+      if (!Array.isArray(results)) {
+        // Failed batch: its links are dropped, but prepared batches survive.
+        dropped += batch.length;
+        continue;
+      }
       for (let i = 0; i < batch.length; i++) {
         const src = batch[i];
         const item = results[i];
@@ -1175,7 +1264,13 @@ export async function enrichStremioSources(
         enriched.push(next);
       }
     }
-    return { ok: true, sources: enriched, dropped };
+    if (!enriched.length && batchFailure) throw batchFailure;
+    return {
+      ok: true,
+      sources: enriched,
+      dropped,
+      ...(batchFailure ? { partialError: batchFailure.message || 'Some stream links could not be prepared.' } : {}),
+    };
   } catch (err) {
     const code = err?.code === 'aborted' ? 'aborted' : err?.code || 'error';
     return {
