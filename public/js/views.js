@@ -45,9 +45,12 @@ import {
   STREMIO_CATALOG_FETCH_CONCURRENCY,
   activeStremioAddons,
   anySignal,
+  catalogGenreOptions,
   enrichStremioSources,
+  fetchAddonMeta,
   fetchCatalogPage,
   fetchStreamsFromAddon,
+  isGenericStremioId,
   normalizeStremioTimeout,
   planStremioStreams,
   selectStremioCatalogs,
@@ -83,8 +86,20 @@ const stremioCatalogCache = createKeyedSwrCache(STREMIO_CATALOG_CACHE_TTL_MS, {
   maxEntries: STREMIO_CATALOG_CACHE_MAX,
 });
 
-function stremioCatalogKey(row) {
-  return `${row.addon.base}\n${row.catalog.type}\n${row.catalog.id}`;
+function stremioCatalogKey(row, extras = null) {
+  const ex = extras || stremioRowExtras(row);
+  const search = typeof ex?.search === 'string' ? ex.search.trim() : '';
+  const genre = typeof ex?.genre === 'string' ? ex.genre.trim() : '';
+  return `${row.addon.base}\n${row.catalog.type}\n${row.catalog.id}\ngenre=${genre}\nsearch=${search}`;
+}
+
+/** Default extras for a home row: its first declared genre when required. */
+function stremioRowExtras(row) {
+  if (row?.catalog?.requiresGenre) {
+    const first = catalogGenreOptions(row.catalog)[0];
+    return { genre: first || '' };
+  }
+  return {};
 }
 
 export async function mapLimit(items, limit, worker, signal = null) {
@@ -530,6 +545,10 @@ export function homeView(el, ctx) {
   let pageVisible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
   let deferredDefaultHome = false;
   let deferredStremioRows = false;
+  // Per-row catalog extras (cache key -> { genre, search }): viewer picks persist
+  // only for this home mount; pagination state lives beside the rendered rows.
+  const stremioRowState = new Map(); // baseKey -> { genre, search, items, hasMore, nextSkip, busy, error }
+  const stremioRowSections = new Map(); // baseKey -> { section, track, moreBtn, statusEl }
   ctx.setSearchInput('');
 
   function onHomeVisibility() {
@@ -583,10 +602,34 @@ export function homeView(el, ctx) {
 
   async function openStremioItem(item, node) {
     if (disposed || node.classList.contains('is-loading')) return;
-    const payload = { type: item.type };
+    const payload = { type: item.type, ...(item.genericId ? { genericId: item.genericId } : {}) };
     if (item.imdbId) payload.imdbId = item.imdbId;
     if (item.tmdbId) payload.tmdbId = item.tmdbId;
-    if (!payload.imdbId && !payload.tmdbId) {
+    if (!payload.imdbId && !payload.tmdbId && !payload.genericId) {
+      // Generic ids (mal:/kitsu:/tvdb:) try the source addon's meta endpoint first.
+      if (isGenericStremioId(item.id) && item.addonBase) {
+        node.classList.add('is-loading');
+        node.setAttribute('aria-busy', 'true');
+        try {
+          const meta = await fetchAddonMeta(
+            { base: item.addonBase },
+            item.type,
+            item.id,
+            { signal: ac.signal },
+          );
+          node.classList.remove('is-loading');
+          node.removeAttribute('aria-busy');
+          if (disposed) return;
+          if (meta.ok && meta.item && (meta.item.imdbId || meta.item.tmdbId)) {
+            openStremioItem(meta.item, node);
+            return;
+          }
+        } catch {
+          node.classList.remove('is-loading');
+          node.removeAttribute('aria-busy');
+          if (disposed) return;
+        }
+      }
       setStremioNote(`“${item.title}” has no IMDb or TMDB id in the catalog, so it cannot be matched.`);
       return;
     }
@@ -831,8 +874,18 @@ export function homeView(el, ctx) {
     const cachedResults = new Map();
     const resultsByKey = new Map();
     const fetchRows = [];
+    const rowBaseKey = (row) => `${row.addon.base}\n${row.catalog.type}\n${row.catalog.id}`;
+    const rowExtrasFor = (row) => {
+      const baseKey = rowBaseKey(row);
+      let st = stremioRowState.get(baseKey);
+      if (!st) {
+        st = { ...stremioRowExtras(row), items: null, hasMore: false, nextSkip: 0, busy: false };
+        stremioRowState.set(baseKey, st);
+      }
+      return { genre: st.genre || '', search: st.search || '' };
+    };
     for (const row of rows) {
-      const key = stremioCatalogKey(row);
+      const key = stremioCatalogKey(row, rowExtrasFor(row));
       const hit = stremioCatalogCache.peek(key, now);
       if (hit) {
         cachedResults.set(key, hit.value);
@@ -843,21 +896,142 @@ export function homeView(el, ctx) {
       }
     }
 
+    function rowControls(row) {
+      const baseKey = rowBaseKey(row);
+      const st = stremioRowState.get(baseKey);
+      const extras = row.catalog.extras || [];
+      const hasGenre = extras.some((e) => e.name === 'genre');
+      const hasSearch = extras.some((e) => e.name === 'search');
+      if (!hasGenre && !hasSearch) return null;
+      const wrap = h('div', { class: 'row-stremio-controls' });
+      if (hasGenre) {
+        const options = catalogGenreOptions(row.catalog);
+        if (options.length) {
+          const select = h(
+            'select',
+            { class: 'select row-stremio-genre', 'aria-label': `Genre for ${row.title}` },
+            ...options.map((g) => h('option', { value: g, selected: g === (st?.genre || '') }, g)),
+          );
+          select.addEventListener('change', () => {
+            const cur = stremioRowState.get(baseKey) || { items: null, hasMore: false, nextSkip: 0 };
+            cur.genre = select.value;
+            cur.search = '';
+            cur.items = null;
+            cur.hasMore = false;
+            cur.nextSkip = 0;
+            stremioRowState.set(baseKey, cur);
+            renderStremioHomeRows();
+          });
+          wrap.appendChild(select);
+        }
+      }
+      if (hasSearch) {
+        const input = h('input', {
+          class: 'input row-stremio-search',
+          type: 'search',
+          placeholder: 'Search this catalog…',
+          value: st?.search || '',
+          'aria-label': `Search ${row.title}`,
+          autocomplete: 'off',
+        });
+        const apply = () => {
+          const cur = stremioRowState.get(baseKey) || { items: null, hasMore: false, nextSkip: 0 };
+          cur.search = input.value.trim().slice(0, 120);
+          cur.items = null;
+          cur.hasMore = false;
+          cur.nextSkip = 0;
+          stremioRowState.set(baseKey, cur);
+          renderStremioHomeRows();
+        };
+        input.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            apply();
+          }
+        });
+        input.addEventListener('blur', () => {
+          if (input.value.trim() !== (st?.search || '')) apply();
+        });
+        wrap.appendChild(input);
+      }
+      return wrap;
+    }
+
     function buildStremioOutput() {
+      stremioRowSections.clear();
       const sections = [];
       const failures = [];
       for (const row of rows) {
-        const res = resultsByKey.get(stremioCatalogKey(row));
+        const baseKey = rowBaseKey(row);
+        const st = stremioRowState.get(baseKey);
+        const key = stremioCatalogKey(row, rowExtrasFor(row));
+        const res = st?.items ? { ok: true, items: st.items, hasMore: st.hasMore } : resultsByKey.get(key);
         if (!res) continue;
         if (res.ok) {
           if (res.items.length) {
-            sections.push(rowSection(row.title, res.items, { renderItem: stremioHomeCard }));
+            const section = rowSection(row.title, res.items, { renderItem: (item) => stremioHomeCard({ ...item, addonBase: row.addon.base }) });
+            const controls = rowControls(row);
+            if (controls) section.querySelector('.row-head')?.appendChild(controls);
+            const hasMore = Boolean(res.hasMore);
+            if (hasMore) {
+              const moreBtn = h('button', { class: 'btn btn-ghost btn-sm row-stremio-more', type: 'button' }, 'Load more');
+              moreBtn.addEventListener('click', () => loadMoreStremioRow(row));
+              section.appendChild(moreBtn);
+              stremioRowSections.set(baseKey, { section, moreBtn, statusEl: null });
+            }
+            sections.push(section);
           }
         } else if (!res.aborted) {
           failures.push(`${row.addon.name}: ${res.error || 'catalog failed'}`);
         }
       }
       return { sections, failures };
+    }
+
+    async function loadMoreStremioRow(row) {
+      const baseKey = rowBaseKey(row);
+      const st = stremioRowState.get(baseKey);
+      if (!st || st.busy || !st.hasMore) return;
+      if (!pageVisible) {
+        deferredStremioRows = true;
+        return;
+      }
+      st.busy = true;
+      const entry = stremioRowSections.get(baseKey);
+      if (entry?.moreBtn) {
+        entry.moreBtn.disabled = true;
+        entry.moreBtn.textContent = 'Loading…';
+      }
+      try {
+        const signal2 = anySignal([ac.signal, reloadAc.signal]);
+        const res = await fetchCatalogPage(row.addon, row.catalog, {
+          signal: signal2,
+          extras: { genre: st.genre || '', search: st.search || '', skip: st.nextSkip || 0 },
+        });
+        if (disposed || reloadAc.signal.aborted) return;
+        if (!res.ok) {
+          if (!res.aborted) {
+            const statusEl = entry ? h('p', { class: 'form-hint row-stremio-more-error' }, res.error || 'Could not load more.') : null;
+            if (statusEl) entry.section.appendChild(statusEl);
+          }
+          return;
+        }
+        const seenKeys = new Set((st.items || []).map((i) => i.key));
+        const fresh = res.items.filter((i) => !seenKeys.has(i.key));
+        st.items = [...(st.items || []), ...fresh];
+        st.hasMore = Boolean(res.hasMore);
+        st.nextSkip = res.nextSkip ?? (st.nextSkip || 0) + res.items.length;
+        const key = stremioCatalogKey(row, rowExtrasFor(row));
+        stremioCatalogCache.set(key, { ok: true, items: st.items, hasMore: st.hasMore, nextSkip: st.nextSkip });
+        paintStremioOutput();
+      } finally {
+        st.busy = false;
+        const entry2 = stremioRowSections.get(baseKey);
+        if (entry2?.moreBtn) {
+          entry2.moreBtn.disabled = false;
+          entry2.moreBtn.textContent = 'Load more';
+        }
+      }
     }
 
     function paintStremioOutput() {
@@ -901,8 +1075,8 @@ export function homeView(el, ctx) {
           STREMIO_CATALOG_FETCH_CONCURRENCY,
           async (row) => ({
             row,
-            key: stremioCatalogKey(row),
-            res: await fetchCatalogPage(row.addon, row.catalog, { signal }),
+            key: stremioCatalogKey(row, rowExtrasFor(row)),
+            res: await fetchCatalogPage(row.addon, row.catalog, { signal, extras: rowExtrasFor(row) }),
           }),
           signal,
         );
@@ -912,6 +1086,12 @@ export function homeView(el, ctx) {
           if (res.ok) {
             stremioCatalogCache.set(key, res);
             resultsByKey.set(key, res);
+            const st = stremioRowState.get(rowBaseKey(row));
+            if (st && !st.items) {
+              st.items = res.items;
+              st.hasMore = Boolean(res.hasMore);
+              st.nextSkip = res.nextSkip ?? res.items.length;
+            }
           } else if (res.aborted) {
             // View/prefs teardown owns aborts; a timeout on a cached row keeps the cached page.
           } else if (cachedResults.has(key)) {

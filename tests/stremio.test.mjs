@@ -23,8 +23,10 @@ import {
   addonSupportsStream,
   anySignal,
   baseFromManifestUrl,
+  catalogGenreOptions,
   catalogMeta,
   catalogUrl,
+  catalogUrlWithExtras,
   classifyMediaUrl,
   classifyResolvableUrl,
   cleanStoredAddons,
@@ -32,16 +34,22 @@ import {
   detectQuality,
   enrichStremioSources,
   extractPlayableSources,
+  fetchAddonMeta,
   fetchCatalogPage,
   fetchManifest,
   fetchStreamsFromAddon,
   fnv1a,
+  isGenericStremioId,
+  metaUrl,
+  migrateStremioFavorite,
   normalizeManifest,
   normalizeManifestUrl,
   normalizeStremioTimeout,
   planStremioStreams,
   readJsonCapped,
+  refreshStoredAddon,
   sanitizeStreamHeaders,
+  sanitizeStreamSubtitles,
   selectStremioCatalogs,
   sourceFromStream,
   stremioConfigureUrl,
@@ -174,9 +182,36 @@ test('normalizeManifest builds the stored addon shape and drops unsupported reso
   assert.deepEqual(addon.catalog, { types: ['movie', 'series', 'bogus'], idPrefixes: ['tt'] });
   assert.deepEqual(addon.behaviorHints, { configurable: false, configurationRequired: false });
   assert.deepEqual(addon.catalogs, [
-    { type: 'movie', id: 'top-movies', name: 'Top Movies', requiredExtra: false },
-    { type: 'series', id: 'trending-series', name: 'Trending Series', requiredExtra: true },
-    { type: 'movie', id: 'search', name: 'Search', requiredExtra: false },
+    {
+      type: 'movie',
+      id: 'top-movies',
+      name: 'Top Movies',
+      requiredExtra: false,
+      extras: [],
+      unsupportedRequired: false,
+      requiresGenre: false,
+      genreOptions: [],
+    },
+    {
+      type: 'series',
+      id: 'trending-series',
+      name: 'Trending Series',
+      requiredExtra: true,
+      extras: [{ name: 'genre', options: [], required: true }],
+      unsupportedRequired: false,
+      requiresGenre: true,
+      genreOptions: [],
+    },
+    {
+      type: 'movie',
+      id: 'search',
+      name: 'Search',
+      requiredExtra: false,
+      extras: [{ name: 'search', required: false }],
+      unsupportedRequired: false,
+      requiresGenre: false,
+      genreOptions: [],
+    },
   ]);
   assert.equal(addon.enabled, false, 'new manifests start disabled');
 
@@ -205,9 +240,36 @@ test('normalizeManifest builds the stored addon shape and drops unsupported reso
   assert.deepEqual(scoped.stream, { types: ['series'], idPrefixes: ['tmdb:'] });
   assert.deepEqual(scoped.catalog, { types: ['movie'], idPrefixes: ['tt'] });
   assert.deepEqual(scoped.catalogs, [
-    { type: 'movie', id: 'm1', name: 'Movies', requiredExtra: false },
-    { type: 'movie', id: 'year', name: 'Year', requiredExtra: true },
-    { type: 'movie', id: 'search', name: 'Search', requiredExtra: false },
+    {
+      type: 'movie',
+      id: 'm1',
+      name: 'Movies',
+      requiredExtra: false,
+      extras: [],
+      unsupportedRequired: false,
+      requiresGenre: false,
+      genreOptions: [],
+    },
+    {
+      type: 'movie',
+      id: 'year',
+      name: 'Year',
+      requiredExtra: true,
+      extras: [{ name: 'genre', options: [], required: true }],
+      unsupportedRequired: false,
+      requiresGenre: true,
+      genreOptions: [],
+    },
+    {
+      type: 'movie',
+      id: 'search',
+      name: 'Search',
+      requiredExtra: false,
+      extras: [{ name: 'genre', options: [], required: false }],
+      unsupportedRequired: false,
+      requiresGenre: false,
+      genreOptions: [],
+    },
   ]);
   assert.deepEqual(scoped.behaviorHints, { configurable: true, configurationRequired: true });
   assert.equal(stremioConfigureUrl(scoped), 'https://scoped.example/cfg/configure?x=1');
@@ -304,8 +366,26 @@ test('cleanStoredAddons repairs fields, deduplicates by URL and caps stored entr
   assert.deepEqual(clean[0].catalog, { types: ['movie'], idPrefixes: ['tt'] });
   assert.deepEqual(clean[0].behaviorHints, { configurable: true, configurationRequired: false });
   assert.deepEqual(clean[0].catalogs, [
-    { type: 'movie', id: 'top', name: 'Top', requiredExtra: false },
-    { type: 'movie', id: 'year', name: 'Year', requiredExtra: true },
+    {
+      type: 'movie',
+      id: 'top',
+      name: 'Top',
+      requiredExtra: false,
+      extras: [],
+      unsupportedRequired: false,
+      requiresGenre: false,
+      genreOptions: [],
+    },
+    {
+      type: 'movie',
+      id: 'year',
+      name: 'Year',
+      requiredExtra: true,
+      extras: [{ name: 'genre', options: [], required: true }],
+      unsupportedRequired: false,
+      requiresGenre: true,
+      genreOptions: [],
+    },
   ]);
   assert.equal(clean[0].enabled, false, 'addons saved before the toggle existed stay disabled');
 
@@ -1914,4 +1994,207 @@ test('watch view delegates the Stremio source deadline to its per-addon abort ti
   const block = views.slice(start, views.indexOf('function syncStremioPlan()', start));
   assert.match(block, /normalizeStremioTimeout\(prefs\.stremioTimeoutSec\)/);
   assert.match(block, /fetchStreamsFromAddon\(addon,\s*\{[\s\S]*?timeoutMs:\s*0[\s\S]*?\}\)/);
+});
+
+/* ------------------------------------------------------------------ */
+/* Manifest refresh/replace, catalog extras, meta, subtitles           */
+/* ------------------------------------------------------------------ */
+
+test('refreshStoredAddon preserves enabled and reports provider-id changes; favorites migrate', () => {
+  const existing = { ...streamAddon(), enabled: true };
+  const fresh = streamAddon({ name: 'Renamed' });
+  const same = refreshStoredAddon(existing, fresh);
+  assert.equal(same.addon.enabled, true);
+  assert.equal(same.addon.name, 'Renamed');
+  assert.equal(same.providerChanged, false);
+  assert.deepEqual(migrateStremioFavorite(['demo'], same.oldProviderId, same.newProviderId), ['demo']);
+
+  const moved = refreshStoredAddon(existing, streamAddon({}, 'https://other.example/manifest.json'));
+  assert.equal(moved.providerChanged, true);
+  assert.equal(moved.addon.enabled, true);
+  assert.deepEqual(
+    migrateStremioFavorite([moved.oldProviderId, 'demo', moved.newProviderId], moved.oldProviderId, moved.newProviderId),
+    [moved.newProviderId, 'demo'],
+  );
+});
+
+test('catalog extras: genre/search/skip URL building and unsupported-required detection', () => {
+  assert.equal(
+    catalogUrlWithExtras('https://a.example/cfg', 'movie', 'top', { genre: 'Sci Fi' }),
+    'https://a.example/cfg/catalog/movie/top/genre=Sci%20Fi.json',
+  );
+  assert.equal(
+    catalogUrlWithExtras('https://a.example', 'series', 'year', { genre: '2024', skip: 50 }),
+    'https://a.example/catalog/series/year/genre=2024&skip=50.json',
+  );
+  assert.equal(
+    catalogUrlWithExtras('https://a.example', 'movie', 'top', { search: '  a  b ' }),
+    'https://a.example/catalog/movie/top/search=a%20b.json',
+  );
+  assert.equal(catalogUrlWithExtras('https://a.example', 'movie', 'top', {}), catalogUrl('https://a.example', 'movie', 'top'));
+  assert.equal(catalogUrlWithExtras('https://a.example', 'movie', 'top', { skip: -5 }), catalogUrl('https://a.example', 'movie', 'top'));
+
+  const cinemetaLike = normalizeManifest(
+    {
+      id: 'org.cine',
+      name: 'Cine',
+      types: ['movie', 'series'],
+      resources: ['catalog'],
+      catalogs: [
+        {
+          type: 'movie',
+          id: 'top',
+          name: 'Popular',
+          extra: [
+            { name: 'genre', options: ['Drama', 'Comedy'] },
+            { name: 'search' },
+            { name: 'skip' },
+          ],
+        },
+        {
+          type: 'movie',
+          id: 'year',
+          name: 'New',
+          extra: [{ name: 'genre', options: ['2024', '2025'], isRequired: true }, { name: 'skip' }],
+        },
+        { type: 'series', id: 'last-videos', name: 'Last', extraRequired: ['lastVideosIds'] },
+      ],
+    },
+    'https://cine.example/manifest.json',
+  );
+  const rows = selectStremioCatalogs([{ ...cinemetaLike, enabled: true }]);
+  assert.deepEqual(rows.map((r) => r.catalog.id), ['top', 'year'], 'genre-required rows render; unsupported-required rows are skipped');
+  assert.deepEqual(catalogGenreOptions(rows[0].catalog), ['Drama', 'Comedy']);
+  assert.equal(rows[1].catalog.requiresGenre, true);
+  assert.equal(rows[1].catalog.genreOptions[0], '2024');
+});
+
+test('fetchCatalogPage sends extras, refuses bare genre-required fetches, and pages with skip', async () => {
+  const addon = streamAddon();
+  addon.catalogs = [
+    {
+      type: 'movie',
+      id: 'year',
+      name: 'Year',
+      requiredExtra: true,
+      extras: [{ name: 'genre', options: ['2024'], required: true }],
+      unsupportedRequired: false,
+      requiresGenre: true,
+      genreOptions: ['2024'],
+    },
+  ];
+  const bare = await fetchCatalogPage(addon, addon.catalogs[0], { fetchImpl: async () => assert.fail('must not fetch bare') });
+  assert.equal(bare.ok, false);
+  assert.equal(bare.code, 'needs_genre');
+
+  const calls = [];
+  const page = await fetchCatalogPage(addon, addon.catalogs[0], {
+    extras: { genre: '2024', skip: 20 },
+    fetchImpl: async (url) => {
+      calls.push(url);
+      return jsonResponse({ metas: [{ id: 'tt1', type: 'movie', name: `M${calls.length}` }], hasMore: true });
+    },
+  });
+  assert.match(calls[0], /\/catalog\/movie\/year\/genre=2024&skip=20\.json$/);
+  assert.equal(page.ok, true);
+  assert.equal(page.hasMore, true);
+  assert.equal(page.nextSkip, 21);
+
+  const unsupported = await fetchCatalogPage(
+    addon,
+    { type: 'movie', id: 'last-videos', unsupportedRequired: true },
+    { fetchImpl: async () => assert.fail('must not fetch') },
+  );
+  assert.equal(unsupported.code, 'unsupported_catalog');
+});
+
+test('fetchAddonMeta extracts IMDb/TMDB candidates from generic ids', async () => {
+  assert.equal(isGenericStremioId('mal:21'), true);
+  assert.equal(isGenericStremioId('kitsu:123'), true);
+  assert.equal(isGenericStremioId('tvdb:789'), true);
+  assert.equal(isGenericStremioId('tt0111161'), false);
+  assert.equal(isGenericStremioId('tmdb:278'), false);
+  assert.equal(isGenericStremioId('plain'), false);
+  assert.equal(metaUrl('https://a.example/cfg', 'series', 'tvdb:789'), 'https://a.example/cfg/meta/series/tvdb:789.json');
+
+  const addon = streamAddon();
+  const calls = [];
+  const res = await fetchAddonMeta(addon, 'series', 'mal:21', {
+    fetchImpl: async (url) => {
+      calls.push(url);
+      return jsonResponse({ meta: { id: 'mal:21', type: 'series', name: 'Show', imdb_id: 'tt0903740', moviedb_id: '1396' } });
+    },
+  });
+  assert.match(calls[0], /\/meta\/series\/mal:21\.json$/);
+  assert.equal(res.ok, true);
+  assert.equal(res.item.imdbId, 'tt0903740');
+  assert.equal(res.item.tmdbId, 1396);
+
+  const withGeneric = catalogMeta({ id: 'mal:21', type: 'series', name: 'Show' }, 'series');
+  assert.equal(withGeneric.genericId, 'mal:21');
+  assert.equal(withGeneric.imdbId, '');
+  assert.equal(withGeneric.tmdbId, null);
+});
+
+test('source subtitles are sanitized (WebVTT only) and signed during enrichment', async () => {
+  const addon = streamAddon();
+  const src = sourceFromStream(
+    {
+      url: 'https://cdn.example/movie.mp4',
+      name: 'MP4',
+      subtitles: [
+        { url: 'https://subs.example/en.vtt', lang: 'en', label: 'English' },
+        { url: 'https://subs.example/fr.srt', lang: 'fr' },
+        { url: 'https://subs.example/es.vtt', lang: 'es' },
+        { url: 'javascript:alert(1)', lang: 'de' },
+        { url: 'https://subs.example/en.vtt', lang: 'en' },
+      ],
+    },
+    addon,
+  );
+  assert.deepEqual(src.subtitles.map((s) => s.lang), ['en', 'es'], 'SRT and dangerous URLs are dropped; duplicates deduped');
+  assert.deepEqual(src.subtitleLanguages, ['en', 'es']);
+  assert.equal(sanitizeStreamSubtitles('nope').length, 0);
+
+  const calls = [];
+  const out = await enrichStremioSources([src], {
+    fetchImpl: async (_url, init) => {
+      const items = JSON.parse(init.body).items;
+      calls.push(items);
+      return jsonResponse({
+        results: items.map((_item, i) => ({
+          ok: true,
+          url: `/api/proxy?t=tok${i}.sig`,
+          kind: 'mp4',
+          subtitles: [
+            { url: `/api/proxy?t=sub${i}a.sig`, format: 'vtt' },
+            { url: 'https://evil.example/x.vtt', format: 'vtt' },
+          ],
+        })),
+      });
+    },
+  });
+  assert.equal(out.ok, true);
+  assert.equal(calls[0][0].subtitles.length, 2, 'only sanitized subtitles are posted for signing');
+  assert.equal(out.sources[0].subtitles.length, 1, 'only strictly signed subtitle URLs survive (index-aligned)');
+  assert.match(out.sources[0].subtitles[0].url, /^\/api\/proxy\?t=/);
+  assert.deepEqual(out.sources[0].subtitleLanguages, ['en']);
+
+  // A server response with no signed subtitles drops the sidecars rather than leaking raw URLs.
+  const unsigned = await enrichStremioSources([src], {
+    fetchImpl: async (_url, init) => {
+      const items = JSON.parse(init.body).items;
+      return jsonResponse({ results: items.map((_i, i) => ({ ok: true, url: `/api/proxy?t=tok${i}.sig`, kind: 'mp4' })) });
+    },
+  });
+  assert.equal(unsigned.sources[0].subtitles, undefined);
+});
+
+test('settings exposes Refresh and Replace URL for stored addons', () => {
+  const settings = fs.readFileSync(new URL('../public/js/settings.js', import.meta.url), 'utf8');
+  assert.match(settings, /settings-addon-refresh/);
+  assert.match(settings, /settings-addon-replace/);
+  assert.match(settings, /refreshStoredAddon/);
+  assert.match(settings, /migrateStremioFavorite/);
+  assert.match(settings, /fetchManifest\(url/);
 });

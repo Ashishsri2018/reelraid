@@ -122,3 +122,12 @@ test('h only attaches safe href, src and poster URLs', () => {
     else globalThis.document = prevDocument;
   }
 });
+
+test('home Stremio rows expose genre/search controls and Load more pagination', () => {
+  assert.match(views, /row-stremio-controls/);
+  assert.match(views, /row-stremio-search/);
+  assert.match(views, /row-stremio-more/);
+  assert.match(views, /loadMoreStremioRow/);
+  assert.match(views, /fetchAddonMeta/);
+  assert.match(views, /isGenericStremioId/);
+});

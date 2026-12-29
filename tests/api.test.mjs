@@ -771,6 +771,19 @@ test('Stremio resolve maps catalog ids to local titles and validates input', asy
     assert.equal(res.json.error.code, 'tmdb_unavailable', JSON.stringify(body));
   }
 
+  // tvdb: generic ids resolve only for series (and need TMDB); mal:/kitsu: are unsupported.
+  const tvdbMovie = await s.post('/api/stremio/resolve', { type: 'movie', genericId: 'tvdb:12345' });
+  assert.equal(tvdbMovie.status, 400);
+  const tvdbSeries = await s.post('/api/stremio/resolve', { type: 'series', genericId: 'tvdb:12345' });
+  assert.equal(tvdbSeries.status, 503, 'tvdb series needs TMDB import when uncached');
+  for (const genericId of ['mal:21', 'kitsu:123', 'foo:9']) {
+    const res = await s.post('/api/stremio/resolve', { type: 'series', genericId });
+    assert.equal(res.status, 400, genericId);
+    assert.equal(res.json.error.code, 'unsupported_id', genericId);
+  }
+  const badGeneric = await s.post('/api/stremio/resolve', { type: 'series', genericId: 'tvdb:abc' });
+  assert.equal(badGeneric.status, 400);
+
   for (const body of [
     {},
     { type: 'tv', imdbId: 'tt9876543' },

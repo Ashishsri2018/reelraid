@@ -785,3 +785,32 @@ test('resolveStremioItems caps concurrent resolutions', async () => {
   assert.equal(maxActive, STREMIO_RESOLVE_CONCURRENCY);
   assert.equal(STREMIO_RESOLVE_CONCURRENCY, 4);
 });
+
+test('resolveStremioItem signs sanitized subtitles as subtitle-only tokens and drops junk', async () => {
+  installFetch(() => {
+    throw new Error('direct links must not fetch upstream');
+  });
+  const res = await resolveStremioItem({
+    url: 'https://93.184.216.34/movie.mp4',
+    subtitles: [
+      { url: 'https://subs.example/en.vtt', lang: 'en', label: 'English' },
+      { url: 'https://subs.example/fr.srt', lang: 'fr' },
+      { url: 'https://subs.example/list.m3u8', lang: 'es' },
+      { url: 'javascript:alert(1)', lang: 'de' },
+      { url: 'https://subs.example/en.vtt', lang: 'en' },
+      { url: 'https://subs.example/movie.mp4', lang: 'it' },
+    ],
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.subtitles.length, 3);
+  const en = proxyPayload(res.subtitles[0].url);
+  assert.equal(en.s, true);
+  assert.equal(en.m, false);
+  assert.equal(en.x, true);
+  assert.equal(en.u, 'https://subs.example/en.vtt');
+  assert.equal(res.subtitles[0].lang, 'en');
+  assert.equal(res.subtitles[0].label, 'English');
+  assert.equal(res.subtitles[0].format, 'vtt');
+  assert.equal(res.subtitles[1].format, 'srt');
+  assert.equal(res.subtitles[2].format, 'hls');
+});

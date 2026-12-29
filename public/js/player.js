@@ -750,6 +750,32 @@ export function sourcePlaybackUrl(
   return typeof source.url === 'string' ? source.url : '';
 }
 
+/**
+ * Returns a source's external (Stremio sidecar) subtitles that are safe to attach
+ * as <track> elements: WebVTT delivered through the signed subtitle-only proxy
+ * (strict same-origin shape), bounded per source. HLS sidecars stay manifest
+ * tracks (they are not attached here).
+ */
+export function externalSubtitleTracks(source) {
+  if (!source || typeof source !== 'object' || source.mode === 'embed') return [];
+  if (!Array.isArray(source.subtitles)) return [];
+  const out = [];
+  for (const sub of source.subtitles) {
+    if (out.length >= 8) break;
+    if (!sub || typeof sub !== 'object') continue;
+    if (sub.format && sub.format !== 'vtt') continue;
+    const url = sub.url;
+    if (typeof url !== 'string' || url.length > MAX_PROXY_URL_LENGTH) continue;
+    if (!/^\/api\/proxy\?t=[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(url)) continue;
+    out.push({
+      url,
+      lang: typeof sub.lang === 'string' ? sub.lang.trim().slice(0, 40) : '',
+      label: typeof sub.label === 'string' ? sub.label.trim().slice(0, 80) : '',
+    });
+  }
+  return out;
+}
+
 /** True when a failed direct attempt should retry the same source through its signed proxy. */
 export function shouldFallbackToProxy(source, { consent = '', proxyFallback = false } = {}) {
   return (
@@ -1683,6 +1709,7 @@ export function createPlayer({
       }
       dash = null;
     }
+    disableExternalSubtitles();
     try {
       video.pause();
     } catch {
@@ -2116,18 +2143,35 @@ export function createPlayer({
     return out;
   }
 
+  // External sidecar subtitles (signed WebVTT from Stremio enrichment) are merged
+  // after manifest/native tracks. They carry a `src` property the native/HLS
+  // track shapes do not, which is how selection tells them apart.
+  function mergedSubtitleTracks() {
+    const base = hls ? hlsSubtitleTracks() : nativeSubtitleTracks();
+    const external = externalSubtitleTracks(currentSource).map((sub, i) => ({
+      kind: 'subtitles',
+      label: sub.label || '',
+      lang: sub.lang || '',
+      src: sub.url,
+      externalIndex: i,
+    }));
+    // Drop an external entry that duplicates a manifest track (same lang+label).
+    const seen = new Set(base.map((t) => `${normalizeSubtitleLang(t.lang ?? t.language ?? '')}|${String(t.label ?? t.name ?? '').toLowerCase()}`));
+    return [...base, ...external.filter((t) => !seen.has(`${normalizeSubtitleLang(t.lang)}|${t.label.toLowerCase()}`))];
+  }
+
   function currentSubtitleTracks() {
-    if (hls) return hlsSubtitleTracks();
-    return nativeSubtitleTracks();
+    return mergedSubtitleTracks();
   }
 
   function activeSubtitleIndex() {
     const tracks = currentSubtitleTracks();
     if (!tracks.length) return -1;
+    const baseCount = (hls ? hlsSubtitleTracks() : nativeSubtitleTracks()).length;
     if (hls) {
       const index = Number(hls.subtitleTrack);
-      if (hls.subtitleDisplay === false || !Number.isInteger(index) || index < 0 || index >= tracks.length) return -1;
-      return index;
+      if (hls.subtitleDisplay !== false && Number.isInteger(index) && index >= 0 && index < baseCount) return index;
+      // fall through: an external track may be the showing one
     }
     return tracks.findIndex((track) => track.mode === 'showing');
   }
@@ -2193,7 +2237,75 @@ export function createPlayer({
     updateSubtitleUi();
   }
 
+  const externalTrackEls = new Map(); // externalIndex -> <track> element (this player)
+
+  function disableExternalSubtitles() {
+    for (const [index, el] of externalTrackEls) {
+      try {
+        el.remove();
+      } catch {
+        /* element gone */
+      }
+      externalTrackEls.delete(index);
+    }
+    // Any lingering textTracks without an element (defensive) get disabled.
+    try {
+      const list = video.textTracks;
+      if (list) {
+        for (let i = 0; i < list.length; i++) {
+          const track = list[i];
+          if (track && !track._reelraidNative) {
+            try { track.mode = 'disabled'; } catch { /* ignore */ }
+          }
+        }
+      }
+    } catch {
+      /* textTracks unavailable */
+    }
+  }
+
+  /**
+   * Attaches one external WebVTT sidecar as a native <track> and shows it.
+   * Only crossOrigin='' (same-origin signed proxy URL) tracks are added, so
+   * CORS-tainted text tracks can never break native playback.
+   */
+  function showExternalSubtitle(externalIndex) {
+    const subs = externalSubtitleTracks(currentSource);
+    const sub = subs[externalIndex];
+    if (!sub) return false;
+    let el = externalTrackEls.get(externalIndex);
+    if (!el) {
+      el = document.createElement('track');
+      el.kind = 'subtitles';
+      el.src = sub.url;
+      el.label = sub.label || sub.lang || `Track ${externalIndex + 1}`;
+      if (sub.lang) el.srclang = sub.lang;
+      try { el.crossOrigin = ''; } catch { /* ignore */ }
+      el.default = false;
+      video.appendChild(el);
+      externalTrackEls.set(externalIndex, el);
+    }
+    const target = el.track;
+    if (!target) return false;
+    try { target._reelraidNative = false; } catch { /* ignore */ }
+    // Show only this external track; hls.js tracks stay owned by hls.js.
+    const list = video.textTracks;
+    if (list) {
+      for (let i = 0; i < list.length; i++) {
+        const track = list[i];
+        if (!track) continue;
+        if (track.kind && track.kind !== 'subtitles' && track.kind !== 'captions') continue;
+        try { track.mode = track === target ? 'showing' : 'disabled'; } catch { /* ignore */ }
+      }
+    }
+    return target.mode === 'showing' || target.mode === 'hidden';
+  }
+
   function applyNativeSubtitleTrack(target) {
+    if (target && typeof target === 'object' && 'src' in target && typeof target.externalIndex === 'number') {
+      showExternalSubtitle(target.externalIndex);
+      return;
+    }
     const list = video.textTracks;
     if (!list || typeof list.length !== 'number') return;
     for (let i = 0; i < list.length; i++) {
@@ -2208,16 +2320,42 @@ export function createPlayer({
     }
   }
 
+  /** Attaches the preferred external sidecar when it wins over manifest tracks. */
+  function attachPreferredExternalSubtitle() {
+    const choice = desiredSubtitleChoice();
+    if (choice.mode === 'off') {
+      disableExternalSubtitles();
+      return;
+    }
+    if (choice.mode === 'auto') return; // manifest default (or none) stands
+    const tracks = mergedSubtitleTracks();
+    const index = findSubtitleTrackIndex(tracks, choice);
+    if (index < 0) return;
+    const track = tracks[index];
+    if (track && typeof track.externalIndex === 'number') {
+      if (hls) {
+        try {
+          hls.subtitleDisplay = false;
+          hls.subtitleTrack = -1;
+        } catch {
+          /* ignore */
+        }
+      }
+      showExternalSubtitle(track.externalIndex);
+    }
+  }
+
   function applyNativeSubtitleState() {
-    if (hls) return; // hls.js owns its subtitle tracks
-    const tracks = nativeSubtitleTracks();
+    if (hls) return; // hls.js owns its subtitle tracks; externals merge in selectSubtitleTrack
+    const tracks = mergedSubtitleTracks();
     if (!tracks.length) {
       updateSubtitleUi();
       return;
     }
     const choice = desiredSubtitleChoice();
     if (choice.mode === 'off') {
-      for (const track of tracks) {
+      disableExternalSubtitles();
+      for (const track of nativeSubtitleTracks()) {
         try {
           track.mode = 'disabled';
         } catch {
@@ -2238,6 +2376,7 @@ export function createPlayer({
 
   function selectSubtitleOff() {
     manualSubtitleChoice = { mode: 'off' };
+    disableExternalSubtitles();
     if (hls) {
       try {
         hls.subtitleDisplay = false;
@@ -2264,7 +2403,21 @@ export function createPlayer({
     const lang = normalizeSubtitleLang(track.lang ?? track.language ?? '');
     const label = subtitleLabelFor(track, trackIndex);
     manualSubtitleChoice = { mode: 'track', lang, label, index: trackIndex };
-    if (hls) {
+    const isExternal = typeof track.externalIndex === 'number' && 'src' in track;
+    if (isExternal) {
+      // External sidecars always go through a native <track>, even under hls.js
+      // (hls.js only owns manifest subtitle tracks).
+      if (hls) {
+        try {
+          hls.subtitleDisplay = false;
+          hls.subtitleTrack = -1;
+        } catch {
+          /* ignore */
+        }
+      }
+      showExternalSubtitle(track.externalIndex);
+    } else if (hls) {
+      disableExternalSubtitles();
       try {
         hls.subtitleDisplay = true;
         hls.subtitleTrack = trackIndex;
@@ -2272,6 +2425,7 @@ export function createPlayer({
         /* ignore */
       }
     } else {
+      disableExternalSubtitles();
       applyNativeSubtitleTrack(track);
     }
     updateSubtitleUi();
@@ -2638,6 +2792,7 @@ export function createPlayer({
           noteStallProgress();
           applySaverCap(instance);
           applyHlsSubtitleState(instance);
+          attachPreferredExternalSubtitle();
           updateQualityUi();
           setLoading(false);
           // Hidden tab: stay unloaded/deferred until visibility returns (and

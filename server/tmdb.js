@@ -166,4 +166,7 @@ export const tmdb = {
   /** Resolves an IMDb id (`tt...`) to TMDB movie/tv results. */
   find: (imdbId) =>
     request(`/find/${encodeURIComponent(imdbId)}`, { external_source: 'imdb_id' }),
+  /** Resolves a TVDB id to TMDB tv results (series only; tvdb has no movies). */
+  findTvdb: (tvdbId) =>
+    request(`/find/${encodeURIComponent(String(tvdbId))}`, { external_source: 'tvdb_id' }),
 };

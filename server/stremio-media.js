@@ -13,6 +13,46 @@ import { fetchUpstream, ProxyError } from './proxy.js';
 export const STREMIO_PROXY_MAX_ITEMS = 20;
 export const STREMIO_RESOLVE_TIMEOUT_MS = 9000;
 export const STREMIO_RESOLVE_CONCURRENCY = 4;
+export const STREMIO_MAX_ITEM_SUBTITLES = 8;
+
+const SUBTITLE_EXTENSIONS = new Map([
+  ['.vtt', 'vtt'],
+  ['.srt', 'srt'],
+  ['.m3u8', 'hls'],
+]);
+const SUBTITLE_LANG_RE = /^[a-z]{2,3}(?:[-_][a-z0-9]{2,8})*$/i;
+
+/** Sanitizes one client-supplied subtitle entry; returns null for anything unusable. */
+export function sanitizeStremioSubtitleItem(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const parsed = parseHttpUrl(typeof raw.url === 'string' ? raw.url.trim() : '');
+  if (!parsed) return null;
+  const segment = parsed.pathname.toLowerCase().slice(parsed.pathname.lastIndexOf('/') + 1);
+  const dot = segment.lastIndexOf('.');
+  const format = dot >= 0 ? SUBTITLE_EXTENSIONS.get(segment.slice(dot)) : null;
+  if (!format) return null;
+  const langRaw = String(raw.lang ?? raw.language ?? '').trim().toLowerCase();
+  const lang = SUBTITLE_LANG_RE.test(langRaw) ? langRaw.replace('_', '-') : '';
+  const label = typeof raw.label === 'string' ? raw.label.trim().replace(/\s+/g, ' ').slice(0, 60) : '';
+  return { url: parsed.href, lang, ...(label ? { label } : {}), format };
+}
+
+/** Sanitizes a client subtitle list (bounded, deduped by URL+lang). */
+export function sanitizeStremioSubtitles(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const entry of raw) {
+    if (out.length >= STREMIO_MAX_ITEM_SUBTITLES) break;
+    const clean = sanitizeStremioSubtitleItem(entry);
+    if (!clean) continue;
+    const key = `${clean.url}|${clean.lang}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
+}
 
 const MAX_URL_LENGTH = 8192; // aligned with the browser classifier cap (L38)
 const RESOLVE_BODY_LIMIT = 384 * 1024;
@@ -196,10 +236,11 @@ export function classifyResolvablePage(raw) {
   return null;
 }
 
-function signedProxyUrl(target, headers, { manifestOnly = false } = {}) {
+function signedProxyUrl(target, headers, { manifestOnly = false, subtitleOnly = false } = {}) {
   const token = signProxyToken(target, headers, config.proxyTokenTtlMs, {
     crossHost: true,
     ...(manifestOnly ? { manifestOnly: true } : {}),
+    ...(subtitleOnly ? { subtitleOnly: true } : {}),
   });
   return `/api/proxy?t=${token}`;
 }
@@ -207,14 +248,24 @@ function signedProxyUrl(target, headers, { manifestOnly = false } = {}) {
 /**
  * Signs the proxy URL and exposes the raw target as directUrl only when no headers are needed.
  * HLS/DASH also get a manifest-only proxy URL so the browser can fetch just the manifest
- * through Reelraid and its segments directly from the provider.
+ * through Reelraid and its segments directly from the provider. Sanitized external
+ * subtitles are signed as subtitle-only tokens (the proxy serves sanitized/converted
+ * WebVTT text only, never media bytes).
  */
-function signedMediaResult(target, kind, headers) {
+function signedMediaResult(target, kind, headers, subtitles = []) {
   const result = { ok: true, url: signedProxyUrl(target, headers), kind };
   if (kind === 'hls' || kind === 'dash') {
     result.manifestProxyUrl = signedProxyUrl(target, headers, { manifestOnly: true });
   }
   if (Object.keys(headers).length === 0) result.directUrl = target;
+  const signedSubtitles = sanitizeStremioSubtitles(subtitles)
+    .map((sub) => ({
+      url: signedProxyUrl(sub.url, headers, { subtitleOnly: true }),
+      ...(sub.lang ? { lang: sub.lang } : {}),
+      ...(sub.label ? { label: sub.label } : {}),
+      format: sub.format,
+    }));
+  if (signedSubtitles.length) result.subtitles = signedSubtitles;
   return result;
 }
 
@@ -442,10 +493,11 @@ export async function resolveStremioItem(item, { signal } = {}) {
   if (!parsed) return { ok: false, error: 'Invalid stream link.' };
 
   const headers = sanitizeUpstreamHeaders(item.headers);
+  const subtitles = sanitizeStremioSubtitles(item.subtitles);
   const page = classifyResolvablePage(parsed.href);
   const media = classifyStremioMedia(parsed.href, { pathHints: !page });
   if (media) {
-    return signedMediaResult(media.url, media.kind, headers);
+    return signedMediaResult(media.url, media.kind, headers, subtitles);
   }
 
   if (!page || item.resolve === false) {
@@ -460,7 +512,7 @@ export async function resolveStremioItem(item, { signal } = {}) {
     if (timeout.signal.aborted) return { ok: false, error: 'Timed out resolving the stream link.' };
     if (signal?.aborted) return { ok: false, error: 'Cancelled.' };
     if (!resolved) return { ok: false, error: 'No playable media found at that link.' };
-    return signedMediaResult(resolved.url, resolved.kind, headers);
+    return signedMediaResult(resolved.url, resolved.kind, headers, subtitles);
   } catch (err) {
     if (timeout.signal.aborted) return { ok: false, error: 'Timed out resolving the stream link.' };
     if (signal?.aborted) return { ok: false, error: 'Cancelled.' };

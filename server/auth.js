@@ -81,6 +81,7 @@ export function signProxyToken(url, headers = {}, ttlMs = config.proxyTokenTtlMs
   const payload = { u: url, h: sanitizeUpstreamHeaders(headers), exp: Date.now() + ttlMs };
   if (options && options.crossHost === true) payload.x = 1;
   if (options && options.manifestOnly === true) payload.m = 1;
+  if (options && options.subtitleOnly === true) payload.s = 1;
   const body = b64url(JSON.stringify(payload));
   return `${body}.${hmac(body)}`;
 }
@@ -107,6 +108,7 @@ export function verifyProxyToken(token) {
     exp: payload.exp,
     x: payload.x === 1,
     m: payload.m === 1,
+    s: payload.s === 1,
   };
 }
 

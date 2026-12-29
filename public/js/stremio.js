@@ -42,6 +42,51 @@ const MEDIA_EXTENSIONS = new Map([
   ['.mkv', 'mkv'],
 ]);
 
+export const STREMIO_MAX_SUBTITLES_PER_SOURCE = 8;
+export const STREMIO_SUBTITLE_URL_LIMIT = 8192;
+
+// Subtitle sidecars are only attached as WebVTT text tracks. `.srt` deliberately
+// stays unsupported: browsers cannot render it as a <track> without conversion.
+const SUBTITLE_KINDS = new Map([
+  ['.vtt', 'vtt'],
+  ['.m3u8', 'hls'],
+]);
+const SUBTITLE_LANG_RE = /^[a-z]{2,3}(?:[-_][a-z0-9]{2,8})*$/i;
+
+/** Sanitizes one Stremio `subtitles[]` entry into { url, lang, label?, format } or null. */
+export function sanitizeStremioSubtitle(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const urlText = typeof raw.url === 'string' ? raw.url.trim() : '';
+  if (!urlText || urlText.length > STREMIO_SUBTITLE_URL_LIMIT) return null;
+  const parsed = parseAllowedUrl(urlText, { allowLocalHttp: true });
+  if (!parsed) return null;
+  const segment = parsed.pathname.toLowerCase().slice(parsed.pathname.lastIndexOf('/') + 1);
+  const dot = segment.lastIndexOf('.');
+  const format = dot >= 0 ? SUBTITLE_KINDS.get(segment.slice(dot)) : null;
+  if (!format) return null;
+  const langRaw = String(raw.lang ?? raw.language ?? '').trim().toLowerCase();
+  const lang = SUBTITLE_LANG_RE.test(langRaw) ? langRaw.replace('_', '-') : '';
+  const label = cleanText(raw.label ?? raw.name ?? '', 60);
+  return { url: parsed.href, lang, ...(label ? { label } : {}), format };
+}
+
+/** Sanitizes a stream's `subtitles[]` list (bounded, deduped by URL+lang). */
+export function sanitizeStreamSubtitles(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const entry of raw) {
+    if (out.length >= STREMIO_MAX_SUBTITLES_PER_SOURCE) break;
+    const clean = sanitizeStremioSubtitle(entry);
+    if (!clean) continue;
+    const key = `${clean.url}|${clean.lang}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
+}
+
 const MEDIA_KINDS = new Set(['hls', 'dash', 'mp4', 'webm', 'mkv', 'mov']);
 const MEDIA_CONTENT_TYPES = new Map([
   ['application/vnd.apple.mpegurl', 'hls'],
@@ -217,6 +262,30 @@ export function normalizeManifestUrl(input) {
   return url.href;
 }
 
+/**
+ * Replaces a stored addon with a freshly fetched manifest while preserving the
+ * viewer's `enabled` switch. Favorite-provider identity is base-derived, so the
+ * caller migrates any stored favorite from the old provider id to the new one
+ * when the base/config changed (returns the id pair for that).
+ */
+export function refreshStoredAddon(existing, fresh) {
+  const oldProviderId = stremioProviderId(existing);
+  const merged = { ...fresh, enabled: existing?.enabled === true };
+  const newProviderId = stremioProviderId(merged);
+  return { addon: merged, oldProviderId, newProviderId, providerChanged: oldProviderId !== newProviderId };
+}
+
+/** Migrates a favorites list from an old Stremio provider id to the new base id. */
+export function migrateStremioFavorite(favorites, oldProviderId, newProviderId) {
+  if (!Array.isArray(favorites) || oldProviderId === newProviderId) return favorites;
+  const out = [];
+  for (const id of favorites) {
+    const mapped = id === oldProviderId ? newProviderId : id;
+    if (!out.includes(mapped)) out.push(mapped);
+  }
+  return out;
+}
+
 /** Strips the trailing `/manifest.json` while keeping config path segments + query intact (M8). */
 export function baseFromManifestUrl(manifestUrl) {
   const url = parseAllowedUrl(manifestUrl);
@@ -315,6 +384,74 @@ function catalogNeedsExtra(cat) {
   return legacy.some((name) => typeof name === 'string' && name.trim() !== '');
 }
 
+const CATALOG_EXTRA_MAX_OPTIONS = 60;
+const CATALOG_EXTRA_MAX_NAME_LEN = 40;
+
+/**
+ * Normalizes a catalog's declared `extra` specs into bounded, URL-ready shapes.
+ * Only the extras Reelraid can request are kept: `genre` (from declared options),
+ * `search`, and `skip`. Required extras other than `genre` (e.g. Cinemeta's
+ * `lastVideosIds`, which needs instance-specific ids) stay `unsupportedRequired`
+ * so home skips those catalogs instead of fetching them bare.
+ */
+export function normalizeCatalogExtras(cat) {
+  const rawList = Array.isArray(cat?.extra) ? cat.extra.slice(0, 24) : [];
+  const legacyRequired =
+    typeof cat?.extraRequired === 'string'
+      ? [cat.extraRequired]
+      : Array.isArray(cat?.extraRequired)
+        ? cat.extraRequired
+        : [];
+  const requiredNames = new Set();
+  for (const entry of rawList) {
+    if (entry && typeof entry === 'object' && entry.isRequired === true && typeof entry.name === 'string') {
+      requiredNames.add(entry.name.trim().toLowerCase());
+    }
+  }
+  for (const name of legacyRequired) {
+    if (typeof name === 'string' && name.trim()) requiredNames.add(name.trim().toLowerCase());
+  }
+  const out = [];
+  const seenNames = new Set();
+  for (const entry of rawList) {
+    if (!entry || typeof entry !== 'object' || typeof entry.name !== 'string') continue;
+    const name = cleanText(entry.name, CATALOG_EXTRA_MAX_NAME_LEN).toLowerCase();
+    if (!name || seenNames.has(name)) continue;
+    seenNames.add(name);
+    if (name === 'genre') {
+      const options = cleanStringList(entry.options, {
+        max: CATALOG_EXTRA_MAX_OPTIONS,
+        maxLen: 80,
+      });
+      out.push({
+        name,
+        options,
+        required: requiredNames.has(name),
+        ...(typeof entry.optionsLimit === 'number' && Number.isFinite(entry.optionsLimit)
+          ? { optionsLimit: entry.optionsLimit }
+          : {}),
+      });
+    } else if (name === 'search') {
+      out.push({ name, required: requiredNames.has(name) });
+    } else if (name === 'skip') {
+      out.push({ name, required: requiredNames.has(name) });
+    }
+    // Other extras are ignored: Reelraid never sends values it cannot supply.
+  }
+  // Legacy `extraRequired` may name extras absent from `extra[]` (year catalogs do
+  // declare a genre extra, but tolerate manifests that only use extraRequired).
+  for (const name of requiredNames) {
+    if (seenNames.has(name)) continue;
+    seenNames.add(name);
+    if (name === 'genre') out.push({ name, options: [], required: true });
+    else if (name === 'search' || name === 'skip') out.push({ name, required: true });
+  }
+  const unsupportedRequired = [...requiredNames].some(
+    (name) => name !== 'genre' && name !== 'search' && name !== 'skip',
+  );
+  return { extras: out, unsupportedRequired };
+}
+
 function normalizeCatalogs(raw, types) {
   const out = [];
   for (const cat of Array.isArray(raw) ? raw : []) {
@@ -325,11 +462,19 @@ function normalizeCatalogs(raw, types) {
     if (!types.includes(type)) continue;
     const id = cleanText(cat.id, 120);
     if (!id) continue;
+    const { extras, unsupportedRequired } = normalizeCatalogExtras(cat);
+    const genreExtra = extras.find((e) => e.name === 'genre');
     out.push({
       type,
       id,
       name: cleanText(cat.name, 80) || id,
       requiredExtra: catalogNeedsExtra(cat),
+      extras,
+      unsupportedRequired,
+      // A catalog whose only required extra is `genre` is usable once the viewer
+      // picks one (e.g. Cinemeta `year`); it must not be fetched bare.
+      requiresGenre: Boolean(genreExtra?.required),
+      genreOptions: genreExtra?.options || [],
     });
   }
   return out;
@@ -427,12 +572,24 @@ export function cleanStoredAddons(value) {
       const type = cat.type === 'movie' || cat.type === 'series' ? cat.type : '';
       const cid = cleanText(cat.id, 120);
       if (!type || !cid || !catalogTypes.includes(type)) continue;
+      // Repair extras from the stored row (or a raw manifest-shaped row) so rows
+      // stored before extras were persisted regain genre/pagination support.
+      const stored = normalizeCatalogExtras({
+        extra: Array.isArray(cat.extras) && cat.extras.length ? cat.extras : cat.extra,
+        extraRequired: cat.extraRequired,
+      });
+      const genreExtra = stored.extras.find((e) => e.name === 'genre');
       catalogs.push({
         type,
         id: cid,
         name: cleanText(cat.name, 80) || cid,
         // Repair older stored rows and tolerate raw `extra`/`extraRequired` arrays.
         requiredExtra: cat.requiredExtra === true || catalogNeedsExtra(cat),
+        extras: stored.extras,
+        unsupportedRequired:
+          cat.unsupportedRequired === true || stored.unsupportedRequired,
+        requiresGenre: cat.requiresGenre === true || Boolean(genreExtra?.required),
+        genreOptions: genreExtra?.options?.length ? genreExtra.options : [],
       });
     }
     out.push({
@@ -567,6 +724,43 @@ export function streamUrl(base, type, id) {
 
 export function catalogUrl(base, type, catalogId) {
   return addonResourceUrl(base, `/catalog/${encodeURIComponent(type)}/${encodeURIComponent(catalogId)}.json`);
+}
+
+/**
+ * Builds a catalog URL with Stremio path extras (`/catalog/<type>/<id>/<k>=<v>&… .json`).
+ * Only `genre`, `search` and `skip` are emitted; values are trimmed/bounded and
+ * each pair is encoded as `encodeURIComponent(key)=encodeURIComponent(value)`,
+ * joined with `&` — the shape Cinemeta and other addons parse.
+ */
+export function catalogUrlWithExtras(base, type, catalogId, extras = {}) {
+  const pairs = [];
+  const genre = typeof extras?.genre === 'string' ? extras.genre.trim().slice(0, 80) : '';
+  if (genre) pairs.push(['genre', genre]);
+  const search = typeof extras?.search === 'string' ? extras.search.trim().replace(/\s+/g, ' ').slice(0, 120) : '';
+  if (search) pairs.push(['search', search]);
+  const skip = Number(extras?.skip);
+  if (Number.isInteger(skip) && skip > 0) pairs.push(['skip', String(Math.min(skip, 100000))]);
+  if (!pairs.length) return catalogUrl(base, type, catalogId);
+  const extraPath = pairs.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&');
+  return addonResourceUrl(
+    base,
+    `/catalog/${encodeURIComponent(type)}/${encodeURIComponent(catalogId)}/${extraPath}.json`,
+  );
+}
+
+export function metaUrl(base, type, id) {
+  const idPath = String(id || '').split(':').map((part) => encodeURIComponent(part)).join(':');
+  return addonResourceUrl(base, `/meta/${encodeURIComponent(type)}/${idPath}.json`);
+}
+
+// Generic Stremio ids Reelraid cannot match locally (`mal:21`, `kitsu:123`, `tvdb:789`…).
+const GENERIC_ID_RE = /^[a-z][a-z0-9-]*:\d+$/i;
+
+/** True for ids with a namespace prefix that are neither IMDb (`tt…`) nor TMDB (`tmdb:…`). */
+export function isGenericStremioId(id) {
+  const text = String(id || '').trim();
+  if (!text || IMDB_ID_RE.test(text) || /^tmdb:\d+$/i.test(text)) return false;
+  return GENERIC_ID_RE.test(text);
 }
 
 /* ------------------------------ playable filtering ------------------------------ */
@@ -720,6 +914,7 @@ export function sourceFromStream(stream, addon) {
   const providerId = stremioProviderId(addon);
   const providerName = cleanText(addon.name, 80) || 'Stremio addon';
   const quality = detectQuality([stream.name, stream.title, stream.description].map((v) => cleanText(v, 200)).join(' '));
+  const subtitles = sanitizeStreamSubtitles(stream.subtitles);
   return {
     id: `stremio:${providerId.slice('stremio-'.length)}:${fnv1a(target.url)}`,
     providerId,
@@ -729,7 +924,8 @@ export function sourceFromStream(stream, addon) {
     label: streamLabel(stream),
     quality,
     language: '',
-    subtitleLanguages: [],
+    subtitleLanguages: subtitles.map((s) => s.lang).filter(Boolean),
+    ...(subtitles.length ? { subtitles } : {}),
     url: target.url,
     origin: 'stremio',
     needsResolve: !media,
@@ -1169,13 +1365,29 @@ async function postStremioBatches(bodies, { signal, fetchImpl, endpoint }) {
   return { responses, succeeded, failure: batchFailure };
 }
 
+/** Keeps only server-signed subtitle proxy URLs for a source, matched by index/lang. */
+export function validatedEnrichedSubtitles(src, serverSubtitles) {
+  const original = sanitizeStreamSubtitles(src?.subtitles);
+  // Fail closed: without a server-signed copy, raw addon subtitle URLs never survive enrichment.
+  if (!original.length || !Array.isArray(serverSubtitles)) return [];
+  const signed = [];
+  for (let i = 0; i < original.length; i++) {
+    const entry = serverSubtitles[i];
+    if (entry && isEnrichedProxyUrl(entry.url)) {
+      signed.push({ ...original[i], url: entry.url, format: entry.format === 'hls' ? 'hls' : original[i].format });
+    }
+  }
+  return signed;
+}
+
 /**
  * Turns browser-fetched Stremio sources into playable proxy sources. Direct media links are
  * signed by `POST /api/stremio/proxy`; known pages are resolved there first. Sources are sent in
  * batches of at most 20, failed links are dropped, and surviving sources keep their id/order with
  * `resolvedFrom` pointing at the original stream URL. A server-provided `directUrl` is kept only
  * when it passes the same public HTTPS/loopback URL rules as addon URLs; `manifestProxyUrl` is
- * kept only for HLS/DASH when it is a distinct signed proxy URL.
+ * kept only for HLS/DASH when it is a distinct signed proxy URL. External subtitles are sanitized
+ * client-side, signed server-side, and only the signed copies survive.
  */
 export async function enrichStremioSources(
   sources,
@@ -1205,6 +1417,14 @@ export async function enrichStremioSources(
       resolve: src.needsResolve === true,
     };
     if (Object.keys(headers).length) item.headers = headers;
+    const subtitles = sanitizeStreamSubtitles(src.subtitles);
+    if (subtitles.length) {
+      item.subtitles = subtitles.map((s) => ({
+        url: s.url,
+        ...(s.lang ? { lang: s.lang } : {}),
+        ...(s.label ? { label: s.label } : {}),
+      }));
+    }
     if (batchItems.length >= STREMIO_ENRICH_BATCH_SIZE) flushBatch();
     if (batchItems.length) {
       const candidateBytes = encoder.encode(JSON.stringify({ items: [...batchItems, item] })).length;
@@ -1261,6 +1481,13 @@ export async function enrichStremioSources(
         else delete next.directUrl;
         if (manifestProxy) next.manifestProxyUrl = manifestProxy;
         else delete next.manifestProxyUrl;
+        const signedSubtitles = validatedEnrichedSubtitles(src, item.subtitles);
+        if (signedSubtitles.length) {
+          next.subtitles = signedSubtitles;
+          next.subtitleLanguages = signedSubtitles.map((s) => s.lang).filter(Boolean);
+        } else {
+          delete next.subtitles;
+        }
         enriched.push(next);
       }
     }
@@ -1319,6 +1546,9 @@ export function catalogMeta(raw, fallbackType = 'movie') {
   const poster = httpsUrlOnly(raw.poster) || `/api/art/poster/${encodeURIComponent(name)}.svg`;
   const ratingRaw = Number(raw.imdbRating ?? raw.rating);
   const rating = Number.isFinite(ratingRaw) && ratingRaw > 0 ? ratingRaw : 0;
+  // Generic namespaced ids (mal:/kitsu:/tvdb:) cannot be matched locally yet,
+  // but are kept so the card can try addon meta / server tvdb resolution.
+  const genericId = !imdbId && tmdbId === null && isGenericStremioId(id) ? id : '';
   return {
     key: `${type}:${id || imdbId || `tmdb:${tmdbId}`}`,
     id,
@@ -1330,20 +1560,47 @@ export function catalogMeta(raw, fallbackType = 'movie') {
     rating,
     imdbId,
     tmdbId,
+    ...(genericId ? { genericId } : {}),
   };
 }
 
-/** Fetches one catalog page (no required extra params) with a bounded timeout and body cap. */
+function catalogItemsFromPayload(payload, fallbackType) {
+  const metas = Array.isArray(payload?.metas) ? payload.metas : [];
+  const items = [];
+  const seen = new Set();
+  for (const raw of metas) {
+    if (items.length >= STREMIO_MAX_CATALOG_ITEMS) break;
+    const item = catalogMeta(raw, fallbackType);
+    if (!item || seen.has(item.key)) continue;
+    seen.add(item.key);
+    items.push(item);
+  }
+  return { items, hasMore: payload?.hasMore === true };
+}
+
+/**
+ * Fetches one catalog page with optional Stremio path extras (`genre`/`search`/`skip`)
+ * under a bounded timeout and body cap. Returns `{ ok, items, hasMore, nextSkip }` —
+ * `hasMore` comes from the addon payload when present, else from a full page.
+ */
 export async function fetchCatalogPage(
   addon,
   catalog,
-  { signal, fetchImpl, timeoutMs = STREMIO_CATALOG_TIMEOUT_MS, maxBytes, retryDelaysMs } = {},
+  { signal, fetchImpl, timeoutMs = STREMIO_CATALOG_TIMEOUT_MS, maxBytes, retryDelaysMs, extras } = {},
 ) {
   if (!addon || typeof addon !== 'object' || !addon.base || !catalog?.id) {
     return { ok: false, error: 'Catalog is missing an addon or id.', code: 'bad_catalog' };
   }
+  // Never fetch a catalog bare when it requires extras Reelraid cannot supply.
+  if (catalog.unsupportedRequired) {
+    return { ok: false, error: 'Catalog requires parameters Reelraid cannot supply.', code: 'unsupported_catalog' };
+  }
+  const skip = Number.isInteger(Number(extras?.skip)) && Number(extras.skip) > 0 ? Number(extras.skip) : 0;
+  if (catalog.requiresGenre && !(typeof extras?.genre === 'string' && extras.genre.trim())) {
+    return { ok: false, error: 'Catalog requires a genre.', code: 'needs_genre' };
+  }
   try {
-    const url = catalogUrl(addon.base, catalog.type, catalog.id);
+    const url = catalogUrlWithExtras(addon.base, catalog.type, catalog.id, extras || {});
     const payload = await fetchAddonJson(url, {
       signal,
       timeoutMs,
@@ -1351,17 +1608,8 @@ export async function fetchCatalogPage(
       fetchImpl,
       retryDelaysMs,
     });
-    const metas = Array.isArray(payload?.metas) ? payload.metas : [];
-    const items = [];
-    const seen = new Set();
-    for (const raw of metas) {
-      if (items.length >= STREMIO_MAX_CATALOG_ITEMS) break;
-      const item = catalogMeta(raw, catalog.type);
-      if (!item || seen.has(item.key)) continue;
-      seen.add(item.key);
-      items.push(item);
-    }
-    return { ok: true, items };
+    const { items, hasMore } = catalogItemsFromPayload(payload, catalog.type);
+    return { ok: true, items, hasMore: hasMore || items.length >= STREMIO_MAX_CATALOG_ITEMS, nextSkip: skip + items.length };
   } catch (err) {
     return {
       ok: false,
@@ -1370,6 +1618,47 @@ export async function fetchCatalogPage(
       code: err?.code || 'error',
     };
   }
+}
+
+/**
+ * Fetches full meta for one catalog item from its source addon. Used to extract
+ * IMDb/TMDB candidates from generic ids (`mal:`/`kitsu:`/`tvdb:`) that a catalog
+ * preview cannot be matched on. Bounded like catalog fetches; never throws.
+ */
+export async function fetchAddonMeta(addon, type, id, { signal, fetchImpl, timeoutMs = STREMIO_CATALOG_TIMEOUT_MS, maxBytes, retryDelaysMs } = {}) {
+  if (!addon || typeof addon !== 'object' || !addon.base || !id) {
+    return { ok: false, error: 'Meta is missing an addon or id.', code: 'bad_meta' };
+  }
+  if (type !== 'movie' && type !== 'series') {
+    return { ok: false, error: 'Meta needs movie or series.', code: 'bad_meta' };
+  }
+  try {
+    const payload = await fetchAddonJson(metaUrl(addon.base, type, id), {
+      signal,
+      timeoutMs,
+      maxBytes: maxBytes ?? STREMIO_CATALOG_BODY_LIMIT,
+      fetchImpl,
+      retryDelaysMs,
+    });
+    const meta = payload && typeof payload === 'object' ? payload.meta : null;
+    if (!meta || typeof meta !== 'object') {
+      return { ok: false, error: 'Addon returned no meta for that id.', code: 'bad_payload' };
+    }
+    return { ok: true, item: catalogMeta(meta, type) };
+  } catch (err) {
+    return {
+      ok: false,
+      aborted: Boolean(err?.aborted || err?.code === 'aborted'),
+      error: err?.message || 'Meta request failed.',
+      code: err?.code || 'error',
+    };
+  }
+}
+
+/** Pickable genre options for a catalog (declared options only; never invented). */
+export function catalogGenreOptions(catalog) {
+  const options = Array.isArray(catalog?.genreOptions) ? catalog.genreOptions.filter(Boolean) : [];
+  return options.slice(0, CATALOG_EXTRA_MAX_OPTIONS);
 }
 
 /**
@@ -1383,7 +1672,11 @@ export function selectStremioCatalogs(addons) {
     if (!Array.isArray(addon.resources) || !addon.resources.includes('catalog')) continue;
     const catalogTypes = Array.isArray(addon.catalog?.types) ? addon.catalog.types : addon.types;
     for (const catalog of addon.catalogs) {
-      if (catalog.requiredExtra) continue;
+      // Skip catalogs that need extras Reelraid cannot supply (e.g. lastVideosIds).
+      // A genre-only requirement is NOT skipped here: home attaches the catalog's
+      // first declared genre (or the viewer's pick) so `year` rows still render.
+      if (catalog.unsupportedRequired) continue;
+      if (catalog.requiredExtra && !catalog.requiresGenre) continue;
       if (Array.isArray(catalogTypes) && !catalogTypes.includes(catalog.type)) continue;
       if (rows.length >= STREMIO_MAX_CATALOG_ROWS) return rows;
       const typeLabel = catalog.type === 'series' ? 'Series' : 'Movies';

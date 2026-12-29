@@ -1951,3 +1951,43 @@ test('proxy rejects mislabelled DASH bodies and oversized manifests', async () =
     globalThis.fetch = realFetch;
   }
 });
+
+test('subtitle-only tokens serve sanitized WebVTT, convert SRT, and reject media/path use', async () => {
+  const { srtToVtt, sanitizeVtt } = await import('../server/proxy.js');
+  assert.match(srtToVtt('1\n00:00:01,000 --> 00:00:02,500\n<b>Hello</b> & bye\n'), /WEBVTT\n\n00:00:01\.000 --> 00:00:02\.500\nHello & bye/);
+  assert.equal(srtToVtt('no cues here'), null);
+  assert.match(sanitizeVtt('<script>x</script>\n00:00:01.000 --> 00:00:02.000\nHi'), /^WEBVTT/);
+  assert.doesNotMatch(sanitizeVtt('<script>x</script>'), /<script>/);
+
+  const subToken = signProxyToken('https://93.184.216.34/en.vtt', {}, config.proxyTokenTtlMs, { crossHost: true, subtitleOnly: true });
+  const payload = verifyProxyToken(subToken);
+  assert.equal(payload.s, true);
+  assert.equal(payload.m, false);
+
+  // The path-proxy route rejects subtitle-only tokens outright.
+  const pathRes = await realFetch(`${baseUrl}/api/proxy/p/${subToken}/en.vtt`);
+  await pathRes.text();
+  assert.equal(pathRes.status, 403);
+
+  stubUpstream(async () => new Response('WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n<script>alert(1)</'+'script>Hi\n', {
+    status: 200,
+    headers: { 'Content-Type': 'text/vtt' },
+  }));
+  const ok = await realFetch(`${baseUrl}/api/proxy?t=${subToken}`);
+  const body = await ok.text();
+  assert.equal(ok.status, 200);
+  assert.match(ok.headers.get('content-type') || '', /text\/vtt/);
+  assert.doesNotMatch(body, /<script>/);
+  assert.match(body, /Hi/);
+
+  // An SRT upstream behind a subtitle-only token is converted to WebVTT.
+  const srtToken = signProxyToken('https://93.184.216.34/fr.srt', {}, config.proxyTokenTtlMs, { crossHost: true, subtitleOnly: true });
+  stubUpstream(async () => new Response('1\n00:00:03,000 --> 00:00:04,000\nBonjour\n', {
+    status: 200,
+    headers: { 'Content-Type': 'application/x-subrip' },
+  }));
+  const srtRes = await realFetch(`${baseUrl}/api/proxy?t=${srtToken}`);
+  const srtBody = await srtRes.text();
+  assert.equal(srtRes.status, 200);
+  assert.match(srtBody, /WEBVTT[\s\S]*Bonjour/);
+});

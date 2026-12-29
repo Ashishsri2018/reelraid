@@ -16,8 +16,10 @@ import {
   STREMIO_TIMEOUT_MIN,
   fetchManifest,
   STREMIO_MAX_ADDONS,
+  migrateStremioFavorite,
   normalizeManifestUrl,
   normalizeStremioTimeout,
+  refreshStoredAddon,
   stremioConfigureUrl,
   stremioProviderId,
 } from './stremio.js';
@@ -82,6 +84,7 @@ export function openSettingsModal() {
   let favorites = new Set(saved.favoriteProviders);
   let addons = saved.stremioAddons.map((a) => ({ ...a }));
   let pendingAdd = null;
+  let pendingAddonOps = new Set(); // urls with Refresh/Replace in flight (Settings-scoped)
   let providers = null;
   let closed = false;
   const providersAc = new AbortController();
@@ -223,6 +226,7 @@ export function openSettingsModal() {
       const pid = stremioProviderId(addon);
       const isFav = favorites.has(pid);
       const isEnabled = addon.enabled === true;
+      const opBusy = pendingAddonOps.has(addon.url);
       const starBtn = h(
         'button',
         {
@@ -263,6 +267,30 @@ export function openSettingsModal() {
         'aria-label': `${isEnabled ? 'Disable' : 'Enable'} ${addon.name}`,
         title: isEnabled ? 'Enabled — click to disable' : 'Disabled — click to enable',
       });
+      const refreshBtn = h(
+        'button',
+        {
+          class: 'btn btn-ghost btn-sm settings-addon-refresh',
+          type: 'button',
+          'aria-label': `Refresh manifest for ${addon.name}`,
+          title: 'Re-fetch this manifest (keeps Enabled + Favorite)',
+          disabled: opBusy,
+        },
+        opBusy ? 'Working…' : 'Refresh',
+      );
+      refreshBtn.addEventListener('click', () => refreshAddon(addon, addon.url));
+      const replaceBtn = h(
+        'button',
+        {
+          class: 'btn btn-ghost btn-sm settings-addon-replace',
+          type: 'button',
+          'aria-label': `Replace manifest URL for ${addon.name}`,
+          title: 'Use a different configured manifest URL (keeps Enabled + Favorite when possible)',
+          disabled: opBusy,
+        },
+        'Replace URL…',
+      );
+      replaceBtn.addEventListener('click', () => startReplace(addon));
       const removeBtn = h(
         'button',
         {
@@ -274,6 +302,7 @@ export function openSettingsModal() {
         icon('close', 16),
       );
       removeBtn.addEventListener('click', () => {
+        if (pendingAddonOps.has(addon.url)) return;
         addons = addons.filter((_, i) => i !== index);
         renderAddons();
       });
@@ -292,6 +321,7 @@ export function openSettingsModal() {
             configureLink,
           ),
           h('span', { class: 'settings-addon-meta' }, addonMeta(addon)),
+          h('span', { class: 'settings-addon-actions' }, refreshBtn, replaceBtn),
         ),
         enableBtn,
         removeBtn,
@@ -308,8 +338,111 @@ export function openSettingsModal() {
     addonHost.replaceChildren(...rows);
   }
 
+  async function refreshAddon(existing, url) {
+    if (closed || pendingAddonOps.has(existing.url)) return;
+    const key = existing.url;
+    const op = new AbortController();
+    pendingAddonOps.add(key);
+    renderAddons();
+    setAddonStatus(`Refreshing ${existing.name}…`, 'hint');
+    try {
+      const fresh = await fetchManifest(url, { signal: op.signal });
+      if (closed || op.signal.aborted) return;
+      const at = addons.findIndex((a) => a.url === key);
+      if (at < 0) return;
+      const { addon: merged, oldProviderId, newProviderId, providerChanged } = refreshStoredAddon(addons[at], fresh);
+      addons[at] = merged;
+      if (providerChanged) favorites = new Set(migrateStremioFavorite([...favorites], oldProviderId, newProviderId));
+      renderAddons();
+      setAddonStatus(
+        providerChanged
+          ? `Updated ${merged.name} — its URL/config changed, so its Favorite star moved to the new address.`
+          : `Refreshed ${merged.name}.`,
+        'ok',
+      );
+    } catch (err) {
+      if (closed || op.signal.aborted) return;
+      setAddonStatus(err?.message || `Could not refresh ${existing.name}.`, 'error');
+    } finally {
+      pendingAddonOps.delete(key);
+      if (!closed) renderAddons();
+    }
+  }
+
+  function startReplace(existing) {
+    if (closed || pendingAddonOps.has(existing.url)) return;
+    addonUrlInput.value = existing.url;
+    addonUrlInput.focus();
+    addonUrlInput.select?.();
+    setAddonStatus(
+      `Replacing ${existing.name}: paste the new configured manifest URL and press Replace.`,
+      'hint',
+    );
+    replaceTargetUrl = existing.url;
+    addBtn.textContent = 'Replace';
+    replaceBtnVisible = true;
+  }
+
+  let replaceTargetUrl = null;
+  let replaceBtnVisible = false;
+
+  async function replaceAddon(newUrlRaw) {
+    const targetUrl = replaceTargetUrl;
+    if (!targetUrl || closed) return false;
+    const normalized = normalizeManifestUrl(newUrlRaw);
+    if (!normalized) {
+      setAddonStatus('Enter a valid https:// addon manifest URL.', 'error');
+      return true;
+    }
+    if (addons.some((a) => a.url !== targetUrl && a.url === normalized)) {
+      setAddonStatus('That URL is already configured for another addon.', 'error');
+      return true;
+    }
+    if (pendingAddonOps.has(targetUrl)) return true;
+    const op = new AbortController();
+    pendingAddonOps.add(targetUrl);
+    renderAddons();
+    setAddonStatus('Checking the new manifest…', 'hint');
+    try {
+      const fresh = await fetchManifest(normalized, { signal: op.signal });
+      if (closed || op.signal.aborted) return true;
+      const at = addons.findIndex((a) => a.url === targetUrl);
+      if (at < 0) return true;
+      if (addons.some((a, i) => i !== at && a.url === fresh.url)) {
+        setAddonStatus('That URL is already configured for another addon.', 'error');
+        return true;
+      }
+      const { addon: merged, oldProviderId, newProviderId, providerChanged } = refreshStoredAddon(addons[at], fresh);
+      addons[at] = merged;
+      if (providerChanged) favorites = new Set(migrateStremioFavorite([...favorites], oldProviderId, newProviderId));
+      addonUrlInput.value = '';
+      replaceTargetUrl = null;
+      replaceBtnVisible = false;
+      addBtn.textContent = 'Add';
+      renderAddons();
+      setAddonStatus(
+        providerChanged
+          ? `Replaced with ${merged.name} — URL/config changed, Favorite moved to the new address.`
+          : `Replaced with ${merged.name}.`,
+        'ok',
+      );
+    } catch (err) {
+      if (!closed && !op.signal.aborted) {
+        setAddonStatus(err?.message || 'Could not load that manifest.', 'error');
+      }
+    } finally {
+      pendingAddonOps.delete(targetUrl);
+      if (!closed) renderAddons();
+    }
+    return true;
+  }
+
   async function addAddon() {
     if (closed) return;
+    if (replaceTargetUrl) {
+      await replaceAddon(addonUrlInput.value.trim());
+      return;
+    }
     const raw = addonUrlInput.value.trim();
     if (!raw) {
       setAddonStatus('Paste an addon manifest URL first.', 'error');
@@ -518,6 +651,9 @@ export function openSettingsModal() {
         pendingAdd.abort();
         pendingAdd = null;
       }
+      pendingAddonOps.clear();
+      replaceTargetUrl = null;
+      replaceBtnVisible = false;
     },
   });
 
@@ -534,6 +670,9 @@ export function openSettingsModal() {
       pendingAdd.abort();
       pendingAdd = null;
     }
+    pendingAddonOps.clear();
+    replaceTargetUrl = null;
+    replaceBtnVisible = false;
     addBtn.disabled = false;
     addBtn.textContent = 'Add';
     addonUrlInput.value = '';

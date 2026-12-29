@@ -998,10 +998,11 @@ const STREMIO_MISS_TTL_MS = 5 * 60 * 1000;
 const STREMIO_MISS_MAX = 512;
 const stremioMisses = new Map(); // `${type}:${kind}:${id}` -> expiresAt
 
-function stremioMissKeys(type, imdb, tmdbNum) {
+function stremioMissKeys(type, imdb, tmdbNum, tvdbNum = null) {
   const keys = [];
   if (imdb) keys.push(`${type}:imdb:${imdb}`);
   if (tmdbNum !== null) keys.push(`${type}:tmdb:${tmdbNum}`);
+  if (tvdbNum !== null) keys.push(`${type}:tvdb:${tvdbNum}`);
   return keys;
 }
 
@@ -1027,17 +1028,38 @@ function rememberStremioMiss(keys) {
   }
 }
 
+const STREMIO_GENERIC_UNSUPPORTED = new Set(['mal', 'kitsu']);
+
 /**
- * Maps a Stremio catalog item id (IMDb `tt...` or `tmdb:<id>`) to a local title slug,
- * importing from TMDB on a miss. Only imports metadata for the matching movie/series type.
+ * Maps a Stremio catalog item id (IMDb `tt...`, `tmdb:<id>`, or `tvdb:<id>`) to a
+ * local title slug, importing from TMDB on a miss. Only imports metadata for the
+ * matching movie/series type. `mal:`/`kitsu:` are rejected as unsupported (no
+ * TMDB external-source mapping exists for them; the client tries addon meta first).
  */
-export async function resolveStremioTitle({ type, imdbId = '', tmdbId = null } = {}) {
+export async function resolveStremioTitle({ type, imdbId = '', tmdbId = null, genericId = '' } = {}) {
   if (type !== 'movie' && type !== 'series') throw new ApiError(400, 'bad_request', 'Type must be movie or series.');
   const imdb = String(imdbId || '').trim().toLowerCase();
   const tmdbNum = tmdbId === null || tmdbId === undefined || tmdbId === '' ? null : toInt(tmdbId, null);
+  const generic = String(genericId || '').trim().toLowerCase();
+  const genericMatch = /^([a-z][a-z0-9-]*):(\d{1,12})$/.exec(generic);
+  const genericNs = genericMatch ? genericMatch[1] : '';
+  const tvdbNum = genericNs === 'tvdb' ? Number(genericMatch[2]) : null;
   if (imdb && !/^tt\d{5,12}$/.test(imdb)) throw new ApiError(400, 'bad_request', 'imdbId must look like tt1234567.');
   if (tmdbNum !== null && tmdbNum <= 0) throw new ApiError(400, 'bad_request', 'tmdbId must be a positive integer.');
-  if (!imdb && tmdbNum === null) throw new ApiError(400, 'bad_request', 'Provide imdbId or tmdbId.');
+  if (generic && !genericMatch) throw new ApiError(400, 'bad_request', 'genericId must look like tvdb:12345.');
+  if (genericMatch && STREMIO_GENERIC_UNSUPPORTED.has(genericNs)) {
+    throw new ApiError(400, 'unsupported_id', `Stremio ${genericNs}: ids cannot be matched to TMDB titles yet.`);
+  }
+  if (genericMatch && genericNs !== 'tvdb') {
+    throw new ApiError(400, 'unsupported_id', `Stremio ${genericNs}: ids are not supported.`);
+  }
+  if (tvdbNum !== null && (!Number.isInteger(tvdbNum) || tvdbNum <= 0)) {
+    throw new ApiError(400, 'bad_request', 'genericId must look like tvdb:12345.');
+  }
+  if (tvdbNum !== null && type !== 'series') {
+    throw new ApiError(400, 'bad_request', 'tvdb ids only resolve for series.');
+  }
+  if (!imdb && tmdbNum === null && tvdbNum === null) throw new ApiError(400, 'bad_request', 'Provide imdbId, tmdbId or tvdbId.');
 
   let row = null;
   if (tmdbNum !== null) {
@@ -1065,11 +1087,18 @@ export async function resolveStremioTitle({ type, imdbId = '', tmdbId = null } =
       if (row) return stremioTitlePayload(row);
     }
   }
+  if (tvdbNum !== null) {
+    const cached = getMeta(`stremio_tvdb:${type}:${tvdbNum}`)?.value;
+    if (cached) {
+      row = getTitleRow(cached);
+      if (row) return stremioTitlePayload(row);
+    }
+  }
 
   if (!tmdbConfigured()) {
     throw new ApiError(503, 'tmdb_unavailable', 'TMDB is not configured, so that Stremio title cannot be matched locally.');
   }
-  const missKeys = stremioMissKeys(type, imdb, tmdbNum);
+  const missKeys = stremioMissKeys(type, imdb, tmdbNum, tvdbNum);
   if (stremioMissed(missKeys)) {
     throw new ApiError(404, 'not_found', 'That Stremio title has no matching TMDB entry.');
   }
@@ -1079,6 +1108,13 @@ export async function resolveStremioTitle({ type, imdbId = '', tmdbId = null } =
     if (resolvedId === null && imdb) {
       const found = await tmdb.find(imdb);
       const results = type === 'series' ? found?.tv_results : found?.movie_results;
+      const hit = Array.isArray(results) ? results.find((r) => Number.isInteger(Number(r?.id)) && Number(r.id) > 0) : null;
+      if (!hit) throw new ApiError(404, 'not_found', 'That Stremio title has no matching TMDB entry.');
+      resolvedId = Number(hit.id);
+    } else if (resolvedId === null && tvdbNum !== null) {
+      if (type !== 'series') throw new ApiError(400, 'bad_request', 'tvdb ids only resolve for series.');
+      const found = await tmdb.findTvdb(tvdbNum);
+      const results = found?.tv_results;
       const hit = Array.isArray(results) ? results.find((r) => Number.isInteger(Number(r?.id)) && Number(r.id) > 0) : null;
       if (!hit) throw new ApiError(404, 'not_found', 'That Stremio title has no matching TMDB entry.');
       resolvedId = Number(hit.id);
@@ -1100,6 +1136,7 @@ export async function resolveStremioTitle({ type, imdbId = '', tmdbId = null } =
   }
   if (imdb) setMeta(`stremio_imdb:${type}:${imdb}`, row.slug);
   if (row.tmdb_id) setMeta(`stremio_tmdb:${type}:${row.tmdb_id}`, row.slug);
+  if (tvdbNum !== null) setMeta(`stremio_tvdb:${type}:${tvdbNum}`, row.slug);
   return stremioTitlePayload(row);
 }
 

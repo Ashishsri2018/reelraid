@@ -85,13 +85,14 @@ api.post('/stremio/resolve', rateLimit(60, 'stremio-resolve'), async (req, res) 
   }
   const imdbId = typeof body.imdbId === 'string' ? body.imdbId.trim() : '';
   const tmdbId = body.tmdbId;
+  const genericId = typeof body.genericId === 'string' ? body.genericId.trim().slice(0, 40) : '';
   if (tmdbId !== undefined && tmdbId !== null && tmdbId !== '' && toInt(tmdbId, null) === null) {
     throw new ApiError(400, 'bad_request', 'tmdbId must be a positive integer.');
   }
-  if (!imdbId && (tmdbId === undefined || tmdbId === null || tmdbId === '')) {
-    throw new ApiError(400, 'bad_request', 'Provide imdbId or tmdbId.');
+  if (!imdbId && !genericId && (tmdbId === undefined || tmdbId === null || tmdbId === '')) {
+    throw new ApiError(400, 'bad_request', 'Provide imdbId, tmdbId or genericId.');
   }
-  res.json(await catalog.resolveStremioTitle({ type, imdbId, tmdbId }));
+  res.json(await catalog.resolveStremioTitle({ type, imdbId, tmdbId, genericId }));
 });
 
 // Prepares browser-fetched Stremio stream links: signs direct media into /api/proxy tokens and

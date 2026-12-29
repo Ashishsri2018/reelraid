@@ -989,7 +989,54 @@ function guessContentType(pathname) {
   if (ext === '.mpd') return 'application/dash+xml';
   if (ext === '.ts') return 'video/mp2t';
   if (ext === '.m4s') return 'video/iso.segment';
+  if (ext === '.vtt') return 'text/vtt';
+  if (ext === '.srt') return 'application/x-subrip';
   return 'application/octet-stream';
+}
+
+const SUBTITLE_ONLY_BODY_LIMIT = 2 * 1024 * 1024;
+
+/**
+ * Converts an SRT body to WebVTT. Only used for subtitle-only proxy tokens:
+ * the text is parsed into cues and re-emitted as plain escaped WebVTT, so no
+ * upstream markup/script can reach the browser as a <track>. Returns null
+ * when the body has no recognizable cues.
+ */
+export function srtToVtt(text) {
+  const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
+  const cues = [];
+  const timeLineRe = /^\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})/;
+  const fmt = (h, m, s, ms) =>
+    `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(ms).padEnd(3, '0')}`;
+  let i = 0;
+  while (i < lines.length) {
+    const m = timeLineRe.exec(lines[i]);
+    if (!m) {
+      i += 1;
+      continue;
+    }
+    const start = fmt(m[1], m[2], m[3], m[4]);
+    const end = fmt(m[5], m[6], m[7], m[8]);
+    i += 1;
+    const body = [];
+    while (i < lines.length && lines[i].trim() !== '' && !timeLineRe.test(lines[i])) {
+      body.push(lines[i].replace(/<[^>]*>/g, ''));
+      i += 1;
+    }
+    if (body.length) cues.push(`${start} --> ${end}\n${body.join('\n')}`);
+  }
+  if (!cues.length) return null;
+  return `WEBVTT\n\n${cues.join('\n\n')}\n`;
+}
+
+/** Sanitizes a WebVTT body for subtitle-only delivery (strips tags, forces the header). */
+export function sanitizeVtt(text) {
+  const cleaned = String(text || '')
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => (/^WEBVTT/i.test(line) ? line : line.replace(/<[^>]*>/g, '')))
+    .join('\n');
+  return cleaned.trimStart().toUpperCase().startsWith('WEBVTT') ? cleaned : `WEBVTT\n\n${cleaned}`;
 }
 
 function looksLikeManifest(upstream, finalUrl) {
@@ -1228,9 +1275,9 @@ export async function proxyHandler(req, res) {
   let payload = null;
   if (pathToken) {
     const verified = verifyProxyToken(pathToken);
-    // Manifest-only tokens can only fetch/rewrite the manifest itself; DASH
-    // path-proxy requests would proxy media segments, so reject them outright.
-    if (!verified || verified.m === true) {
+    // Manifest-only and subtitle-only tokens can never serve the DASH path proxy:
+    // they would proxy media segments, so reject them outright.
+    if (!verified || verified.m === true || verified.s === true) {
       return res.status(403).json({ error: { code: 'bad_token', message: 'Stream link is invalid or expired. Reload the page.' } });
     }
     const rawUrl = String(req.originalUrl || req.url || '');
@@ -1259,7 +1306,8 @@ export async function proxyHandler(req, res) {
   }
 
   const manifestOnly = payload.m === true;
-  const asAttachment = !manifestOnly && req.query.dl === '1';
+  const subtitleOnly = payload.s === true;
+  const asAttachment = !manifestOnly && !subtitleOnly && req.query.dl === '1';
   const clientAbort = new AbortController();
   let finished = false;
   res.on('close', () => {
@@ -1274,13 +1322,13 @@ export async function proxyHandler(req, res) {
 
   // Repeat HLS segment / small file request: answer from the bounded byte cache.
   // Downloads and manifest-only tokens skip the cache (manifest-only proxies no media bytes).
-  if (!manifestOnly && !asAttachment && !requestRange && (req.method === 'GET' || req.method === 'HEAD')) {
+  if (!manifestOnly && !subtitleOnly && !asAttachment && !requestRange && (req.method === 'GET' || req.method === 'HEAD')) {
     const cached = lookupSegment(cacheKey);
     if (cached) return sendCachedSegment(req, res, cached);
   }
 
   // MP4 tail probe (e.g. moov atom at end of a non-faststart file): serve from the prefetched tail.
-  const rangeStart = manifestOnly || asAttachment ? null : openRangeStart(requestRange);
+  const rangeStart = manifestOnly || subtitleOnly || asAttachment ? null : openRangeStart(requestRange);
   if (!manifestOnly && rangeStart !== null) {
     const tail = lookupTail(cacheKey, rangeStart);
     if (tail) {
@@ -1302,8 +1350,8 @@ export async function proxyHandler(req, res) {
   let keepAbortListener = false;
   try {
     fetched = await fetchUpstream(payload.u, {
-      method: manifestOnly ? 'GET' : req.method,
-      range: manifestOnly ? undefined : requestRange,
+      method: manifestOnly || subtitleOnly ? 'GET' : req.method,
+      range: manifestOnly || subtitleOnly ? undefined : requestRange,
       providerHeaders: payload.h,
       clientSignal: clientAbort.signal,
     });
@@ -1410,6 +1458,36 @@ export async function proxyHandler(req, res) {
       return res.send(rewritten);
     }
 
+    // --- Subtitle-only proxy: fetch one small text body, sanitize/convert, never stream media ---
+    if (subtitleOnly) {
+      const len = Number(upstream.headers.get('content-length') || 0);
+      if (len > SUBTITLE_ONLY_BODY_LIMIT) {
+        upstream.body?.cancel().catch(() => {});
+        return res.status(502).json({ error: { code: 'too_large', message: 'Subtitle file is unreasonably large.' } });
+      }
+      let buf;
+      try {
+        buf = await readBodyCapped(upstream, SUBTITLE_ONLY_BODY_LIMIT, manifestBodyOptions);
+      } catch (err) {
+        return manifestBodyError(res, err, 'subtitle', clientAbort.signal.aborted);
+      }
+      const path = new URL(finalUrl).pathname.toLowerCase();
+      const ct = String(upstream.headers.get('content-type') || '').toLowerCase();
+      const isSrt = path.endsWith('.srt') || ct.includes('x-subrip');
+      const text = buf.toString('utf8');
+      const body = isSrt ? srtToVtt(text) : sanitizeVtt(text);
+      if (!body) {
+        return res.status(502).json({ error: { code: 'not_subtitles', message: 'Upstream did not return readable subtitles.' } });
+      }
+      res.status(200);
+      res.set({
+        'Content-Type': 'text/vtt; charset=utf-8',
+        'Cache-Control': 'private, max-age=3600',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      return res.send(body);
+    }
+
     // --- DASH manifest: validate shape, rewrite every ref to a signed proxy URL ---
     if (looksLikeDash(upstream, finalUrl)) {
       const ct = String(upstream.headers.get('content-type') || '').toLowerCase();
@@ -1502,7 +1580,7 @@ export async function proxyHandler(req, res) {
     // Warm the last-window cache for progressive video so the browser's tail seek is instant.
     const isSegmentType = contentType === 'video/mp2t' || contentType === 'video/iso.segment';
     const contentSpan = parseContentRange(contentRange);
-    if (!asAttachment && req.method === 'GET' && contentType.startsWith('video/') && !isSegmentType) {
+    if (!subtitleOnly && !asAttachment && req.method === 'GET' && contentType.startsWith('video/') && !isSegmentType) {
       const total = contentSpan ? contentSpan.total : Number(contentLength);
       if (Number.isFinite(total) && (rangeStart === null || rangeStart === 0)) {
         scheduleTailPrefetch(cacheKey, finalUrl, payload.h, total, contentType);
@@ -1512,6 +1590,7 @@ export async function proxyHandler(req, res) {
     // Cache complete small 200 bodies (HLS segments, keys, init parts, small files) while relaying.
     const declaredLength = Number(contentLength);
     const cacheable =
+      !subtitleOnly &&
       !asAttachment &&
       cacheBudgetBytes() > 0 &&
       req.method === 'GET' &&

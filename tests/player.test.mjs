@@ -13,6 +13,7 @@ import {
   isSafeMediaUrl,
   loadDashLibrary,
   loadHlsLibrary,
+  externalSubtitleTracks,
   manifestPlaybackUrl,
   mediaErrorMessage,
   needsDirectConsent,
@@ -976,4 +977,36 @@ test('loadDashLibrary rejects a global missing MediaPlayer and cleans up', async
   invalid.win.dashjs = readyDash;
   invalid.scripts[1].fire('load');
   assert.equal(await retry, readyDash);
+});
+
+test('externalSubtitleTracks accepts only signed WebVTT sidecars on direct sources', () => {
+  const src = {
+    id: 's:1',
+    mode: 'direct',
+    kind: 'mp4',
+    subtitles: [
+      { url: '/api/proxy?t=subtok.sig', lang: 'en', label: 'English', format: 'vtt' },
+      { url: '/api/proxy?t=subtok2.sig', lang: 'fr', format: 'vtt' },
+      { url: 'https://subs.example/de.vtt', lang: 'de', format: 'vtt' },
+      { url: '/api/proxy?t=subtok3.sig', lang: 'es', format: 'srt' },
+      { url: '/api/proxy?t=subtok4.sig', lang: 'it', format: 'hls' },
+      'junk',
+      { url: 42 },
+    ],
+  };
+  assert.deepEqual(externalSubtitleTracks(src).map((t) => t.lang), ['en', 'fr']);
+  assert.equal(externalSubtitleTracks({ ...src, mode: 'embed' }).length, 0);
+  assert.equal(externalSubtitleTracks(null).length, 0);
+  assert.equal(externalSubtitleTracks({ mode: 'direct' }).length, 0);
+  assert.equal(externalSubtitleTracks({ mode: 'direct', subtitles: 'nope' }).length, 0);
+});
+
+test('player merges external subtitles and attaches them as native tracks', () => {
+  const src = fs.readFileSync(new URL('../public/js/player.js', import.meta.url), 'utf8');
+  assert.match(src, /function mergedSubtitleTracks\(\)/);
+  assert.match(src, /externalSubtitleTracks\(currentSource\)/);
+  assert.match(src, /function showExternalSubtitle\(externalIndex\)/);
+  assert.match(src, /document\.createElement\('track'\)/);
+  assert.match(src, /function disableExternalSubtitles\(\)/);
+  assert.match(src, /attachPreferredExternalSubtitle/);
 });
