@@ -169,8 +169,21 @@ export function fmtTime(seconds) {
 
 export function fmtDate(dateStr) {
   if (!dateStr) return '';
-  const d = new Date(dateStr);
-  if (Number.isNaN(d.getTime())) return '';
+  const raw = String(dateStr);
+  const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
+  let d;
+  if (dateOnly) {
+    // Parse strict YYYY-MM-DD as a local calendar date: new Date('YYYY-MM-DD')
+    // is UTC midnight and can shift a day in negative UTC offsets.
+    const year = Number(dateOnly[1]);
+    const month = Number(dateOnly[2]);
+    const day = Number(dateOnly[3]);
+    d = new Date(year, month - 1, day);
+    if (d.getFullYear() !== year || d.getMonth() !== month - 1 || d.getDate() !== day) return '';
+  } else {
+    d = new Date(raw);
+    if (Number.isNaN(d.getTime())) return '';
+  }
   return d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
 }
 
@@ -230,7 +243,7 @@ export function resumeTarget(item) {
     return null;
   }
   if (item.type === 'series') {
-    return { season: p.season || 1, episode: p.episode || 1, position: p.position, percent: p.percent };
+    return { season: p.season ?? 1, episode: p.episode ?? 1, position: p.position, percent: p.percent };
   }
   return { season: null, episode: null, position: p.position, percent: p.percent };
 }
@@ -240,10 +253,14 @@ export function watchTargetFor(detail) {
   if (detail.type === 'series') {
     const r = resumeTarget(detail);
     if (r) return { season: r.season, episode: r.episode, label: r.next ? `Next up · ${epCode(r.season, r.episode)}` : `Resume · ${epCode(r.season, r.episode)}` };
-    const first = detail.seasons?.find((s) => s.episodeCount > 0) || detail.seasons?.[0];
+    const seasons = detail.seasons || [];
+    const first =
+      seasons.find((s) => s.episodeCount > 0 && s.season > 0) ||
+      seasons.find((s) => s.episodeCount > 0) ||
+      seasons[0];
     const season = first ? first.season : 1;
     const firstEp = detail.episodes?.length ? detail.episodes[0].episode : 1;
-    return { season, episode: firstEp, label: 'Watch S1 E1' };
+    return { season, episode: firstEp, label: `Watch ${epCode(season, firstEp)}` };
   }
   const r = resumeTarget(detail);
   if (r) return { season: null, episode: null, label: 'Resume' };
@@ -254,7 +271,7 @@ export function progressLabel(item) {
   const p = item.progress;
   if (!p) return '';
   if (item.type === 'series') {
-    const code = epCode(p.season || 1, p.episode || 1);
+    const code = epCode(p.season ?? 1, p.episode ?? 1);
     return p.episodeName ? `${code} · ${p.episodeName}` : code;
   }
   const left = p.duration > 0 ? Math.max(0, Math.round((p.duration - p.position) / 60)) : 0;
@@ -305,10 +322,15 @@ export function openModal({ title, body, footer, wide = false, onClose }) {
   let closing = false;
   let api = null;
   const onKey = (e) => {
-    if (e.key === 'Escape') {
-      e.stopPropagation();
-      api.close();
-    }
+    if (e.key !== 'Escape') return;
+    // Only the topmost open modal reacts to Escape; stop immediate propagation
+    // so stacked modals close one at a time (top-down).
+    let top = null;
+    for (const open of openModals) top = open;
+    if (top !== api) return;
+    e.stopPropagation();
+    if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+    api.close();
   };
   const close = () => {
     if (closing) return; // double-close within the fade window must not re-fire onClose (L25)

@@ -127,8 +127,26 @@ function resolveStorage(storage) {
   }
 }
 
+// Failed storage writes still apply for this page visit (L34). Keep the latest
+// normalized prefs per storage object (and a slot when storage is unavailable)
+// so later readPrefs/savePrefs/loadPrefs calls see them instead of the stale or
+// missing stored copy. WeakMap keys avoid retaining arbitrary storage objects.
+const memoryPrefsByStorage = new WeakMap();
+let unavailableStoragePrefs = null;
+
+function storageKey(store) {
+  return store && (typeof store === 'object' || typeof store === 'function') ? store : null;
+}
+
 export function readPrefs(storage) {
   const store = resolveStorage(storage);
+  const key = storageKey(store);
+  if (key && memoryPrefsByStorage.has(key)) {
+    return normalizePrefs(memoryPrefsByStorage.get(key));
+  }
+  if (!key && unavailableStoragePrefs) {
+    return normalizePrefs(unavailableStoragePrefs);
+  }
   if (!store) return normalizePrefs(null);
   try {
     const raw = store.getItem(PREFS_KEY);
@@ -142,15 +160,19 @@ export function writePrefs(prefs, storage) {
   const normalized = normalizePrefs(prefs);
   let persisted = true;
   const store = resolveStorage(storage);
-  if (store) {
+  const key = storageKey(store);
+  if (key) {
     try {
       store.setItem(PREFS_KEY, JSON.stringify(normalized));
+      memoryPrefsByStorage.delete(key);
     } catch {
       /* storage blocked or full — settings still apply for this page load (L34) */
       persisted = false;
+      memoryPrefsByStorage.set(key, normalized);
     }
   } else {
     persisted = false;
+    unavailableStoragePrefs = normalized;
   }
   // Non-enumerable so deep-equal/JSON round-trips stay clean (L34).
   Object.defineProperty(normalized, '_persisted', { value: persisted, enumerable: false, writable: true, configurable: true });
@@ -206,9 +228,7 @@ export function sourceSubtitleLanguages(source) {
   return [];
 }
 
-/** Per-criterion match flags for a source against the active preferences. */
-export function scoreSource(source, prefs) {
-  const p = normalizePrefs(prefs);
+function scoreSourceNormalized(source, p) {
   const quality = normalizeQuality(source?.quality);
   const language = normalizeLanguage(source?.language);
   const subtitles = sourceSubtitleLanguages(source);
@@ -221,6 +241,11 @@ export function scoreSource(source, prefs) {
   };
 }
 
+/** Per-criterion match flags for a source against the active preferences. */
+export function scoreSource(source, prefs) {
+  return scoreSourceNormalized(source, normalizePrefs(prefs));
+}
+
 /**
  * Stable ranking: favorites first, then stream-language matches, resolution matches,
  * subtitle-language matches, then the server's original order. Never drops a source —
@@ -230,7 +255,7 @@ export function sortSources(sources, prefs) {
   const p = normalizePrefs(prefs);
   const list = Array.isArray(sources) ? sources : [];
   return list
-    .map((source, index) => ({ source, index, score: scoreSource(source, p) }))
+    .map((source, index) => ({ source, index, score: scoreSourceNormalized(source, p) }))
     .sort((a, b) => {
       if (a.score.favorite !== b.score.favorite) return b.score.favorite - a.score.favorite;
       if (a.score.language !== b.score.language) return b.score.language - a.score.language;

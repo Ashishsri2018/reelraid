@@ -34,12 +34,17 @@ function loadSettingsModule() {
   }
   return settingsModulePromise;
 }
+let settingsOpening = false;
 async function openSettingsLazy() {
+  if (settingsOpening) return;
+  settingsOpening = true;
   try {
     const mod = await loadSettingsModule();
     mod.openSettingsModal();
   } catch (err) {
     console.error('[settings] failed to load', err);
+  } finally {
+    settingsOpening = false;
   }
 }
 let adminViewImpl = null;
@@ -400,8 +405,10 @@ async function boot() {
   const stremioHomeActive =
     selectStremioCatalogs(activeStremioAddons(prefs.stremioAddons, prefs.stremioEnabled)).length > 0;
   // Active Stremio catalogs replace the default home; keep TMDB/list home traffic
-  // off the boot path and let homeView fetch it lazily only for fallback.
-  if ((initialPath === '/' || initialPath === '/index.html') && !stremioHomeActive) {
+  // off the boot path and let homeView fetch it lazily only for fallback. A hidden
+  // boot tab also skips the prefetch; homeView loads on visibility return.
+  const bootVisible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
+  if ((initialPath === '/' || initialPath === '/index.html') && !stremioHomeActive && bootVisible) {
     const ac = new AbortController();
     const home = api.home(ac.signal);
     const list = api.list(ac.signal).catch((err) => {

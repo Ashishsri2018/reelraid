@@ -28,15 +28,69 @@ export function setAdminToken(token) {
 
 const REQUEST_TIMEOUT_MS = 30_000;
 
-function withTimeoutSignal(signal, timeoutMs = REQUEST_TIMEOUT_MS) {
-  if (typeof AbortSignal === 'undefined' || typeof AbortSignal.timeout !== 'function') return signal;
-  const timed = AbortSignal.timeout(timeoutMs);
-  if (!signal) return timed;
-  // AbortSignal.any is widely available; fall back to manual chaining otherwise.
-  if (typeof AbortSignal.any === 'function') {
-    try { return AbortSignal.any([signal, timed]); } catch { return signal; }
+function makeAbortError(cause) {
+  if (cause && typeof cause === 'object' && cause.name === 'AbortError') return cause;
+  if (typeof DOMException === 'function') {
+    return new DOMException('The operation was aborted.', 'AbortError');
   }
-  return signal;
+  const err = new Error('The operation was aborted.');
+  err.name = 'AbortError';
+  return err;
+}
+
+/**
+ * Explicit timeout + caller-abort chaining. Using our own controller (not
+ * AbortSignal.timeout/any) keeps timer and listener cleanup deterministic and
+ * works in browsers without AbortSignal.any; `timedOut()` distinguishes a
+ * timeout from an intentional caller abort after fetch/body failures.
+ */
+export function withTimeoutSignal(signal, timeoutMs = REQUEST_TIMEOUT_MS) {
+  const controller = new AbortController();
+  let timer = null;
+  let timedOut = false;
+  let onCallerAbort = null;
+
+  const cleanup = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (signal && onCallerAbort) {
+      signal.removeEventListener('abort', onCallerAbort);
+      onCallerAbort = null;
+    }
+  };
+
+  if (signal) {
+    if (signal.aborted) {
+      controller.abort(signal.reason);
+    } else {
+      onCallerAbort = () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (!controller.signal.aborted) controller.abort(signal.reason);
+      };
+      signal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+  }
+  if (!controller.signal.aborted && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    timer = setTimeout(() => {
+      timer = null;
+      timedOut = true;
+      if (!controller.signal.aborted) controller.abort();
+    }, timeoutMs);
+  }
+  return { signal: controller.signal, timedOut: () => timedOut, cleanup };
+}
+
+function transportFailure(err, callerSignal, timeout) {
+  if (callerSignal?.aborted) return makeAbortError(err);
+  if (timeout.timedOut()) {
+    return new ApiError('Request timed out — the server did not answer.', 0, 'timeout');
+  }
+  return new ApiError('Network error — the server did not answer.', 0, 'network');
 }
 
 async function request(path, { method = 'GET', body, admin = false, signal, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
@@ -46,32 +100,46 @@ async function request(path, { method = 'GET', body, admin = false, signal, time
     const token = getAdminToken();
     if (token) headers.Authorization = `Bearer ${token}`;
   }
-  let res;
+  const timeout = withTimeoutSignal(signal, timeoutMs);
   try {
-    res = await fetch(path, {
-      method,
-      headers,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-      credentials: 'same-origin',
-      signal: withTimeoutSignal(signal, timeoutMs),
-    });
-  } catch (err) {
-    if (err?.name === 'AbortError') throw err;
-    throw new ApiError('Network error — the server did not answer.', 0, 'network');
-  }
-  const text = await res.text();
-  let data = null;
-  if (text) {
+    let res;
     try {
-      data = JSON.parse(text);
-    } catch {
-      data = null;
+      res = await fetch(path, {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        credentials: 'same-origin',
+        signal: timeout.signal,
+      });
+    } catch (err) {
+      throw transportFailure(err, signal, timeout);
     }
+    let text;
+    try {
+      text = await res.text();
+    } catch (err) {
+      throw transportFailure(err, signal, timeout);
+    }
+    let data = null;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        // Non-JSON bodies (proxy error pages, truncation) surface as null data + HTTP status.
+        data = null;
+      }
+    }
+    if (!res.ok) {
+      throw new ApiError(
+        data?.error?.message || `Request failed (${res.status}).`,
+        res.status,
+        data?.error?.code || 'error',
+      );
+    }
+    return data;
+  } finally {
+    timeout.cleanup();
   }
-  if (!res.ok) {
-    throw new ApiError(data?.error?.message || `Request failed (${res.status}).`, res.status, data?.error?.code || 'error');
-  }
-  return data;
 }
 
 function qs(params) {
@@ -104,18 +172,34 @@ export const api = {
   report: (payload) => request('/api/reports', { method: 'POST', body: payload }),
 
   admin: {
-    auth: (token) => request('/api/admin/auth', { method: 'POST', body: { token } }),
-    overview: () => request('/api/admin/overview', { admin: true }),
-    providers: () => request('/api/admin/providers', { admin: true }),
-    saveProvider: (payload) => request('/api/admin/providers', { method: 'POST', body: payload, admin: true }),
-    deleteProvider: (id) => request(`/api/admin/providers/${encodeURIComponent(id)}`, { method: 'DELETE', admin: true }),
-    testProvider: (payload) => request('/api/admin/providers/test', { method: 'POST', body: payload, admin: true }),
-    testProviderById: (id) => request(`/api/admin/providers/${encodeURIComponent(id)}/test`, { method: 'POST', body: {}, admin: true }),
-    reports: () => request('/api/admin/reports', { admin: true }),
-    resolveReport: (id) => request(`/api/admin/reports/${encodeURIComponent(id)}/resolve`, { method: 'POST', body: {}, admin: true }),
-    sync: () => request('/api/admin/sync', { method: 'POST', body: {}, admin: true }),
-    tmdbSearch: (q) => request(`/api/admin/tmdb/search${qs({ q })}`, { admin: true }),
-    importTitle: (payload) => request('/api/admin/import', { method: 'POST', body: payload, admin: true }),
+    auth: (token, signal) => request('/api/admin/auth', { method: 'POST', body: { token }, signal }),
+    overview: (signal) => request('/api/admin/overview', { admin: true, signal }),
+    providers: (signal) => request('/api/admin/providers', { admin: true, signal }),
+    saveProvider: (payload, signal) =>
+      request('/api/admin/providers', { method: 'POST', body: payload, admin: true, signal }),
+    deleteProvider: (id, signal) =>
+      request(`/api/admin/providers/${encodeURIComponent(id)}`, { method: 'DELETE', admin: true, signal }),
+    testProvider: (payload, signal) =>
+      request('/api/admin/providers/test', { method: 'POST', body: payload, admin: true, signal }),
+    testProviderById: (id, signal) =>
+      request(`/api/admin/providers/${encodeURIComponent(id)}/test`, {
+        method: 'POST',
+        body: {},
+        admin: true,
+        signal,
+      }),
+    reports: (signal) => request('/api/admin/reports', { admin: true, signal }),
+    resolveReport: (id, signal) =>
+      request(`/api/admin/reports/${encodeURIComponent(id)}/resolve`, {
+        method: 'POST',
+        body: {},
+        admin: true,
+        signal,
+      }),
+    sync: (signal) => request('/api/admin/sync', { method: 'POST', body: {}, admin: true, signal }),
+    tmdbSearch: (q, signal) => request(`/api/admin/tmdb/search${qs({ q })}`, { admin: true, signal }),
+    importTitle: (payload, signal) =>
+      request('/api/admin/import', { method: 'POST', body: payload, admin: true, signal }),
   },
 };
 

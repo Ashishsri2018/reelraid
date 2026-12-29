@@ -65,6 +65,15 @@ function homeCacheSig(home, list) {
   return `${JSON.stringify(home)}\n${JSON.stringify(list)}`;
 }
 
+/** Applies a mutation to the cached `/api/list` snapshot and refreshes its signature. */
+function updateCachedListEntries(mutator) {
+  const cached = homeDataCache.peek();
+  if (!cached || !cached.value || typeof cached.value !== 'object') return;
+  const { home, list } = cached.value;
+  if (!list || typeof list !== 'object') return;
+  if (mutator(list)) homeDataCache.set({ home, list }, homeCacheSig(home, list));
+}
+
 /* Stremio catalogs are fetched with `cache: 'no-store'`, so a fresh browser
  * cache never helps. Keep the last successful page per addon/catalog in SPA
  * memory: return to home paints cached rows and only stale rows revalidate. */
@@ -78,11 +87,12 @@ function stremioCatalogKey(row) {
   return `${row.addon.base}\n${row.catalog.type}\n${row.catalog.id}`;
 }
 
-async function mapLimit(items, limit, worker) {
+export async function mapLimit(items, limit, worker, signal = null) {
   const results = new Array(items.length);
+  if (signal?.aborted) return results;
   let next = 0;
   const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (next < items.length) {
+    while (!signal?.aborted && next < items.length) {
       const index = next++;
       results[index] = await worker(items[index], index);
     }
@@ -104,11 +114,31 @@ function watchSourceStoreKey(detail, isSeries, season, episode) {
 
 let reloadNavigationConsumed = false;
 
+function currentDocumentPath() {
+  try {
+    if (typeof location === 'undefined' || !location?.pathname) return '';
+    let path = location.pathname;
+    try {
+      path = decodeURIComponent(path);
+    } catch {
+      /* malformed escapes — match raw */
+    }
+    return path.replace(/\/+$/, '') || '/';
+  } catch {
+    return '';
+  }
+}
+
+const initialPagePath = currentDocumentPath();
+
 function isReloadNavigation() {
   // The document navigation entry stays 'reload' for the tab's lifetime (M5):
-  // consume it on first use so later SPA navigations in the same tab don't restore.
+  // consume it on the first watch view so later SPA navigations in the same tab
+  // don't restore stale session state, and only restore if the document actually
+  // loaded on a watch route (reloading / then navigating to /watch must not).
   if (reloadNavigationConsumed) return false;
   reloadNavigationConsumed = true;
+  if (!/^\/watch\/[^/]+$/.test(initialPagePath)) return false;
   try {
     const entries = performance.getEntriesByType?.('navigation');
     if (entries && entries.length) return entries[0].type === 'reload';
@@ -291,7 +321,7 @@ function buildBillboard(slides) {
   let hovered = false;
   let focused = false;
   let onScreen = true;
-  let pageVisible = true;
+  let pageVisible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
   const reduced = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
 
   slides.forEach((item, i) => {
@@ -304,6 +334,8 @@ function buildBillboard(slides) {
     }
     if (item.rating) metaParts.push(`★ ${fmtRating(item.rating)}`);
 
+    const imageSrc = item.backdrop || item.poster;
+    const loadInitial = i === 0 && pageVisible;
     const slide = h(
       'div',
       {
@@ -314,13 +346,14 @@ function buildBillboard(slides) {
       },
       h('img', {
         class: 'bb-img',
-        // Slides 2+ are hidden until rotated to: deferring their download
-        // saves several w1280 fetches on every home load (mobile data/battery).
-        'data-src': item.backdrop || item.poster,
+        // Slides 2+ are hidden until rotated to, and a hidden tab loads no
+        // image at all until it becomes visible: saves w1280 fetches on home
+        // load (mobile data/battery).
+        'data-src': imageSrc,
         alt: '',
         decoding: 'async',
-        loading: i === 0 ? 'eager' : 'lazy',
-        ...(i === 0 ? { src: item.backdrop || item.poster, fetchpriority: 'high' } : {}),
+        loading: loadInitial ? 'eager' : 'lazy',
+        ...(loadInitial ? { src: imageSrc, fetchpriority: 'high' } : {}),
       }),
       h('div', { class: 'bb-shade' }),
       h(
@@ -381,6 +414,15 @@ function buildBillboard(slides) {
   });
   root.appendChild(dots);
 
+  function loadSlideImage(slideEl) {
+    if (!pageVisible) return;
+    const img = slideEl.querySelector('img[data-src]');
+    if (!img) return;
+    img.src = img.getAttribute('data-src');
+    img.removeAttribute('data-src');
+    img.loading = 'eager';
+  }
+
   function show(next, manual = false) {
     if (!slides.length) return;
     index = ((next % slides.length) + slides.length) % slides.length;
@@ -390,15 +432,8 @@ function buildBillboard(slides) {
       if (active) s.removeAttribute('inert');
       else s.setAttribute('inert', '');
       s.setAttribute('aria-hidden', active ? 'false' : 'true');
-      // Only download a deferred slide when it becomes active.
-      if (active) {
-        const img = s.querySelector('img[data-src]');
-        if (img) {
-          img.src = img.getAttribute('data-src');
-          img.removeAttribute('data-src');
-          img.loading = 'eager';
-        }
-      }
+      // Only download a deferred slide when it becomes active and the tab is visible.
+      if (active) loadSlideImage(s);
     });
     dotBtns.forEach((d, i) => {
       d.classList.toggle('is-active', i === index);
@@ -453,6 +488,7 @@ function buildBillboard(slides) {
   }
   const onVisibility = () => {
     pageVisible = document.visibilityState !== 'hidden';
+    if (pageVisible) loadSlideImage(slideEls[index]);
     restart();
   };
   document.addEventListener('visibilitychange', onVisibility);
@@ -487,10 +523,31 @@ export function homeView(el, ctx) {
   let stremioRowsActive = false;
   let billboardCleanup = null;
   let stremioReloadAc = null;
+  let stremioFetchAc = null;
   let stremioHomePrefsHandler = null;
   let stremioSig = '';
   let currentHomeSig = '';
+  let pageVisible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
+  let deferredDefaultHome = false;
+  let deferredStremioRows = false;
   ctx.setSearchInput('');
+
+  function onHomeVisibility() {
+    if (disposed) return;
+    const nowVisible = document.visibilityState !== 'hidden';
+    if (nowVisible === pageVisible) return;
+    pageVisible = nowVisible;
+    if (!pageVisible) {
+      // Stop queued home catalog fetches while hidden; they restart on return.
+      if (stremioFetchAc && !stremioFetchAc.signal.aborted) {
+        deferredStremioRows = true;
+        stremioFetchAc.abort();
+      }
+      return;
+    }
+    if (deferredStremioRows) renderStremioHomeRows();
+    else if (deferredDefaultHome) loadDefaultHome();
+  }
 
   function syncStremioHomeVisibility() {
     if (!defaultHomeHost || !stremioPage || !stremioNote) return;
@@ -569,6 +626,7 @@ export function homeView(el, ctx) {
       if (nextSig !== stremioSig) renderStremioHomeRows();
     };
     window.addEventListener('rr:prefs-changed', stremioHomePrefsHandler);
+    document.addEventListener('visibilitychange', onHomeVisibility);
   }
 
   function paintDefaultHome(home, list) {
@@ -610,21 +668,30 @@ export function homeView(el, ctx) {
             progress: { percent: item.progress?.percent ?? 0 },
             note: progressLabel(item),
             removeLabel: 'Remove progress for',
-            onRemove: async (it) => {
-              try {
-                await api.removeProgress(it.id);
-                continueNodes.get(it.id)?.remove();
-                continueNodes.delete(it.id);
-                toast(`Removed “${it.title}” from Continue Watching.`, 'ok');
-                if (section.querySelector('.row-track')?.children.length === 0) section.remove();
-                if (Array.isArray(list.continue)) {
-                  list.continue = list.continue.filter((entry) => entry.id !== it.id);
-                  homeDataCache.set({ home, list }, homeCacheSig(home, list));
+            onRemove: (() => {
+              let removing = false;
+              return async (it) => {
+                if (removing) return;
+                removing = true;
+                try {
+                  await api.removeProgress(it.id);
+                  continueNodes.get(it.id)?.remove();
+                  continueNodes.delete(it.id);
+                  toast(`Removed “${it.title}” from Continue Watching.`, 'ok');
+                  if (section.querySelector('.row-track')?.children.length === 0) section.remove();
+                  updateCachedListEntries((cachedList) => {
+                    if (!Array.isArray(cachedList.continue)) return false;
+                    const before = cachedList.continue.length;
+                    cachedList.continue = cachedList.continue.filter((entry) => entry.id !== it.id);
+                    return cachedList.continue.length !== before;
+                  });
+                } catch (err) {
+                  toast(err.message || 'Could not remove progress.', 'error');
+                } finally {
+                  removing = false;
                 }
-              } catch (err) {
-                toast(err.message || 'Could not remove progress.', 'error');
-              }
-            },
+              };
+            })(),
           });
           continueNodes.set(item.id, node);
           return node;
@@ -687,6 +754,11 @@ export function homeView(el, ctx) {
       paintDefaultHomeLoading();
     }
 
+    if (!pageVisible) {
+      deferredDefaultHome = true;
+      return Promise.resolve();
+    }
+    deferredDefaultHome = false;
     const usePrefetch = Boolean(prefetch && !prefetchUsed);
     if (usePrefetch) prefetchUsed = true;
     defaultHomePromise = (async () => {
@@ -731,6 +803,7 @@ export function homeView(el, ctx) {
     if (stremioReloadAc) stremioReloadAc.abort();
     const reloadAc = new AbortController();
     stremioReloadAc = reloadAc;
+    deferredStremioRows = false;
     const prefs = loadPrefs();
     stremioSig = stremioHomeSig(prefs);
     stremioHost.replaceChildren();
@@ -751,6 +824,7 @@ export function homeView(el, ctx) {
     // Active catalog addons replace the home page only while they have rows to show;
     // otherwise the default TMDB home stays visible underneath as the fallback.
     stremioRowsActive = true;
+    deferredDefaultHome = false;
     syncStremioHomeVisibility();
     const signal = anySignal([ac.signal, reloadAc.signal]);
     const now = Date.now();
@@ -815,30 +889,41 @@ export function homeView(el, ctx) {
       setStremioNote('');
     }
 
+    if (!pageVisible) {
+      deferredStremioRows = true;
+      return;
+    }
+    stremioFetchAc = reloadAc;
     (async () => {
-      const results = await mapLimit(
-        fetchRows,
-        STREMIO_CATALOG_FETCH_CONCURRENCY,
-        async (row) => ({
-          row,
-          key: stremioCatalogKey(row),
-          res: await fetchCatalogPage(row.addon, row.catalog, { signal }),
-        }),
-      );
-      if (disposed || reloadAc.signal.aborted) return;
-      for (const { row, key, res } of results) {
-        if (res.ok) {
-          stremioCatalogCache.set(key, res);
-          resultsByKey.set(key, res);
-        } else if (res.aborted) {
-          // View/prefs teardown owns aborts; a timeout on a cached row keeps the cached page.
-        } else if (cachedResults.has(key)) {
-          console.warn(`[stremio] catalog refresh failed for ${row.addon.name}`, res.error);
-        } else {
-          resultsByKey.set(key, res);
+      try {
+        const results = await mapLimit(
+          fetchRows,
+          STREMIO_CATALOG_FETCH_CONCURRENCY,
+          async (row) => ({
+            row,
+            key: stremioCatalogKey(row),
+            res: await fetchCatalogPage(row.addon, row.catalog, { signal }),
+          }),
+          signal,
+        );
+        if (disposed || reloadAc.signal.aborted) return;
+        for (const { row, key, res } of results) {
+          if (!res) continue;
+          if (res.ok) {
+            stremioCatalogCache.set(key, res);
+            resultsByKey.set(key, res);
+          } else if (res.aborted) {
+            // View/prefs teardown owns aborts; a timeout on a cached row keeps the cached page.
+          } else if (cachedResults.has(key)) {
+            console.warn(`[stremio] catalog refresh failed for ${row.addon.name}`, res.error);
+          } else {
+            resultsByKey.set(key, res);
+          }
         }
+        paintStremioOutput();
+      } finally {
+        if (stremioFetchAc === reloadAc) stremioFetchAc = null;
       }
-      paintStremioOutput();
     })();
   }
 
@@ -854,6 +939,7 @@ export function homeView(el, ctx) {
       window.removeEventListener('rr:prefs-changed', stremioHomePrefsHandler);
       stremioHomePrefsHandler = null;
     }
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onHomeVisibility);
     if (billboardCleanup) {
       billboardCleanup();
       billboardCleanup = null;
@@ -1514,6 +1600,7 @@ function buildSeriesSection(detail, isDisposed, signal = undefined) {
 
 export function watchView(el, ctx, params = {}) {
   const slug = String(params.slug || '');
+  const reloadNavigation = isReloadNavigation();
   const ac = new AbortController();
   let disposed = false;
   let player = null;
@@ -1553,7 +1640,11 @@ export function watchView(el, ctx, params = {}) {
     if (isSeries) {
       const qs = toIntParam(params.season);
       const qe = toIntParam(params.episode);
-      const firstSeason = (detail.seasons || []).find((s) => s.episodeCount > 0) || (detail.seasons || [])[0];
+      const seasonList = detail.seasons || [];
+      const firstSeason =
+        seasonList.find((s) => s.episodeCount > 0 && s.season > 0) ||
+        seasonList.find((s) => s.episodeCount > 0) ||
+        seasonList[0];
       const baseSeason = detail.initialSeason ?? firstSeason?.season ?? 1;
       if (qs !== null && qs >= 0) {
         season = qs;
@@ -1667,7 +1758,7 @@ export function watchView(el, ctx, params = {}) {
     // Remember the active source per watch target so a browser reload plays it again instead
     // of snapping back to the first source. Only consulted on an actual reload navigation.
     const sourceStoreKey = watchSourceStoreKey(detail, isSeries, season, episode);
-    let pendingRestore = isReloadNavigation() ? readStoredWatchSource(sourceStoreKey) : null;
+    let pendingRestore = reloadNavigation ? readStoredWatchSource(sourceStoreKey) : null;
 
     /* ------------------------------ prev / next episode ------------------------------ */
 
@@ -1749,6 +1840,11 @@ export function watchView(el, ctx, params = {}) {
 
     function clearPendingRestoreIfSettled() {
       if (!pendingRestore || stremioStillPending()) return;
+      // The player module loads lazily; keep a local-source restore until
+      // buildPlayer can honor it instead of discarding it beforehand.
+      if (!player && sources.some((src) => src.origin !== 'stremio' && sourceMatchesWatchRestore(src, pendingRestore))) {
+        return;
+      }
       pendingRestore = null;
       const active = sources[activeSourceIndex];
       if (active) writeStoredWatchSource(sourceStoreKey, active);
@@ -2294,6 +2390,7 @@ export function watchView(el, ctx, params = {}) {
         pendingRefs.mark.replaceChildren(icon('refresh', 30));
         return;
       }
+      if (sources.length) return; // player/playerShell takes over once sources exist
       pendingRefs.title.textContent = 'No playable sources found';
       const failed = entries.filter((e) => e.state === 'error' || e.state === 'timeout');
       let detail =
@@ -2342,6 +2439,21 @@ export function watchView(el, ctx, params = {}) {
       return accepted.length;
     }
 
+    function armStremioBatchTimer(batch, timeoutSec) {
+      if (batch.timer !== null) clearTimeout(batch.timer);
+      batch.timeoutSec = timeoutSec;
+      const remainingMs = timeoutSec * 1000 - (Date.now() - batch.startedAt);
+      if (remainingMs <= 0) {
+        batch.timer = null;
+        if (!batch.controller.signal.aborted) batch.controller.abort('stremio-timeout');
+        return;
+      }
+      batch.timer = setTimeout(() => {
+        batch.timer = null;
+        if (!batch.controller.signal.aborted) batch.controller.abort('stremio-timeout');
+      }, remainingMs);
+    }
+
     function startStremioFor(plan) {
       if (!plan || disposed) {
         renderStremioStatus();
@@ -2356,10 +2468,9 @@ export function watchView(el, ctx, params = {}) {
         stremioStarted.add(key);
         stremioStatus.set(key, { addon, state: 'pending', count: 0, error: '', timeoutSec });
         const controller = new AbortController();
-        const timer = setTimeout(() => {
-          if (!controller.signal.aborted) controller.abort('stremio-timeout');
-        }, timeoutSec * 1000);
-        stremioBatches.set(key, { controller, timer });
+        const batch = { controller, timer: null, startedAt: Date.now(), timeoutSec };
+        stremioBatches.set(key, batch);
+        armStremioBatchTimer(batch, timeoutSec);
         (async () => {
           let res;
           try {
@@ -2392,9 +2503,11 @@ export function watchView(el, ctx, params = {}) {
           } catch (err) {
             res = { ok: false, error: 'Could not prepare the addon streams.', code: 'error', aborted: false };
           } finally {
-            clearTimeout(timer);
-            const batch = stremioBatches.get(key);
-            if (batch && batch.controller === controller) stremioBatches.delete(key);
+            if (batch.timer !== null) {
+              clearTimeout(batch.timer);
+              batch.timer = null;
+            }
+            if (stremioBatches.get(key) === batch) stremioBatches.delete(key);
           }
           if (disposed) return;
           const entry = stremioStatus.get(key);
@@ -2432,7 +2545,10 @@ export function watchView(el, ctx, params = {}) {
       const activeProviderIds = new Set(nextPlan ? nextPlan.addons.map((a) => stremioProviderId(a)) : []);
       for (const [key, batch] of [...stremioBatches]) {
         if (keep.has(key)) continue;
-        clearTimeout(batch.timer);
+        if (batch.timer !== null) {
+          clearTimeout(batch.timer);
+          batch.timer = null;
+        }
         batch.controller.abort('stremio-removed');
         stremioBatches.delete(key);
       }
@@ -2441,6 +2557,19 @@ export function watchView(el, ctx, params = {}) {
       }
       for (const key of [...stremioStarted]) {
         if (!keep.has(key)) stremioStarted.delete(key);
+      }
+      const nextTimeoutSec = normalizeStremioTimeout(prefs.stremioTimeoutSec);
+      let rescheduled = false;
+      for (const [key, batch] of stremioBatches) {
+        if (!keep.has(key) || batch.timeoutSec === nextTimeoutSec) continue;
+        armStremioBatchTimer(batch, nextTimeoutSec);
+        const entry = stremioStatus.get(key);
+        if (entry && entry.state === 'pending') entry.timeoutSec = nextTimeoutSec;
+        rescheduled = true;
+      }
+      if (rescheduled) {
+        renderStremioStatus();
+        paintPendingPanel();
       }
 
       // Disabled or removed addons drop their links from the picker and the player right away.
@@ -2501,6 +2630,8 @@ export function watchView(el, ctx, params = {}) {
           playerLoading = false;
           if (disposed) return;
           console.error('[watch] player failed to load', err);
+          // Replace any pending/Stremio placeholder so the import error is visible.
+          if (stage.firstElementChild !== playerShell) stage.replaceChildren(playerShell);
           mountKids(
             playerMount,
             h(
@@ -2520,10 +2651,17 @@ export function watchView(el, ctx, params = {}) {
       try {
         prefs = loadPrefs();
         orderedSources = sortSources(sources, prefs);
+        const selectedRawIndex =
+          activeSourceIndex >= 0 && activeSourceIndex < sources.length ? activeSourceIndex : -1;
         const restoredRawIndex = pendingRestore
           ? sources.findIndex((src) => sourceMatchesWatchRestore(src, pendingRestore))
           : -1;
-        const initialRawIndex = restoredRawIndex >= 0 ? restoredRawIndex : rawIndexOf(orderedSources[0]?.id);
+        const initialRawIndex =
+          selectedRawIndex >= 0
+            ? selectedRawIndex
+            : restoredRawIndex >= 0
+              ? restoredRawIndex
+              : rawIndexOf(orderedSources[0]?.id);
         const mediaArtwork = [];
         if (detail.backdrop && !/\.svg(\?|$)/i.test(detail.backdrop)) {
           mediaArtwork.push({ src: detail.backdrop, sizes: '1280x720', type: 'image/jpeg' });
@@ -2871,19 +3009,32 @@ export function listView(el, ctx) {
           item.type === 'series' ? item.progress?.season ?? null : null,
           item.type === 'series' ? item.progress?.episode ?? null : null,
         );
+        let removing = false;
         const node = cardEl(item, {
           href,
           progress: { percent: item.progress?.percent ?? 0 },
           note: progressLabel(item),
           removeLabel: 'Remove progress for',
           onRemove: async (it) => {
+            if (removing) return;
+            removing = true;
             try {
               await api.removeProgress(it.id);
+              if (disposed) return;
               node.remove();
+              updateCachedListEntries((cachedList) => {
+                if (!Array.isArray(cachedList.continue)) return false;
+                const before = cachedList.continue.length;
+                cachedList.continue = cachedList.continue.filter((entry) => entry.id !== it.id);
+                return cachedList.continue.length !== before;
+              });
               toast(`Removed “${it.title}” from Continue Watching.`, 'ok');
               if (!grid.children.length) renderContinue([]);
             } catch (err) {
+              if (disposed || err?.name === 'AbortError') return;
               toast(err.message || 'Could not remove progress.', 'error');
+            } finally {
+              removing = false;
             }
           },
         });
@@ -2907,16 +3058,29 @@ export function listView(el, ctx) {
       }
       const grid = h('div', { class: 'grid grid-cards' });
       for (const item of items) {
+        let removing = false;
         const node = cardEl(item, {
           removeLabel: 'Remove from My List:',
           onRemove: async (it) => {
+            if (removing) return;
+            removing = true;
             try {
               await api.toggleWatchlist(it.id);
+              if (disposed) return;
               node.remove();
+              updateCachedListEntries((cachedList) => {
+                if (!Array.isArray(cachedList.watchlist)) return false;
+                const before = cachedList.watchlist.length;
+                cachedList.watchlist = cachedList.watchlist.filter((entry) => entry.id !== it.id);
+                return cachedList.watchlist.length !== before;
+              });
               toast(`Removed “${it.title}” from My List.`, 'ok');
               if (!grid.children.length) renderWatchlist([]);
             } catch (err) {
+              if (disposed || err?.name === 'AbortError') return;
               toast(err.message || 'Could not update My List.', 'error');
+            } finally {
+              removing = false;
             }
           },
         });

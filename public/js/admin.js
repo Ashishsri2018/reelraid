@@ -52,6 +52,8 @@ function adminErrorEl(title, text, onRetry) {
 /** Admin panel: token gate, overview, stream providers, reports and TMDB import. */
 export function adminView(el, ctx) {
   let disposed = false;
+  const viewAc = new AbortController();
+  const signal = viewAc.signal;
   ctx.setSearchInput('');
 
   const state = {
@@ -67,6 +69,7 @@ export function adminView(el, ctx) {
   };
 
   function handle401() {
+    if (disposed) return;
     setAdminToken('');
     renderLogin('Your admin token was rejected. Enter it again.');
   }
@@ -99,10 +102,12 @@ export function adminView(el, ctx) {
       btn.disabled = true;
       errBox.classList.add('hidden');
       try {
-        await api.admin.auth(token);
+        await api.admin.auth(token, signal);
+        if (disposed) return;
         setAdminToken(token);
-        if (!disposed) await boot();
+        await boot();
       } catch (err) {
+        if (disposed || err?.name === 'AbortError') return;
         errBox.textContent = err.message || 'That token did not work.';
         errBox.classList.remove('hidden');
         btn.disabled = false;
@@ -134,12 +139,13 @@ export function adminView(el, ctx) {
   /* ----------------------------------- boot ----------------------------------- */
 
   async function boot() {
+    if (disposed) return;
     mountKids(el, loadingEl('Loading admin…'));
     try {
       const [overview, providersRes, reportsRes] = await Promise.all([
-        api.admin.overview(),
-        api.admin.providers(),
-        api.admin.reports(),
+        api.admin.overview(signal),
+        api.admin.providers(signal),
+        api.admin.reports(signal),
       ]);
       if (disposed) return;
       state.overview = overview;
@@ -147,7 +153,7 @@ export function adminView(el, ctx) {
       state.reports = reportsRes.reports || [];
       renderDashboard();
     } catch (err) {
-      if (disposed) return;
+      if (disposed || err?.name === 'AbortError') return;
       if (err?.status === 401) {
         handle401();
         return;
@@ -165,11 +171,12 @@ export function adminView(el, ctx) {
 
   /** Returns true when fresh data rendered; false leaves callers to re-enable their controls (L37). */
   async function refreshData() {
+    if (disposed) return false;
     try {
       const [overview, providersRes, reportsRes] = await Promise.all([
-        api.admin.overview(),
-        api.admin.providers(),
-        api.admin.reports(),
+        api.admin.overview(signal),
+        api.admin.providers(signal),
+        api.admin.reports(signal),
       ]);
       if (disposed) return false;
       state.overview = overview;
@@ -178,7 +185,7 @@ export function adminView(el, ctx) {
       renderDashboard();
       return true;
     } catch (err) {
-      if (disposed) return false;
+      if (disposed || err?.name === 'AbortError') return false;
       if (err?.status === 401) {
         handle401();
         return false;
@@ -352,14 +359,16 @@ export function adminView(el, ctx) {
               syncBtn.disabled = true;
               syncBtn.replaceChildren(icon('refresh', 18), 'Syncing…');
               try {
-                const res = await api.admin.sync();
+                const res = await api.admin.sync(signal);
                 if (disposed) return;
                 toast(`TMDB sync done — ${res.succeeded} collection${res.succeeded === 1 ? '' : 's'} refreshed.`, 'ok');
                 if (!(await refreshData())) {
+                  if (disposed) return;
                   syncBtn.disabled = false;
                   syncBtn.replaceChildren(icon('refresh', 18), 'Sync TMDB collections');
                 }
               } catch (err) {
+                if (disposed || err?.name === 'AbortError') return;
                 if (err?.status === 401) return handle401();
                 toast(err.message || 'TMDB sync failed.', 'error');
                 if (!disposed) {
@@ -470,7 +479,7 @@ export function adminView(el, ctx) {
       resultEl.className = 'provider-test-result';
       resultEl.textContent = 'Testing…';
       try {
-        const res = await api.admin.testProviderById(p.id);
+        const res = await api.admin.testProviderById(p.id, signal);
         if (disposed) return;
         const lines = (res.results || []).map(
           (r) => `${r.target}: ${r.ok ? 'OK' : 'FAILED'} — ${r.detail || ''}`,
@@ -478,6 +487,7 @@ export function adminView(el, ctx) {
         resultEl.className = `provider-test-result ${res.ok ? 'is-ok' : 'is-err'}`;
         resultEl.replaceChildren(...lines.map((line) => h('div', null, line)));
       } catch (err) {
+        if (disposed || err?.name === 'AbortError') return;
         if (err?.status === 401) {
           handle401();
           return;
@@ -485,7 +495,7 @@ export function adminView(el, ctx) {
         resultEl.className = 'provider-test-result is-err';
         resultEl.textContent = err.message || 'Test failed.';
       } finally {
-        testBtn.disabled = false;
+        if (!disposed) testBtn.disabled = false;
       }
     });
 
@@ -505,16 +515,21 @@ export function adminView(el, ctx) {
       if (toggleBtn.disabled) return;
       toggleBtn.disabled = true;
       try {
-        await api.admin.saveProvider({ id: p.id, enabled: !p.enabled });
+        await api.admin.saveProvider({ id: p.id, enabled: !p.enabled }, signal);
+        if (disposed) return;
         toast(`${p.name} ${p.enabled ? 'disabled' : 'enabled'}.`, 'ok');
-        if (!(await refreshData())) toggleBtn.disabled = false;
+        if (!(await refreshData())) {
+          if (disposed) return;
+          toggleBtn.disabled = false;
+        }
       } catch (err) {
+        if (disposed || err?.name === 'AbortError') return;
         if (err?.status === 401) {
           handle401();
           return;
         }
         toast(err.message || 'Could not update provider.', 'error');
-        toggleBtn.disabled = false;
+        if (!disposed) toggleBtn.disabled = false;
       }
     });
 
@@ -591,11 +606,13 @@ export function adminView(el, ctx) {
             type: 'button',
             onclick: async () => {
               try {
-                await api.admin.deleteProvider(p.id);
+                await api.admin.deleteProvider(p.id, signal);
+                if (disposed) return;
                 modal.close();
                 toast(`Deleted provider “${p.name}”.`, 'ok');
                 await refreshData(); // false = stale list; toast already warned
               } catch (err) {
+                if (disposed || err?.name === 'AbortError') return;
                 if (err?.status === 401) {
                   modal.close();
                   handle401();
@@ -798,7 +815,7 @@ export function adminView(el, ctx) {
         try {
           const payload = buildPayload();
           if (!payload.name) payload.name = 'Draft test';
-          const res = await api.admin.testProvider(payload);
+          const res = await api.admin.testProvider(payload, signal);
           if (disposed) return;
           const lines = (res.results || []).map(
             (r) => `${r.target}: ${r.ok ? 'OK' : 'FAILED'} — ${r.detail || ''}${r.url ? ` (${r.url})` : ''}`,
@@ -806,6 +823,7 @@ export function adminView(el, ctx) {
           resultBox.className = `provider-test-result ${res.ok ? 'is-ok' : 'is-err'}`;
           resultBox.replaceChildren(...lines.map((line) => h('div', null, line)));
         } catch (err) {
+          if (disposed || err?.name === 'AbortError') return;
           if (err?.status === 401) {
             modal.close();
             handle401();
@@ -814,7 +832,7 @@ export function adminView(el, ctx) {
           resultBox.className = 'provider-test-result is-err';
           resultBox.textContent = err.message || 'Test failed.';
         } finally {
-          testBtn.disabled = false;
+          if (!disposed) testBtn.disabled = false;
         }
       });
     }
@@ -824,12 +842,16 @@ export function adminView(el, ctx) {
       saveBtn.disabled = true;
       errBox.classList.add('hidden');
       try {
-        await api.admin.saveProvider(buildPayload());
+        await api.admin.saveProvider(buildPayload(), signal);
         if (disposed) return;
         modal.close();
         toast(isEdit ? `Saved “${nameInput.value.trim() || existing.name}”.` : `Added “${nameInput.value.trim()}”.`, 'ok');
-        if (!(await refreshData())) saveBtn.disabled = false;
+        if (!(await refreshData())) {
+          if (disposed) return;
+          saveBtn.disabled = false;
+        }
       } catch (err) {
+        if (disposed || err?.name === 'AbortError') return;
         if (err?.status === 401) {
           modal.close();
           handle401();
@@ -920,16 +942,21 @@ export function adminView(el, ctx) {
       if (resolveBtn.disabled) return;
       resolveBtn.disabled = true;
       try {
-        await api.admin.resolveReport(r.id);
+        await api.admin.resolveReport(r.id, signal);
+        if (disposed) return;
         toast(`Report #${r.id} resolved.`, 'ok');
-        if (!(await refreshData())) resolveBtn.disabled = false;
+        if (!(await refreshData())) {
+          if (disposed) return;
+          resolveBtn.disabled = false;
+        }
       } catch (err) {
+        if (disposed || err?.name === 'AbortError') return;
         if (err?.status === 401) {
           handle401();
           return;
         }
         toast(err.message || 'Could not resolve report.', 'error');
-        resolveBtn.disabled = false;
+        if (!disposed) resolveBtn.disabled = false;
       }
     });
 
@@ -1035,20 +1062,23 @@ export function adminView(el, ctx) {
               importBtn.disabled = true;
               importBtn.textContent = 'Importing…';
               try {
-                const res = await api.admin.importTitle({ type: item.type, tmdbId: item.tmdbId });
+                const res = await api.admin.importTitle({ type: item.type, tmdbId: item.tmdbId }, signal);
                 if (disposed) return;
                 toast(`Imported “${res.title?.title || item.title}”.`, 'ok');
                 if (res.title?.slug) state.imported.set(key, res.title.slug);
                 if (!(await refreshData())) {
+                  if (disposed) return;
                   importBtn.disabled = false;
                   importBtn.textContent = 'Import';
                 }
               } catch (err) {
+                if (disposed || err?.name === 'AbortError') return;
                 if (err?.status === 401) {
                   handle401();
                   return;
                 }
                 toast(err.message || 'Import failed.', 'error');
+                if (disposed) return;
                 importBtn.disabled = false;
                 importBtn.textContent = 'Import';
               }
@@ -1086,18 +1116,19 @@ export function adminView(el, ctx) {
       searchBtn.disabled = true;
       mountKids(resultsHost, loadingEl('Searching TMDB…'));
       try {
-        const res = await api.admin.tmdbSearch(q);
+        const res = await api.admin.tmdbSearch(q, signal);
         if (disposed) return;
         state.tmdbResults = res.items || [];
         renderTmdbResults();
       } catch (err) {
+        if (disposed || err?.name === 'AbortError') return;
         if (err?.status === 401) {
           handle401();
           return;
         }
         mountKids(resultsHost, h('p', { class: 'form-error' }, err.message || 'TMDB search failed.'));
       } finally {
-        searchBtn.disabled = false;
+        if (!disposed) searchBtn.disabled = false;
       }
     });
 
@@ -1126,5 +1157,6 @@ export function adminView(el, ctx) {
 
   return () => {
     disposed = true;
+    viewAc.abort();
   };
 }

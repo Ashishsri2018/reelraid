@@ -72,14 +72,19 @@ function addonMeta(addon) {
   return labels.length ? `${head} · ${labels.join(' · ')}` : head;
 }
 
+let settingsModalOpen = false;
+
 /** Global settings dialog: playback preferences, auto-failover, favorites and Stremio addons. */
 export function openSettingsModal() {
+  if (settingsModalOpen) return;
+  settingsModalOpen = true;
   const saved = loadPrefs();
   let favorites = new Set(saved.favoriteProviders);
   let addons = saved.stremioAddons.map((a) => ({ ...a }));
   let pendingAdd = null;
   let providers = null;
   let closed = false;
+  const providersAc = new AbortController();
 
   const streamSelect = h(
     'select',
@@ -507,6 +512,8 @@ export function openSettingsModal() {
     ],
     onClose: () => {
       closed = true;
+      settingsModalOpen = false;
+      providersAc.abort();
       if (pendingAdd) {
         pendingAdd.abort();
         pendingAdd = null;
@@ -539,14 +546,14 @@ export function openSettingsModal() {
   renderAddons();
   renderProviders();
   api
-    .providers()
+    .providers(providersAc.signal)
     .then((res) => {
       if (closed) return;
       providers = Array.isArray(res?.providers) ? res.providers : [];
       renderProviders();
     })
-    .catch(() => {
-      if (closed) return;
+    .catch((err) => {
+      if (closed || err?.name === 'AbortError') return;
       providers = [];
       providerHost.replaceChildren(
         h('p', { class: 'form-hint settings-providers-note' }, 'Could not load providers — saved favorites are kept.'),

@@ -156,6 +156,42 @@ test('storage round-trips normalized prefs and survives missing, corrupt or part
   assert.deepEqual(JSON.parse(storage.getItem(PREFS_KEY)), written);
 });
 
+test('failed storage writes stay in memory for this visit without clobbering stored data', () => {
+  const stored = new MemoryStorage();
+  stored.setItem(PREFS_KEY, JSON.stringify({ streamLanguage: 'fr', autoSwitchOnFail: true }));
+  const flaky = {
+    fail: true,
+    getItem: (key) => stored.getItem(key),
+    setItem(key, value) {
+      if (this.fail) throw new Error('quota exceeded');
+      stored.setItem(key, value);
+    },
+    removeItem: (key) => stored.removeItem(key),
+  };
+
+  const failed = writePrefs({ streamLanguage: 'de', autoSwitchOnFail: false }, flaky);
+  assert.equal(failed._persisted, false);
+  assert.equal(readPrefs(flaky).streamLanguage, 'de');
+  assert.equal(readPrefs(flaky).autoSwitchOnFail, false);
+  // The stale persisted copy is untouched and visible to other storage handles.
+  assert.equal(JSON.parse(stored.getItem(PREFS_KEY)).streamLanguage, 'fr');
+  assert.equal(readPrefs(stored).autoSwitchOnFail, true);
+
+  // A later successful write clears the in-memory overlay for that storage.
+  flaky.fail = false;
+  const saved = writePrefs({ streamLanguage: 'es' }, flaky);
+  assert.equal(saved._persisted, true);
+  assert.equal(readPrefs(flaky).streamLanguage, 'es');
+  assert.equal(JSON.parse(stored.getItem(PREFS_KEY)).streamLanguage, 'es');
+
+  // No storage at all keeps the latest prefs in a shared fallback slot.
+  const missing = writePrefs({ streamLanguage: 'it', autoSwitchOnFail: false }, null);
+  assert.equal(missing._persisted, false);
+  assert.equal(readPrefs(null).streamLanguage, 'it');
+  assert.equal(readPrefs(null).autoSwitchOnFail, false);
+  writePrefs(DEFAULT_PREFS, null);
+});
+
 test('favorites toggle cleanly without mutating the input array', () => {
   const prefs = { favoriteProviders: ['vidfast'] };
   const added = toggleFavoriteProvider('vidnest', prefs);
