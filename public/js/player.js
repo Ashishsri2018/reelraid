@@ -148,33 +148,42 @@ export function loadDashLibrary(win = typeof window !== 'undefined' ? window : u
 function mimeCandidatesFor(track, isVideo) {
   // Candidates are FULL MIME strings (`container; codecs="..."`) — bare
   // container types would pass canPlayType for containers the browser only
-  // partly supports (e.g. `video/mp4` for an HEVC-only file). Codec tags from
-  // ffprobe (`hev1.…`, `avc1.…`, `mp4a.40.2`, `ac-3`, `ec-3`) anchor the test;
-  // tag-less tracks fall back to the container family for that codec.
+  // partly supports (e.g. `video/mp4` for an HEVC-only file).
+  // ffprobe's codec_tag_string is usually just a container FourCC (`avc1`,
+  // `mp4a`), not an RFC 6381 codec string; browsers reject several bare FourCCs
+  // (Chrome rejects `mp4a` and `av01`, and MSE rejects bare `avc1`), so expand
+  // bare/unknown tags to full codec strings and keep dotted tags verbatim.
   const name = String(track?.name || '').toLowerCase();
   const tag = typeof track?.tag === 'string' ? track.tag.trim().toLowerCase() : '';
   const bareTag = tag && !/^(0x)?0+$/.test(tag) ? tag : '';
   const mp4 = (codecs) => `video/mp4; codecs="${codecs}"`;
   const webm = (codecs) => `video/webm; codecs="${codecs}"`;
   const audioMp4 = (codecs) => `audio/mp4; codecs="${codecs}"`;
+  const audioOgg = (codecs) => `audio/ogg; codecs="${codecs}"`;
+  const h264 = /^avc[13]\./.test(bareTag)
+    ? [mp4(bareTag)]
+    : ['avc1.42E01E', 'avc1.4D401F', 'avc1.640028'].map((c) => mp4(c));
+  const aac = /^mp4a\./.test(bareTag) ? bareTag : 'mp4a.40.2';
   const map = {
-    h264: [mp4(bareTag.startsWith('avc1') ? bareTag : 'avc1'), webm('vp8, vorbis')],
+    h264,
     hevc: [
-      mp4(bareTag.startsWith('hev') || bareTag.startsWith('hvc') ? bareTag : 'hvc1'),
+      mp4(/^(hev|hvc)/.test(bareTag) ? bareTag : 'hvc1'),
     ],
-    vp8: [webm('vp8, vorbis')],
-    vp9: [webm('vp9, vorbis')],
-    av1: [webm('av01'), mp4('av01')],
-    aac: [audioMp4(bareTag.startsWith('mp4a') ? bareTag : 'mp4a.40.2')],
+    // Video-only WebM candidates: an audio codec in the MIME string would make
+    // the video gate depend on Vorbis support too.
+    vp8: [webm('vp8')],
+    vp9: [webm('vp9')],
+    av1: [webm('av01.0.05M.08'), mp4('av01.0.05M.08')],
+    aac: [audioMp4(aac)],
     mp3: ['audio/mpeg'],
-    opus: ['audio/webm; codecs="opus"'],
-    vorbis: ['audio/webm; codecs="vorbis"', 'audio/ogg; codecs="vorbis"'],
-    flac: ['audio/webm; codecs="flac"'],
+    opus: ['audio/webm; codecs="opus"', audioOgg('opus')],
+    vorbis: ['audio/webm; codecs="vorbis"', audioOgg('vorbis')],
+    flac: [audioOgg('flac'), audioMp4('flac')],
     ac3: [audioMp4('ac-3')],
     eac3: [audioMp4('ec-3')],
     alac: [audioMp4('alac')],
-    pcm_s16le: ['audio/webm; codecs="pcm_s16le"'],
-    pcm_s24le: ['audio/webm; codecs="pcm_s24le"'],
+    pcm_s16le: ['audio/wav; codecs="1"', 'audio/wav'],
+    pcm_s24le: ['audio/wav; codecs="1"', 'audio/wav'],
   };
   const out = map[name] || [];
   if (!out.length) out.push(isVideo ? 'video/mp4' : 'audio/mp4');

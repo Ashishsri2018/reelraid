@@ -339,6 +339,56 @@ test('sourceCodecsSupported rejects HEVC/AC-3-only sources when the browser lack
   assert.equal(sourceCodecsSupported(ac3Audio, noAc3), false);
 });
 
+test('sourceCodecsSupported expands bare ffprobe FourCC tags to playable codec strings', () => {
+  // Chrome-like probe: rejects bare mp4a/avc1/av01/flac and only accepts full
+  // RFC 6381 codec strings (mirrors real Chrome canPlayType / MSE results).
+  const fullOnly = (mime) => {
+    if (/codecs="(mp4a|avc1|av01)"/.test(mime)) return '';
+    if (/codecs="(mp4a\.40\.[25]|avc1\.[0-9a-f]+|av01\.[0-9a-f.]+M\.[0-9a-f]+|flac)"/.test(mime)) {
+      return 'probably';
+    }
+    if (mime === 'audio/wav' || mime === 'audio/wav; codecs="1"' || mime === 'audio/mpeg') return 'probably';
+    return '';
+  };
+  const env = fakeEnv({ canPlay: fullOnly, isTypeSupported: (mime) => fullOnly(mime) !== '' });
+
+  // Real ffprobe reports container FourCCs, not profile strings.
+  const realTags = {
+    kind: 'mp4',
+    codecs: { video: [{ name: 'h264', tag: 'avc1' }], audio: [{ name: 'aac', tag: 'mp4a' }] },
+  };
+  assert.equal(sourceCodecsSupported(realTags, env), true);
+  assert.equal(
+    sourceCodecsSupported({ codecs: { video: [{ name: 'av1', tag: 'av01' }] } }, env),
+    true,
+  );
+  assert.equal(
+    sourceCodecsSupported({ codecs: { audio: [{ name: 'flac', tag: 'flac' }] } }, env),
+    true,
+  );
+  assert.equal(
+    sourceCodecsSupported({ codecs: { audio: [{ name: 'pcm_s24le', tag: 'sowt' }] } }, env),
+    true,
+  );
+  // Non-bare dotted tags are kept verbatim.
+  assert.equal(
+    sourceCodecsSupported(
+      { codecs: { video: [{ name: 'h264', tag: 'avc1.640028' }], audio: [{ name: 'aac', tag: 'mp4a.40.5' }] } },
+      env,
+    ),
+    true,
+  );
+});
+
+test('sourceCodecsSupported does not accept H.264 via a VP8/Vorbis fallback', () => {
+  const onlyVp8 = fakeEnv({
+    canPlay: (mime) => (mime.includes('vp8') || mime.includes('vorbis') ? 'probably' : ''),
+    isTypeSupported: (mime) => mime.includes('vp8') || mime.includes('vorbis'),
+  });
+  const h264 = { kind: 'mp4', codecs: { video: [{ name: 'h264', tag: 'avc1' }] } };
+  assert.equal(sourceCodecsSupported(h264, onlyVp8), false);
+});
+
 test('loadDashLibrary: cached namespace, shared in-flight load, null on error', async () => {
   const readyDash = { MediaPlayer: { create: () => ({}) } };
   const ready = fakeWindowWithScript(() => {});
