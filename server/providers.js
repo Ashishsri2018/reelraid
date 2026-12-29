@@ -1,31 +1,14 @@
 import { all, get, run } from './db.js';
 import { ApiError, mapWithConcurrency, parseJson, slugify, toInt } from './util.js';
 import { sanitizeUpstreamHeaders, signProxyToken } from './auth.js';
-import { DEMO_PROVIDER_ID, demoStreams } from './demo.js';
 import { config } from './config.js';
 import { checkStream } from './streamcheck.js';
 import { describeEmbedProbe, probeEmbed } from './waf.js';
 
 const ALLOWED_PLACEHOLDERS = new Set(['tmdb', 'imdb', 'season', 'episode', 'type', 'id', 'title']);
 
-const BUILTIN_PROVIDERS = [
-  {
-    id: DEMO_PROVIDER_ID,
-    name: 'Open Library',
-    kind: 'demo',
-    enabled: 1,
-    priority: 1,
-    movie_url: null,
-    series_url: null,
-    headers: '{}',
-    language: 'en',
-    subtitle_languages: '[]',
-    note: 'Public open-film streams bundled with the demo catalog. Every URL is hand-verified H.264/AAC MP4 or adaptive HLS and goes through the signed proxy.',
-  },
-];
-
 /**
- * Free third-party embed players seeded once per database (regular editable rows, not builtin).
+ * Free third-party embed players seeded once per database as editable rows.
  * The first 12 URL patterns were opened in headless Chrome from a localhost iframe on 2026-12-27
  * against TMDB 550 / 1399 S1E1 (and re-checked on 693134 for the top five); priorities follow that
  * test order. The captcha-gated batch (v2) was checked the same way on 2026-12-28: AutoEmbed and
@@ -207,8 +190,8 @@ function seedDefaultEmbedProviders() {
     for (const p of providers) {
       // OR IGNORE: an admin who already created a provider with this id keeps their version.
       run(
-        `INSERT OR IGNORE INTO providers (id, name, kind, enabled, priority, movie_url, series_url, headers, note, builtin, created_at, updated_at)
-         VALUES (?, ?, 'embed', 1, ?, ?, ?, '{}', ?, 0, ?, ?)`,
+        `INSERT OR IGNORE INTO providers (id, name, kind, enabled, priority, movie_url, series_url, headers, note, created_at, updated_at)
+         VALUES (?, ?, 'embed', 1, ?, ?, ?, '{}', ?, ?, ?)`,
         p.id,
         p.name,
         p.priority,
@@ -230,35 +213,6 @@ function seedDefaultEmbedProviders() {
 }
 
 export function seedProviders() {
-  const now = Date.now();
-  for (const p of BUILTIN_PROVIDERS) {
-    run(
-      `INSERT INTO providers (id, name, kind, enabled, priority, movie_url, series_url, headers, note, language, subtitle_languages, builtin, created_at, updated_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,1,?,?)
-       ON CONFLICT(id) DO UPDATE SET
-         name = excluded.name,
-         kind = 'demo',
-         builtin = 1,
-         note = excluded.note,
-         enabled = 1,
-         priority = 1,
-         language = excluded.language,
-         subtitle_languages = excluded.subtitle_languages`,
-      p.id,
-      p.name,
-      p.kind,
-      p.enabled,
-      p.priority,
-      p.movie_url,
-      p.series_url,
-      p.headers,
-      p.note,
-      p.language,
-      p.subtitle_languages,
-      now,
-      now,
-    );
-  }
   if (config.seedEmbeds) seedDefaultEmbedProviders();
 }
 
@@ -280,7 +234,6 @@ function serializeProvider(row) {
     note: row.note || '',
     language: row.language || '',
     subtitleLanguages: serializeSubtitleLanguages(row.subtitle_languages),
-    builtin: Boolean(row.builtin),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -387,7 +340,7 @@ function validateProviderInput(input, { existing = null } = {}) {
   const name = String(input.name || '').trim().slice(0, 60);
   if (!name && !existing) throw new ApiError(400, 'bad_request', 'Provider name is required.');
 
-  const kind = existing?.builtin ? 'demo' : String(input.kind || existing?.kind || 'direct');
+  const kind = String(input.kind || existing?.kind || 'direct');
   if (!['direct', 'embed'].includes(kind)) {
     throw new ApiError(400, 'bad_request', 'Kind must be "direct" (playable MP4/HLS through the proxy) or "embed" (third-party iframe).');
   }
@@ -435,7 +388,6 @@ function validateProviderInput(input, { existing = null } = {}) {
   if (!id) {
     const wanted = input.id ? slugify(input.id) : slugify(name);
     id = wanted.slice(0, 50) || `provider-${Date.now()}`;
-    if (id === DEMO_PROVIDER_ID) throw new ApiError(400, 'bad_request', 'The id "demo" is reserved.');
   }
 
   return {
@@ -456,25 +408,11 @@ function validateProviderInput(input, { existing = null } = {}) {
 export function saveProvider(input) {
   const wantedId = input.id ? slugify(input.id).slice(0, 50) : null;
   const existing = wantedId ? get('SELECT * FROM providers WHERE id = ?', wantedId) : null;
-  if (existing?.builtin) {
-    if (input.kind && input.kind !== 'demo') throw new ApiError(400, 'bad_request', 'Built-in provider kind cannot be changed.');
-    const priority = toInt(input.priority, existing.priority);
-    if (priority === null || priority < 0 || priority > 1000) throw new ApiError(400, 'bad_request', 'Priority must be 0–1000.');
-    run(
-      'UPDATE providers SET enabled = ?, priority = ?, updated_at = ? WHERE id = ?',
-      input.enabled === undefined ? existing.enabled : input.enabled ? 1 : 0,
-      priority,
-      Date.now(),
-      existing.id,
-    );
-    return getProvider(existing.id);
-  }
-
   const v = validateProviderInput(input, { existing });
   const now = Date.now();
   run(
-    `INSERT INTO providers (id, name, kind, enabled, priority, movie_url, series_url, headers, note, language, subtitle_languages, builtin, created_at, updated_at)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,0,?,?)
+    `INSERT INTO providers (id, name, kind, enabled, priority, movie_url, series_url, headers, note, language, subtitle_languages, created_at, updated_at)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
      ON CONFLICT(id) DO UPDATE SET
        name = excluded.name, kind = excluded.kind, enabled = excluded.enabled, priority = excluded.priority,
        movie_url = excluded.movie_url, series_url = excluded.series_url, headers = excluded.headers,
@@ -500,7 +438,6 @@ export function saveProvider(input) {
 export function deleteProvider(id) {
   const existing = get('SELECT * FROM providers WHERE id = ?', id);
   if (!existing) throw new ApiError(404, 'not_found', 'Provider not found.');
-  if (existing.builtin) throw new ApiError(400, 'bad_request', 'Built-in providers cannot be deleted — disable them instead.');
   run('DELETE FROM providers WHERE id = ?', id);
   return { id };
 }
@@ -533,7 +470,7 @@ function varsFor(row, season, episode) {
 
 /**
  * Resolves every browser-playable source for a title/episode.
- * - demo streams and streams from "direct" providers are verified, then wrapped in signed proxy URLs.
+ * - streams from "direct" providers are verified, then wrapped in signed proxy URLs.
  *   Sources that need no upstream headers also carry `directUrl`; the player asks consent before
  *   loading it directly and falls back to the signed proxy URL on failure.
  * - "embed" providers (if an admin adds one) are returned as iframe URLs, flagged mode: "embed".
@@ -547,28 +484,6 @@ export async function resolveSources(row, { season = null, episode = null } = {}
 
   for (let index = 0; index < providers.length; index++) {
     const p = providers[index];
-    if (p.kind === 'demo') {
-      if (row.source !== 'demo') continue;
-      const list = demoStreams(row.id, season, episode);
-      outcomes[index] = {
-        sources: list.map((s, streamIndex) => ({
-          id: `${p.id}:${streamIndex}`,
-          providerId: p.id,
-          providerName: p.name,
-          mode: 'direct',
-          kind: s.kind,
-          label: s.label,
-          quality: s.quality,
-          language: p.language || s.language || '',
-          subtitleLanguages: p.subtitleLanguages || [],
-          url: `/api/proxy?t=${signProxyToken(s.url, {})}`,
-          directUrl: s.url,
-          verified: 'demo',
-        })),
-      };
-      continue;
-    }
-
     const template = row.type === 'movie' ? p.movieUrl : p.seriesUrl;
     if (!template) continue;
     if (!row.tmdb_id) {
@@ -695,9 +610,6 @@ export async function testProviderDraft(input) {
 export async function testProviderById(id) {
   const p = getProvider(id);
   if (!p) throw new ApiError(404, 'not_found', 'Provider not found.');
-  if (p.kind === 'demo') {
-    return { ok: true, kind: 'demo', results: [{ target: 'Bundled streams', url: '', ok: true, detail: 'Demo streams are hand-verified H.264/AAC MP4 and adaptive HLS bundled with the catalog.' }] };
-  }
   if (!p.enabled) {
     // still testable while disabled: validateProviderInput would reject nothing here
   }

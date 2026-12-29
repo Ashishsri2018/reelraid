@@ -42,7 +42,7 @@ db.exec(`
     trailer_key TEXT,
     status TEXT NOT NULL DEFAULT 'Released',
     popularity REAL NOT NULL DEFAULT 0,
-    source TEXT NOT NULL DEFAULT 'demo',
+    source TEXT NOT NULL DEFAULT 'tmdb',
     seasons_count INTEGER NOT NULL DEFAULT 0,
     detail_synced_at INTEGER NOT NULL DEFAULT 0,
     added_at INTEGER NOT NULL
@@ -81,7 +81,7 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS providers (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('demo', 'direct', 'embed')),
+    kind TEXT NOT NULL CHECK (kind IN ('direct', 'embed')),
     enabled INTEGER NOT NULL DEFAULT 1,
     priority INTEGER NOT NULL DEFAULT 100,
     movie_url TEXT,
@@ -90,7 +90,6 @@ db.exec(`
     note TEXT NOT NULL DEFAULT '',
     language TEXT NOT NULL DEFAULT '',
     subtitle_languages TEXT NOT NULL DEFAULT '[]',
-    builtin INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   );
@@ -154,6 +153,43 @@ db.exec(`
   const providerCols = new Set(db.prepare('PRAGMA table_info(providers)').all().map((c) => c.name));
   if (!providerCols.has('language')) db.exec("ALTER TABLE providers ADD COLUMN language TEXT NOT NULL DEFAULT ''");
   if (!providerCols.has('subtitle_languages')) db.exec("ALTER TABLE providers ADD COLUMN subtitle_languages TEXT NOT NULL DEFAULT '[]'");
+}
+
+// Legacy databases carried a builtin flag and a demo provider kind. Rebuild the table without
+// either, dropping demo rows and any invalid kinds, then purge demo titles/reports.
+{
+  const sql = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'providers'").get()?.sql || '';
+  if (/builtin/i.test(sql) || /'demo'/.test(sql)) {
+    db.exec(`
+      DROP TABLE IF EXISTS providers_new;
+      CREATE TABLE providers_new (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('direct', 'embed')),
+        enabled INTEGER NOT NULL DEFAULT 1,
+        priority INTEGER NOT NULL DEFAULT 100,
+        movie_url TEXT,
+        series_url TEXT,
+        headers TEXT NOT NULL DEFAULT '{}',
+        note TEXT NOT NULL DEFAULT '',
+        language TEXT NOT NULL DEFAULT '',
+        subtitle_languages TEXT NOT NULL DEFAULT '[]',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      INSERT INTO providers_new (id, name, kind, enabled, priority, movie_url, series_url, headers, note, language, subtitle_languages, created_at, updated_at)
+        SELECT id, name, kind, enabled, priority, movie_url, series_url, headers, note, language, subtitle_languages, created_at, updated_at
+        FROM providers
+        WHERE id != 'demo' AND kind IN ('direct', 'embed');
+      DROP TABLE providers;
+      ALTER TABLE providers_new RENAME TO providers;
+    `);
+  }
+  db.exec(`
+    DELETE FROM reports WHERE provider_id = 'demo' OR title_id LIKE 'demo:%';
+    DELETE FROM providers WHERE id = 'demo' OR kind NOT IN ('direct', 'embed');
+    DELETE FROM titles WHERE source = 'demo' OR id LIKE 'demo:%';
+  `);
 }
 
 export function all(sql, ...params) {

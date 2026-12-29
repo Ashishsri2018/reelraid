@@ -12,9 +12,8 @@ export const STREMIO_TIMEOUT_MAX = 180;
 export const STREMIO_MAX_ADDONS = 20;
 export const STREMIO_MAX_STREAMS_PER_ADDON = 100;
 export const STREMIO_MAX_STREAM_SCAN = 300;
-export const STREMIO_MAX_CATALOGS_PER_ADDON = 4;
-export const STREMIO_MAX_CATALOG_ROWS = 6;
 export const STREMIO_MAX_CATALOG_ITEMS = 20;
+export const STREMIO_CATALOG_FETCH_CONCURRENCY = 6;
 export const STREMIO_STREAM_BODY_LIMIT = 2 * 1024 * 1024;
 export const STREMIO_CATALOG_BODY_LIMIT = 2 * 1024 * 1024;
 export const STREMIO_MANIFEST_BODY_LIMIT = 512 * 1024;
@@ -266,7 +265,6 @@ function normalizeCatalogs(raw, types) {
       name: cleanText(cat.name, 80) || id,
       requiredExtra,
     });
-    if (out.length >= 50) break;
   }
   return out;
 }
@@ -337,7 +335,6 @@ export function cleanStoredAddons(value) {
         name: cleanText(cat.name, 80) || cid,
         requiredExtra: cat.requiredExtra === true,
       });
-      if (catalogs.length >= 50) break;
     }
     out.push({
       url,
@@ -1076,14 +1073,11 @@ export async function fetchCatalogPage(
   }
 }
 
-/** Picks the home-page catalog rows: no required extra params, capped per addon and overall. */
-export function selectStremioCatalogs(addons, { maxPerAddon = STREMIO_MAX_CATALOGS_PER_ADDON, maxRows = STREMIO_MAX_CATALOG_ROWS } = {}) {
+/** Picks every home-page catalog row across active addons (skipping required-extra catalogs). */
+export function selectStremioCatalogs(addons) {
   const rows = [];
   for (const addon of cleanStoredAddons(addons)) {
-    if (!addon.catalogs.length) continue;
-    let used = 0;
     for (const catalog of addon.catalogs) {
-      if (used >= maxPerAddon || rows.length >= maxRows) break;
       if (catalog.requiredExtra) continue;
       const typeLabel = catalog.type === 'series' ? 'Series' : 'Movies';
       rows.push({
@@ -1091,9 +1085,7 @@ export function selectStremioCatalogs(addons, { maxPerAddon = STREMIO_MAX_CATALO
         catalog,
         title: `${addon.name} · ${catalog.name} · ${typeLabel}`,
       });
-      used += 1;
     }
-    if (rows.length >= maxRows) break;
   }
   return rows;
 }

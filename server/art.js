@@ -96,7 +96,7 @@ export function posterSvg({ title, year, type, tagline, rating }) {
   </g>
   <g font-family="${FONT}" transform="translate(48 ${Math.min(846, baseY + lines.length * lineHeight + 4)})">
     <rect x="0" y="-18" width="34" height="4" rx="2" fill="${palette.accent}"/>
-    <text x="0" y="14" font-size="16" font-weight="600" fill="#ffffff" opacity="0.72">${rating ? `★ ${Number(rating).toFixed(1)}` : 'Open Library'}</text>
+    <text x="0" y="14" font-size="16" font-weight="600" fill="#ffffff" opacity="0.72">${rating ? `★ ${Number(rating).toFixed(1)}` : 'Reelraid'}</text>
   </g>
 </svg>`;
 }

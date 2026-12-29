@@ -11,7 +11,7 @@ export function startServer() {
     const url = `http://localhost:${config.port}`;
     console.log(`\n  ${config.siteName} v${config.version} — ${url}`);
     console.log(`  catalog: ${stats.total} titles (${stats.movies} movies, ${stats.series} series, ${stats.episodes} episodes)`);
-    console.log(`  metadata: ${tmdbConfigured() ? 'TMDB enabled' : 'demo catalog only (set TMDB_API_KEY or TMDB_READ_TOKEN for TMDB)'}`);
+    console.log(`  metadata: ${tmdbConfigured() ? 'TMDB enabled' : 'TMDB not configured (set TMDB_API_KEY or TMDB_READ_TOKEN)'}`);
     if (config.adminTokenGenerated) {
       console.log(`  admin token generated — read it from ${config.dataDir}/admin-token.txt (never printed)`);
     } else if (process.env.ADMIN_TOKEN) {

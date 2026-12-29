@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { startTestServer, Session } from './helpers.mjs';
+import { startTestServer, seedCatalogFixture, Session } from './helpers.mjs';
 
 let srv;
 
@@ -28,6 +28,7 @@ function insertStremioRow({ id, tmdbId = null, imdbId = null, type = 'movie', sl
 
 before(async () => {
   srv = await startTestServer();
+  seedCatalogFixture(srv.dataDir);
 });
 
 after(async () => {
@@ -187,7 +188,7 @@ test('health, config, security headers and SPA shell', async () => {
 
 test('generated poster/backdrop art serves SVG for known and unknown ids', async () => {
   const s = new Session(srv.base);
-  const poster = await s.get('/api/art/poster/demo%3Asintel.svg');
+  const poster = await s.get('/api/art/poster/tmdb%3Amovie%3A7002.svg');
   assert.equal(poster.status, 200);
   assert.match(poster.headers.get('content-type'), /^image\/svg\+xml/);
   assert.match(poster.text, /^<svg/);
@@ -206,34 +207,11 @@ test('generated poster/backdrop art serves SVG for known and unknown ids', async
 /* Home, browse, genres, search                                        */
 /* ------------------------------------------------------------------ */
 
-test('home returns the demo library rows, billboard and an anonymous client cookie', async () => {
+test('home returns an empty TMDB fallback when TMDB is disabled and sets an anonymous client cookie', async () => {
   const s = new Session(srv.base);
   const res = await s.get('/api/home');
   assert.equal(res.status, 200);
-  assert.equal(res.json.tmdb, false);
-  assert.deepEqual(
-    res.json.rows.map((r) => r.key),
-    ['demo_movies', 'demo_series', 'demo_shorts', 'demo_new', 'demo_top'],
-  );
-  const byKey = Object.fromEntries(res.json.rows.map((r) => [r.key, r]));
-  assert.equal(byKey.demo_movies.items.length, 8);
-  assert.equal(byKey.demo_series.items.length, 2);
-  assert.equal(byKey.demo_shorts.items.length, 8);
-  assert.equal(byKey.demo_new.items.length, 10);
-  assert.equal(byKey.demo_top.items.length, 10);
-  assert.equal(byKey.demo_movies.items[0].title, 'Big Buck Bunny');
-  assert.equal(res.json.billboard.length, 5);
-  for (const slide of res.json.billboard) {
-    assert.ok(slide.title && slide.slug && slide.overview && slide.backdrop);
-  }
-
-  const card = byKey.demo_movies.items[0];
-  assert.equal(card.id, 'demo:big-buck-bunny');
-  assert.equal(card.slug, 'big-buck-bunny-2008');
-  assert.equal(card.type, 'movie');
-  assert.equal(card.source, 'demo');
-  assert.match(card.poster, /^\/api\/art\/poster\//);
-  assert.match(card.backdrop, /^\/api\/art\/backdrop\//);
+  assert.deepEqual(res.json, { billboard: [], rows: [], tmdb: false });
 
   assert.equal(res.setCookies.length, 1);
   assert.match(res.setCookies[0], /^rr_cid=[0-9a-f-]{36}\.[A-Za-z0-9_-]+;/); // signed cookie: <uuid>.<hmac> (L8)
@@ -365,7 +343,7 @@ test('title detail serves movies and series with seasons and episodes', async ()
 
   const movie = await s.get('/api/titles/sintel-2010');
   assert.equal(movie.status, 200);
-  assert.equal(movie.json.id, 'demo:sintel');
+  assert.equal(movie.json.id, 'tmdb:movie:7002');
   assert.equal(movie.json.title, 'Sintel');
   assert.equal(movie.json.type, 'movie');
   assert.equal(movie.json.year, 2010);
@@ -378,10 +356,10 @@ test('title detail serves movies and series with seasons and episodes', async ()
   assert.deepEqual(movie.json.episodes, []);
   assert.ok(Array.isArray(movie.json.similar));
   assert.ok(movie.json.similar.length > 0);
-  assert.ok(movie.json.similar.every((i) => i.type === 'movie' && i.id !== 'demo:sintel'));
+  assert.ok(movie.json.similar.every((i) => i.type === 'movie' && i.id !== 'tmdb:movie:7002'));
 
   // Lookup by internal id works the same as by slug.
-  const byId = await s.get('/api/titles/demo%3Asintel');
+  const byId = await s.get('/api/titles/tmdb%3Amovie%3A7002');
   assert.equal(byId.status, 200);
   assert.equal(byId.json.slug, 'sintel-2010');
 
@@ -405,7 +383,7 @@ test('title detail serves movies and series with seasons and episodes', async ()
 
   const season1 = await s.get('/api/titles/pioneer-one-2011/season/1');
   assert.equal(season1.status, 200);
-  assert.equal(season1.json.titleId, 'demo:pioneer-one');
+  assert.equal(season1.json.titleId, 'tmdb:series:7101');
   assert.equal(season1.json.season, 1);
   assert.equal(season1.json.episodes.length, 2);
 
@@ -432,71 +410,50 @@ test('title detail serves movies and series with seasons and episodes', async ()
 /* Sources                                                             */
 /* ------------------------------------------------------------------ */
 
-test('movie sources are signed proxy URLs for verified demo streams', async () => {
+test('movie sources resolve to the seeded embed providers with TMDB ids', async () => {
   const s = new Session(srv.base);
   await s.get('/api/list');
 
   const res = await s.get('/api/titles/sintel-2010/sources');
   assert.equal(res.status, 200);
-  assert.equal(res.json.titleId, 'demo:sintel');
+  assert.equal(res.json.titleId, 'tmdb:movie:7002');
   assert.equal(res.json.type, 'movie');
   assert.equal(res.json.season, null);
   assert.equal(res.json.episode, null);
-  // Demo titles carry no TMDB id, so every seeded embed provider reports why it was skipped.
-  assert.equal(res.json.skipped.length, 17);
-  assert.ok(res.json.skipped.every((s) => s.reason === 'needs a TMDB id' && s.providerId !== 'demo'));
-  assert.equal(res.json.sources.length, 2);
-
-  const [hd, sd] = res.json.sources;
-  assert.deepEqual(
-    { id: hd.id, providerId: hd.providerId, providerName: hd.providerName, mode: hd.mode, kind: hd.kind, label: hd.label, quality: hd.quality, verified: hd.verified, language: hd.language, subtitleLanguages: hd.subtitleLanguages },
-    { id: 'demo:0', providerId: 'demo', providerName: 'Open Library', mode: 'direct', kind: 'mp4', label: 'MP4 · 872p', quality: '872p', verified: 'demo', language: 'en', subtitleLanguages: [] },
+  assert.deepEqual(res.json.skipped, []);
+  assert.equal(res.json.sources.length, 17);
+  assert.ok(
+    res.json.sources.every(
+      (x) =>
+        x.mode === 'embed' &&
+        x.kind === 'embed' &&
+        x.label === 'External player' &&
+        x.quality === 'Auto' &&
+        x.verified === 'embed' &&
+        x.language === '' &&
+        Array.isArray(x.subtitleLanguages) &&
+        x.subtitleLanguages.length === 0,
+    ),
   );
-  assert.equal(sd.language, 'en');
-  assert.deepEqual(sd.subtitleLanguages, []);
-  const hdPayload = decodeProxyToken(hd.url);
-  assert.equal(hdPayload.u, 'https://archive.org/download/Sintel/sintel-2048-stereo.mp4');
-  assert.deepEqual(hdPayload.h, {});
-  assert.equal(hd.directUrl, hdPayload.u);
-  const sdPayload = decodeProxyToken(sd.url);
-  assert.equal(sdPayload.u, 'https://archive.org/download/Sintel/sintel-2048-stereo_512kb.mp4');
-  assert.equal(sd.directUrl, sdPayload.u);
-  assert.equal(sd.label, 'MP4 · 240p');
-
-  const tos = await s.get('/api/titles/tears-of-steel-2012/sources');
-  assert.equal(tos.status, 200);
-  assert.deepEqual(tos.json.sources.map((x) => [x.kind, x.label, x.quality]), [
-    ['hls', 'HLS · Adaptive', 'Auto'],
-    ['mp4', 'MP4 · 360p', '360p'],
-  ]);
-  assert.equal(
-    decodeProxyToken(tos.json.sources[0].url).u,
-    'https://demo.unified-streaming.com/k8s/features/stable/video/tears-of-steel/tears-of-steel.ism/.m3u8',
-  );
-  assert.equal(tos.json.sources[0].directUrl, decodeProxyToken(tos.json.sources[0].url).u);
-  assert.equal(
-    decodeProxyToken(tos.json.sources[1].url).u,
-    'https://archive.org/download/Tears-of-Steel/tears_of_steel_720p.mp4',
-  );
-  assert.equal(tos.json.sources[1].directUrl, decodeProxyToken(tos.json.sources[1].url).u);
-  assert.ok(tos.json.sources.every((s) => s.language === 'en' && Array.isArray(s.subtitleLanguages) && s.subtitleLanguages.length === 0));
+  assert.equal(res.json.sources[0].providerId, 'vidfast');
+  assert.equal(res.json.sources[0].providerName, 'VidFast');
+  assert.equal(res.json.sources[0].url, 'https://vidfast.vc/movie/7002');
+  assert.equal(res.json.sources.at(-1).providerId, 'anyembed');
+  assert.equal(res.json.sources.at(-1).url, 'https://anyembed.xyz/embed/tmdb-movie-7002');
 });
 
 test('public providers endpoint lists enabled providers with language metadata and no private fields', async () => {
   const s = new Session(srv.base);
   const res = await s.get('/api/providers');
   assert.equal(res.status, 200);
-  assert.equal(res.json.providers.length, 18);
-  const demo = res.json.providers[0];
-  assert.deepEqual(demo, { id: 'demo', name: 'Open Library', kind: 'demo', priority: 1, language: 'en', subtitleLanguages: [] });
-  const seeds = res.json.providers.slice(1);
-  assert.deepEqual(seeds.map((p) => p.id), ['vidfast', 'vidnest', 'vidrift', 'vidcine', 'cinezo', 'vidcore', 'vidy', 'videm', 'vidbolt', 'vidsrc', 'vidlink', '2embed', 'autoembed', 'vixsrc', 'multiembed', 'vidprime', 'anyembed']);
+  assert.equal(res.json.providers.length, 17);
+  assert.deepEqual(res.json.providers.map((p) => p.id), ['vidfast', 'vidnest', 'vidrift', 'vidcine', 'cinezo', 'vidcore', 'vidy', 'videm', 'vidbolt', 'vidsrc', 'vidlink', '2embed', 'autoembed', 'vixsrc', 'multiembed', 'vidprime', 'anyembed']);
   for (const p of res.json.providers) {
     assert.deepEqual(Object.keys(p).sort(), ['id', 'kind', 'language', 'name', 'priority', 'subtitleLanguages']);
     assert.ok(!('movieUrl' in p) && !('seriesUrl' in p) && !('headers' in p) && !('note' in p));
     assert.ok(Array.isArray(p.subtitleLanguages));
   }
-  assert.ok(seeds.every((p) => p.kind === 'embed' && p.language === '' && p.subtitleLanguages.length === 0));
+  assert.ok(res.json.providers.every((p) => p.kind === 'embed' && p.language === '' && p.subtitleLanguages.length === 0));
 });
 
 test('series sources require season and episode and resolve per episode', async () => {
@@ -517,32 +474,24 @@ test('series sources require season and episode and resolve per episode', async 
   assert.equal(ep1.status, 200);
   assert.equal(ep1.json.season, 1);
   assert.equal(ep1.json.episode, 1);
-  assert.equal(ep1.json.sources.length, 1);
-  assert.equal(ep1.json.sources[0].label, 'MP4 · 480p');
-  assert.equal(
-    decodeProxyToken(ep1.json.sources[0].url).u,
-    'https://archive.org/download/pioneer-one/data/season%201/01.mp4',
-  );
+  assert.equal(ep1.json.sources.length, 17);
+  assert.equal(ep1.json.sources[0].url, 'https://vidfast.vc/tv/7101/1/1');
+  assert.equal(ep1.json.sources.at(-1).url, 'https://anyembed.xyz/embed/tmdb-tv-7101-1-1');
 
   const ep2 = await s.get('/api/titles/pioneer-one-2011/sources?season=1&episode=2');
   assert.equal(ep2.status, 200);
-  assert.equal(
-    decodeProxyToken(ep2.json.sources[0].url).u,
-    'https://archive.org/download/pioneer-one/data/season%201/02.mp4',
-  );
+  assert.equal(ep2.json.sources.length, 17);
+  assert.equal(ep2.json.sources[0].url, 'https://vidfast.vc/tv/7101/1/2');
 
-  const epNone = await s.get('/api/titles/pioneer-one-2011/sources?season=1&episode=99');
-  assert.equal(epNone.status, 200);
-  assert.deepEqual(epNone.json.sources, []);
-  assert.ok(epNone.json.skipped.every((x) => x.reason === 'needs a TMDB id'));
+  const ep99 = await s.get('/api/titles/pioneer-one-2011/sources?season=1&episode=99');
+  assert.equal(ep99.status, 200);
+  assert.equal(ep99.json.sources.length, 17);
+  assert.equal(ep99.json.sources[0].url, 'https://vidfast.vc/tv/7101/1/99');
 
   const llm = await s.get('/api/titles/caminandes-2013/sources?season=1&episode=3');
   assert.equal(llm.status, 200);
-  assert.equal(llm.json.sources.length, 1);
-  assert.equal(
-    decodeProxyToken(llm.json.sources[0].url).u,
-    'https://archive.org/download/CaminandesLlamigos/Caminandes_%20Llamigos-1080p.mp4',
-  );
+  assert.equal(llm.json.sources.length, 17);
+  assert.equal(llm.json.sources[0].url, 'https://vidfast.vc/tv/7102/1/3');
 
   const unknown = await s.get('/api/titles/nope/sources');
   assert.equal(unknown.status, 404);
@@ -562,7 +511,7 @@ test('watchlist is isolated per anonymous cookie and toggles cleanly', async () 
 
   const on = await a.post('/api/watchlist/sintel-2010');
   assert.equal(on.status, 200);
-  assert.deepEqual(on.json, { titleId: 'demo:sintel', inWatchlist: true });
+  assert.deepEqual(on.json, { titleId: 'tmdb:movie:7002', inWatchlist: true });
 
   const listA = await a.get('/api/list');
   assert.equal(listA.json.watchlist.length, 1);
@@ -579,7 +528,7 @@ test('watchlist is isolated per anonymous cookie and toggles cleanly', async () 
   assert.equal(detailB.json.inWatchlist, false);
 
   const off = await a.post('/api/watchlist/sintel-2010');
-  assert.deepEqual(off.json, { titleId: 'demo:sintel', inWatchlist: false });
+  assert.deepEqual(off.json, { titleId: 'tmdb:movie:7002', inWatchlist: false });
   assert.deepEqual((await a.get('/api/list')).json.watchlist, []);
 
   const missing = await a.post('/api/watchlist/nope');
@@ -588,7 +537,7 @@ test('watchlist is isolated per anonymous cookie and toggles cleanly', async () 
 
   // Series can be saved too, and a fresh client can save by slug.
   const series = await b.post('/api/watchlist/pioneer-one-2011');
-  assert.deepEqual(series.json, { titleId: 'demo:pioneer-one', inWatchlist: true });
+  assert.deepEqual(series.json, { titleId: 'tmdb:series:7101', inWatchlist: true });
   assert.equal((await b.get('/api/list')).json.watchlist[0].title, 'Pioneer One');
 });
 
@@ -598,7 +547,7 @@ test('progress tracks movies and series, resumes episodes and hides finished ite
 
   const saved = await s.post('/api/progress', { titleId: 'sintel-2010', position: 60, duration: 600 });
   assert.equal(saved.status, 200);
-  assert.deepEqual(saved.json, { titleId: 'demo:sintel', season: 0, episode: 0, position: 60, duration: 600 });
+  assert.deepEqual(saved.json, { titleId: 'tmdb:movie:7002', season: 0, episode: 0, position: 60, duration: 600 });
 
   let list = (await s.get('/api/list')).json;
   assert.equal(list.continue.length, 1);
@@ -624,7 +573,7 @@ test('progress tracks movies and series, resumes episodes and hides finished ite
   // Series progress is per episode.
   const ep2 = await s.post('/api/progress', { titleId: 'pioneer-one-2011', season: 1, episode: 2, position: 150, duration: 1000 });
   assert.equal(ep2.status, 200);
-  assert.deepEqual(ep2.json, { titleId: 'demo:pioneer-one', season: 1, episode: 2, position: 150, duration: 1000 });
+  assert.deepEqual(ep2.json, { titleId: 'tmdb:series:7101', season: 1, episode: 2, position: 150, duration: 1000 });
 
   list = (await s.get('/api/list')).json;
   assert.equal(list.continue.length, 2);
@@ -649,7 +598,7 @@ test('progress tracks movies and series, resumes episodes and hides finished ite
   assert.equal(detail.progress.episodeName, 'Earthfall');
 
   list = (await s.get('/api/list')).json;
-  const pioneerEntry = list.continue.find((i) => i.id === 'demo:pioneer-one');
+  const pioneerEntry = list.continue.find((i) => i.id === 'tmdb:series:7101');
   assert.equal(pioneerEntry.progress.season, 1);
   assert.equal(pioneerEntry.progress.episode, 2);
   assert.equal(pioneerEntry.progress.percent, 15);
@@ -657,7 +606,7 @@ test('progress tracks movies and series, resumes episodes and hides finished ite
   // A movie watched past 95% drops out of Continue Watching.
   await s.post('/api/progress', { titleId: 'sintel-2010', position: 590, duration: 600 });
   list = (await s.get('/api/list')).json;
-  assert.deepEqual(list.continue.map((i) => i.id), ['demo:pioneer-one']);
+  assert.deepEqual(list.continue.map((i) => i.id), ['tmdb:series:7101']);
   detail = (await s.get('/api/titles/sintel-2010')).json;
   assert.equal(detail.progress.finished, true);
 
@@ -692,7 +641,7 @@ test('progress tracks movies and series, resumes episodes and hides finished ite
   // Removing progress clears all episodes of the title for this client only.
   const removed = await s.del('/api/progress/pioneer-one-2011');
   assert.equal(removed.status, 200);
-  assert.deepEqual(removed.json, { titleId: 'demo:pioneer-one' });
+  assert.deepEqual(removed.json, { titleId: 'tmdb:series:7101' });
   assert.deepEqual((await s.get('/api/list')).json.continue, []);
   assert.equal((await s.get('/api/titles/pioneer-one-2011')).json.progress, null);
 
@@ -706,11 +655,11 @@ test('reports accept movie and series feedback and validate the payload', async 
 
   const movieReport = await s.post('/api/reports', {
     titleId: 'sintel-2010',
-    providerId: 'demo',
+    providerId: 'vidfast',
     note: '  Audio drifts around the five minute mark.  ',
   });
   assert.equal(movieReport.status, 201);
-  assert.equal(movieReport.json.titleId, 'demo:sintel');
+  assert.equal(movieReport.json.titleId, 'tmdb:movie:7002');
   assert.ok(Number.isInteger(movieReport.json.id) && movieReport.json.id > 0);
 
   const seriesReport = await s.post('/api/reports', {
@@ -720,7 +669,7 @@ test('reports accept movie and series feedback and validate the payload', async 
     note: 'Subtitles out of sync.',
   });
   assert.equal(seriesReport.status, 201);
-  assert.equal(seriesReport.json.titleId, 'demo:pioneer-one');
+  assert.equal(seriesReport.json.titleId, 'tmdb:series:7101');
   assert.ok(seriesReport.json.id > movieReport.json.id);
 
   const missingTitle = await s.post('/api/reports', { titleId: 'nope', note: 'x' });

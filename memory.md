@@ -268,3 +268,23 @@ Running log of changes shipped each session.
 
 - `node --no-warnings --test tests/waf.test.mjs`: 5/5 pass.
 - Fight Club (TMDB 550) all 17 embed providers probed via localhost: 12 reachable (200), 5 blocked/error (`vidrift` 403, `videm` 403, `vidbolt` 404, `vixsrc` 403 Cloudflare challenge, `multiembed` 403 Cloudflare + XFO). Demo MP4 + HLS streams verified via `/api/proxy` range requests + `ffprobe` without downloading full movies.
+
+## 2026-12-29 — Home TMDB fallback, all Stremio catalogs, demo removal
+
+### What changed
+
+- **Demo removed end-to-end**: deleted `server/demo.js`; dropped `SEED_DEMO` config and env example; `scripts/seed.js` seeds embed providers only; fresh schema defaults `titles.source` to `tmdb` and `providers.kind` allows only `direct|embed`; legacy DB migration rebuilds `providers` without `builtin`/`demo`, purges `demo` providers/titles/reports. Removed demo provider restrictions, serialization, stream resolution and admin/settings/WAF UI branches.
+- **Home TMDB fallback**: `getHome()` awaits `refreshCollections()` when TMDB is configured (TTL + in-flight dedupe), syncing movie/series/anime scopes in parallel and returning cached collection rows/billboard; unconfigured TMDB returns `{ billboard: [], rows: [], tmdb: false }`. `/api/home` rate-limited 120/min per IP. Client renders default home with an empty-state guidance card when no billboard/rows/continue exist.
+- **Stremio all catalogs**: `selectStremioCatalogs` returns every non-required-extra catalog across active addons (removed 4-per-addon / 6-row / 50-stored caps); client fetches at concurrency `STREMIO_CATALOG_FETCH_CONCURRENCY = 6` and raises the Stremio catalog SWR cache to 128 entries. Stremio rows replace default home only while at least one row section renders; otherwise TMDB home stays visible with a status note explaining off/no-enabled/catalog failure/empty results.
+- **Tests/fixtures**: `seedCatalogFixture(dataDir)` inserts 10 TMDB-shaped rows directly into temp DBs (8 movies, 2 series, 5 episodes) with fresh sync markers; API/admin/providers/lazy-catalog/stremio/prefs/waf tests updated for fixture ids, 17 embed providers, empty TMDB home, full cold-home collection sync, all-catalog selection and >50 catalog addons.
+- **Docs**: README, architecture, known-issues, .env.example, memory updated; generated art fallback label now `Reelraid`.
+
+### Verification
+
+- `npm test`: 135/135 pass.
+- `npm run build`: 13 files emitted (11 minified), full CSS inlined into `dist/public/index.html`.
+- `git diff --check` clean; demo footprint grep only leaves intentional legacy-purge strings in `server/db.js` and doc references to demo removal.
+
+### Decisions / open follow-ups
+
+- Commit on `main`; no push/deploy unless requested.

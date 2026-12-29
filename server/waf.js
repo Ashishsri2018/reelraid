@@ -402,7 +402,7 @@ export async function probeEmbed(url, headers = {}, { useCache = true } = {}) {
 
 /**
  * Adds `embedProbe` to every embed source in place, in parallel.
- * Direct/demo sources are untouched. Provider headers live on a non-enumerable `_probeHeaders`
+ * Direct sources are untouched. Provider headers live on a non-enumerable `_probeHeaders`
  * property set by resolveSources so they are never serialized to the browser.
  */
 export async function annotateEmbedSources(sources, { useCache = true } = {}) {

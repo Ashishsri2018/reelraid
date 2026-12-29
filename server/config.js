@@ -128,7 +128,6 @@ export const config = {
   collectionsTtlMs: hours(env.COLLECTIONS_TTL_HOURS, 6),
   detailTtlMs: hours(env.DETAIL_TTL_HOURS, 24 * 7),
   seasonTtlMs: hours(env.SEASON_TTL_HOURS, 24 * 7),
-  seedDemo: env.SEED_DEMO !== 'false',
   seedEmbeds: env.SEED_EMBED_PROVIDERS !== 'false',
   proxyTokenTtlMs: hours(env.PROXY_TOKEN_TTL_HOURS, 24),
   proxyConnectTimeoutMs: positiveInt(env.PROXY_CONNECT_TIMEOUT_MS, 20000, 100, 120000),

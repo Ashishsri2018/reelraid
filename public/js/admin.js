@@ -381,7 +381,7 @@ export function adminView(el, ctx) {
         'div',
         { class: 'stat-grid' },
         statCard('Titles', c.total, `${c.movies} movies · ${c.series} series`),
-        statCard('Episodes', c.episodes, `${c.demo} demo titles · ${c.tmdb} TMDB titles`),
+        statCard('Episodes', c.episodes, `${c.tmdb} TMDB titles in catalog`),
         statCard('Providers', `${ov.providers.enabled} / ${ov.providers.total}`, `${ov.providers.direct} direct · ${ov.providers.embed} embed`),
         statCard('Open reports', ov.reportsOpen, 'submitted from the site', ov.reportsOpen ? 'stat-warn' : ''),
         statCard('Watchlist saves', ov.watchlistEntries, 'across all browsers'),
@@ -420,7 +420,6 @@ export function adminView(el, ctx) {
             h('li', null, 'Every direct provider URL is fetched first — HTTP range check plus ffprobe codec allowlist (H.264, VP8, VP9, AV1 video; AAC, MP3, Opus, Vorbis, FLAC audio).'),
             h('li', null, 'Streams that fail the check are hidden from the site and listed under the player as skipped with a reason.'),
             h('li', null, 'Every source carries a signed /api/proxy URL (HLS manifests rewritten, range passthrough for MP4). Sources that need no upstream headers also offer a direct link: the player asks the viewer first, remembers the choice for the tab, and retries the same source through the proxy if the direct link fails.'),
-            h('li', null, 'The bundled Open Library titles are hand-verified and always available with no extra setup.'),
           ),
         ),
       ),
@@ -526,17 +525,14 @@ export function adminView(el, ctx) {
       'Edit',
     );
 
-    const actions = [toggleBtn, testBtn, editBtn];
-    if (!p.builtin) {
-      const delBtn = h(
-        'button',
-        { class: 'btn btn-ghost btn-sm btn-danger-ghost', type: 'button' },
-        icon('trash', 16),
-        'Delete',
-      );
-      delBtn.addEventListener('click', () => openDeleteModal(p));
-      actions.push(delBtn);
-    }
+    const delBtn = h(
+      'button',
+      { class: 'btn btn-ghost btn-sm btn-danger-ghost', type: 'button' },
+      icon('trash', 16),
+      'Delete',
+    );
+    delBtn.addEventListener('click', () => openDeleteModal(p));
+    const actions = [toggleBtn, testBtn, editBtn, delBtn];
 
     const kindBadgeClass = p.kind === 'direct' ? 'badge-ok' : p.kind === 'embed' ? 'badge-soft' : 'badge-accent';
     const languageMeta = [];
@@ -556,7 +552,6 @@ export function adminView(el, ctx) {
           { class: 'provider-name-row' },
           h('span', { class: 'provider-name' }, p.name),
           h('span', { class: `badge ${kindBadgeClass}` }, p.kind),
-          p.builtin ? h('span', { class: 'badge' }, 'builtin') : null,
           h('span', { class: 'provider-priority' }, `priority ${p.priority}`),
           !p.enabled ? h('span', { class: 'badge badge-soft' }, 'disabled') : null,
         ),
@@ -618,7 +613,6 @@ export function adminView(el, ctx) {
   }
 
   function openProviderModal(existing) {
-    const builtin = Boolean(existing?.builtin);
     const isEdit = Boolean(existing);
 
     const field = (labelText, inputEl, hintText) =>
@@ -644,12 +638,11 @@ export function adminView(el, ctx) {
       type: 'text',
       value: existing?.name || '',
       placeholder: 'My Stream CDN',
-      disabled: builtin,
       maxlength: '60',
     });
     const kindSelect = h(
       'select',
-      { class: 'select', disabled: builtin },
+      { class: 'select' },
       h('option', { value: 'direct', selected: (existing?.kind || 'direct') === 'direct' }, 'Direct — MP4 / WebM / HLS verified (direct when header-free, proxy fallback)'),
       h('option', { value: 'embed', selected: existing?.kind === 'embed' }, 'Embed — third-party iframe'),
     );
@@ -658,7 +651,6 @@ export function adminView(el, ctx) {
       type: 'text',
       value: existing?.movieUrl || '',
       placeholder: 'https://cdn.example.com/movie/{tmdb}.mp4',
-      disabled: builtin,
       spellcheck: 'false',
     });
     const seriesInput = h('input', {
@@ -666,14 +658,12 @@ export function adminView(el, ctx) {
       type: 'text',
       value: existing?.seriesUrl || '',
       placeholder: 'https://cdn.example.com/series/{tmdb}/s{season}e{episode}.m3u8',
-      disabled: builtin,
       spellcheck: 'false',
     });
     const headersInput = h('textarea', {
       class: 'input mono',
       rows: '3',
       placeholder: '{"Referer": "https://example.com/"}',
-      disabled: builtin,
       spellcheck: 'false',
     });
     headersInput.value = existing ? JSON.stringify(existing.headers || {}, null, 2) : '{}';
@@ -694,7 +684,6 @@ export function adminView(el, ctx) {
       maxlength: '16',
       spellcheck: 'false',
       autocomplete: 'off',
-      disabled: builtin,
     });
     const subtitlesInput = h('input', {
       class: 'input',
@@ -704,28 +693,21 @@ export function adminView(el, ctx) {
       maxlength: '200',
       spellcheck: 'false',
       autocomplete: 'off',
-      disabled: builtin,
     });
     const noteInput = h('textarea', {
       class: 'input',
       rows: '2',
       maxlength: '300',
       placeholder: 'Where this stream comes from',
-      disabled: builtin,
     });
     noteInput.value = existing?.note || '';
 
     const errBox = h('p', { class: 'form-error hidden' });
     const resultBox = h('div', { class: 'provider-test-result hidden' });
     const saveBtn = h('button', { class: 'btn btn-primary', type: 'button' }, isEdit ? 'Save changes' : 'Add provider');
-    const testBtn = builtin
-      ? null
-      : h('button', { class: 'btn btn-ghost', type: 'button' }, icon('refresh', 18), 'Test template');
+    const testBtn = h('button', { class: 'btn btn-ghost', type: 'button' }, icon('refresh', 18), 'Test template');
 
     function buildPayload() {
-      if (builtin) {
-        return { id: existing.id, priority: Number(priorityInput.value), enabled: enabledInput.checked };
-      }
       const payload = {
         name: nameInput.value.trim(),
         kind: kindSelect.value,
@@ -745,41 +727,36 @@ export function adminView(el, ctx) {
     const form = h(
       'div',
       { class: 'form provider-form' },
-      builtin ? h('p', { class: 'form-hint' }, 'Built-in provider — only priority and enabled can be changed.') : null,
       h(
         'div',
         { class: 'form-grid' },
         isEdit ? null : field('ID (optional)', idInput, 'URL-safe short name; generated from the name when blank.'),
         field('Name', nameInput),
       ),
-      builtin ? null : field('Kind', kindSelect),
-      builtin
-        ? null
-        : field(
-            'Movie URL template',
-            movieInput,
-            'Must contain {tmdb}, {imdb} or {id}. Leave blank if this provider has no movies.',
-          ),
-      builtin
-        ? null
-        : field(
-            'Series URL template',
-            seriesInput,
-            'Must contain {tmdb}/{imdb}/{id} plus {season} and {episode}. Leave blank if this provider has no series.',
-          ),
-      builtin ? null : field('Upstream headers (JSON)', headersInput, 'Optional. Allowed keys: Referer, User-Agent, Origin, Accept-Language.'),
+      field('Kind', kindSelect),
+      field(
+        'Movie URL template',
+        movieInput,
+        'Must contain {tmdb}, {imdb} or {id}. Leave blank if this provider has no movies.',
+      ),
+      field(
+        'Series URL template',
+        seriesInput,
+        'Must contain {tmdb}/{imdb}/{id} plus {season} and {episode}. Leave blank if this provider has no series.',
+      ),
+      field('Upstream headers (JSON)', headersInput, 'Optional. Allowed keys: Referer, User-Agent, Origin, Accept-Language.'),
       h(
         'div',
         { class: 'form-grid' },
         field(
           'Stream language',
           languageInput,
-          builtin ? 'Built-in provider language is fixed.' : 'Optional ISO code like en or pt-br; ranks sources for viewer preferences.',
+          'Optional ISO code like en or pt-br; ranks sources for viewer preferences.',
         ),
         field(
           'Subtitle languages',
           subtitlesInput,
-          builtin ? 'Built-in provider offers no subtitle tags.' : 'Optional comma-separated codes, e.g. en, es, pt-br.',
+          'Optional comma-separated codes, e.g. en, es, pt-br.',
         ),
       ),
       h(
@@ -793,7 +770,7 @@ export function adminView(el, ctx) {
           h('span', { class: 'checkbox-row' }, enabledInput, h('span', null, 'List streams from this provider')),
         ),
       ),
-      builtin ? null : field('Note', noteInput),
+      field('Note', noteInput),
       resultBox,
       errBox,
     );
@@ -996,7 +973,7 @@ export function adminView(el, ctx) {
       h(
         'div',
         { class: 'stat-grid stat-grid-compact' },
-        statCard('Demo library', c.demo, 'bundled, hand-verified streams'),
+        statCard('Titles', c.total, `${c.movies} movies · ${c.series} series`),
         statCard('TMDB titles', c.tmdb, 'live metadata rows'),
         statCard('Episodes', c.episodes, 'across all series'),
       ),
@@ -1011,7 +988,7 @@ export function adminView(el, ctx) {
           h(
             'p',
             null,
-            'Add TMDB_API_KEY (v3 key) or TMDB_READ_TOKEN (v4 read access token) to .env and restart the server to turn on live collections, search, details and seasons. The demo library works without it.',
+            'Add TMDB_API_KEY (v3 key) or TMDB_READ_TOKEN (v4 read access token) to .env and restart the server to turn on live collections, search, details and seasons. The catalog stays empty until TMDB is configured.',
           ),
         ),
       );

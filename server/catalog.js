@@ -2,7 +2,6 @@ import { config, tmdbConfigured } from './config.js';
 import { all, get, run, transaction, getMeta, setMeta } from './db.js';
 import { ApiError, slugify, parseJson, clamp, toInt } from './util.js';
 import { tmdb, mapTmdb, mapTmdbSeason, TmdbError } from './tmdb.js';
-import { DEMO_TITLES } from './demo.js';
 
 const COLLECTIONS = [
   { key: 'trending_movies', label: 'Trending Movies', type: 'movie', load: () => tmdb.trending('movie') },
@@ -68,7 +67,7 @@ function uniqueSlug(base, selfId) {
 }
 
 function slugFor(t) {
-  const tail = t.tmdb_id ? `${t.type === 'movie' ? 'm' : 's'}${t.tmdb_id}` : `d${slugify(t.id.replace(/^demo:/, ''))}`;
+  const tail = t.tmdb_id ? `${t.type === 'movie' ? 'm' : 's'}${t.tmdb_id}` : slugify(t.id);
   return `${slugify(t.title)}-${t.year || 'na'}-${tail}`;
 }
 
@@ -195,101 +194,6 @@ export function serializeEpisode(titleRow, ep) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Demo seeding                                                        */
-/* ------------------------------------------------------------------ */
-
-export function seedDemoCatalog() {
-  const baseTime = Date.now();
-  transaction(() => {
-    DEMO_TITLES.forEach((d, index) => {
-      const id = `demo:${d.key}`;
-      const existing = get('SELECT id, slug, added_at FROM titles WHERE id = ?', id);
-      const slug = existing?.slug || uniqueSlug(d.slug, id);
-      const type = d.type === 'series' ? 'series' : 'movie';
-      const eps = d.episodes || [];
-      const seasonsCount = type === 'series' ? new Set(eps.map((e) => e.season)).size : 0;
-
-      run(
-        `INSERT INTO titles (
-           id, tmdb_id, imdb_id, type, slug, title, original_title, overview, tagline,
-           release_date, year, runtime, rating, votes, genres, poster_path, backdrop_path,
-           trailer_key, status, popularity, source, seasons_count, detail_synced_at, added_at
-         ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-         ON CONFLICT(id) DO UPDATE SET
-           title = excluded.title, original_title = excluded.original_title, overview = excluded.overview,
-           tagline = excluded.tagline, release_date = excluded.release_date, year = excluded.year,
-           runtime = excluded.runtime, rating = excluded.rating, votes = excluded.votes,
-           genres = excluded.genres, popularity = excluded.popularity, type = excluded.type,
-           seasons_count = excluded.seasons_count, source = 'demo'`,
-        id,
-        null,
-        null,
-        type,
-        slug,
-        d.title,
-        d.title,
-        d.overview || '',
-        d.tagline || '',
-        d.releaseDate || null,
-        d.year || Number.parseInt(String(d.releaseDate || '').slice(0, 4), 10) || null,
-        d.runtime ?? null,
-        d.rating ?? 0,
-        d.votes ?? 0,
-        JSON.stringify(d.genres || []),
-        null,
-        null,
-        null,
-        'Released',
-        d.popularity ?? 50,
-        'demo',
-        seasonsCount,
-        baseTime,
-        existing?.added_at || baseTime - index * 60_000,
-      );
-
-      if (type === 'series') {
-        run('DELETE FROM episodes WHERE title_id = ?', id);
-        run('DELETE FROM seasons WHERE title_id = ?', id);
-        const bySeason = new Map();
-        for (const ep of eps) {
-          if (!bySeason.has(ep.season)) bySeason.set(ep.season, []);
-          bySeason.get(ep.season).push(ep);
-        }
-        for (const [season, list] of bySeason) {
-          run(
-            `INSERT INTO seasons (title_id, season, name, overview, air_date, episode_count, poster_path, synced_at)
-             VALUES (?,?,?,?,?,?,?,?)`,
-            id,
-            season,
-            `Season ${season}`,
-            '',
-            list[0]?.airDate || null,
-            list.length,
-            null,
-            baseTime,
-          );
-          for (const ep of list) {
-            run(
-              `INSERT INTO episodes (title_id, season, episode, name, overview, air_date, runtime, still_path, rating)
-               VALUES (?,?,?,?,?,?,?,?,?)`,
-              id,
-              ep.season,
-              ep.episode,
-              ep.name,
-              ep.overview || '',
-              ep.airDate || null,
-              ep.runtime ?? null,
-              null,
-              null,
-            );
-          }
-        }
-      }
-    });
-  });
-}
-
-/* ------------------------------------------------------------------ */
 /* TMDB collections and home                                           */
 /* ------------------------------------------------------------------ */
 
@@ -327,26 +231,32 @@ function syncCollectionType(type) {
     const errors = [];
     let succeeded = 0;
     const defs = type === 'anime' ? ANIME_COLLECTIONS : COLLECTIONS.filter((c) => c.type === type);
-    for (const def of defs) {
-      try {
-        const raw = await def.load();
-        const mapped = raw.map((item) => mapTmdb(item, def.type)).filter(Boolean);
-        transaction(() => {
-          const rows = [];
-          mapped.forEach((t, rank) => {
-            upsertTitle(t);
-            rows.push([def.key, t.id, rank]);
+    const outcomes = await Promise.all(
+      defs.map(async (def) => {
+        try {
+          const raw = await def.load();
+          const mapped = raw.map((item) => mapTmdb(item, def.type)).filter(Boolean);
+          transaction(() => {
+            const rows = [];
+            mapped.forEach((t, rank) => {
+              upsertTitle(t);
+              rows.push([def.key, t.id, rank]);
+            });
+            run('DELETE FROM collections WHERE name = ?', def.key);
+            for (const r of rows) {
+              run('INSERT OR REPLACE INTO collections (name, title_id, rank) VALUES (?,?,?)', ...r);
+            }
           });
-          run('DELETE FROM collections WHERE name = ?', def.key);
-          for (const r of rows) {
-            run('INSERT OR REPLACE INTO collections (name, title_id, rank) VALUES (?,?,?)', ...r);
-          }
-        });
-        succeeded += 1;
-      } catch (err) {
-        errors.push({ collection: def.key, error: err.message });
-        console.error(`[tmdb] collection ${def.key}: ${err.message}`);
-      }
+          return { ok: true, def };
+        } catch (err) {
+          console.error(`[tmdb] collection ${def.key}: ${err.message}`);
+          return { ok: false, def, error: err.message };
+        }
+      }),
+    );
+    for (const outcome of outcomes) {
+      if (outcome.ok) succeeded += 1;
+      else errors.push({ collection: outcome.def.key, error: outcome.error });
     }
     if (errors.length === 0 && succeeded > 0) setMeta(typeSyncKey(type), Date.now());
     return { succeeded, errors };
@@ -365,34 +275,24 @@ export async function refreshCollections({ force = false, type = null } = {}) {
   const due = types.filter((t) => force || !typeIsFresh(t));
   if (!due.length) return { cached: true };
 
-  const results = [];
-  for (const t of due) {
-    results.push(await syncCollectionType(t));
-  }
+  const results = await Promise.all(due.map((t) => syncCollectionType(t)));
   return {
     succeeded: results.reduce((n, r) => n + r.succeeded, 0),
     errors: results.flatMap((r) => r.errors),
   };
 }
 
-function demoHomeRows() {
-  const rows = [];
-  const push = (key, label, sql, params = []) => {
-    const items = all(sql, ...params).map(serializeCard);
-    if (items.length) rows.push({ key, title: label, items });
-  };
-  push('demo_movies', 'Featured Movies', "SELECT * FROM titles WHERE type = 'movie' ORDER BY popularity DESC, rating DESC LIMIT 14");
-  push('demo_series', 'Series to Binge', "SELECT * FROM titles WHERE type = 'series' ORDER BY popularity DESC, rating DESC LIMIT 14");
-  push('demo_shorts', 'Quick Watches', "SELECT * FROM titles WHERE type = 'movie' AND runtime IS NOT NULL AND runtime <= 15 ORDER BY rating DESC, popularity DESC LIMIT 14");
-  push('demo_new', 'Fresh on the Shelf', 'SELECT * FROM titles ORDER BY added_at DESC LIMIT 14');
-  push('demo_top', 'Top Rated', 'SELECT * FROM titles WHERE rating > 0 ORDER BY rating DESC, votes DESC LIMIT 14');
-  return rows;
-}
-
-// Home reads whatever collection rows are already cached; it never calls TMDB.
-// Collections are filled lazily when Movies or Series is opened (or via admin sync).
+// Home falls back to the TMDB catalog: when TMDB is configured, refresh stale collections
+// (TTL + in-flight dedupe keep this cheap) and serve cached collection rows.
 export async function getHome() {
-  let rows = [];
+  if (tmdbConfigured()) {
+    try {
+      await refreshCollections();
+    } catch (err) {
+      console.error(`[catalog] home sync failed: ${err.message}`);
+    }
+  }
+  const rows = [];
   if (tmdbConfigured()) {
     for (const def of HOME_COLLECTIONS) {
       const items = all(
@@ -402,15 +302,6 @@ export async function getHome() {
       ).map(serializeCard);
       if (items.length) rows.push({ key: def.key, title: def.label, items });
     }
-  }
-  const demoItems = all(
-    "SELECT * FROM titles WHERE source = 'demo' ORDER BY popularity DESC, rating DESC LIMIT 14",
-  ).map(serializeCard);
-  if (!rows.length) {
-    rows = demoHomeRows();
-  } else if (demoItems.length) {
-    // Keep the bundled, always-playable library one scroll away even when TMDB rows are live.
-    rows.push({ key: 'demo_library', title: 'Open Library — Play Now', items: demoItems });
   }
   const pool = rows.find((r) => r.key === 'trending_movies')?.items || rows[0]?.items || [];
   // The billboard renders full-width heroes: upgrade its backdrops to w1280
@@ -1148,7 +1039,6 @@ export function catalogStats() {
     `SELECT COUNT(*) AS total,
             SUM(CASE WHEN type = 'movie' THEN 1 ELSE 0 END) AS movies,
             SUM(CASE WHEN type = 'series' THEN 1 ELSE 0 END) AS series,
-            SUM(CASE WHEN source = 'demo' THEN 1 ELSE 0 END) AS demo,
             SUM(CASE WHEN source = 'tmdb' THEN 1 ELSE 0 END) AS tmdb
      FROM titles`,
   );
@@ -1157,7 +1047,6 @@ export function catalogStats() {
     total: counts.total || 0,
     movies: counts.movies || 0,
     series: counts.series || 0,
-    demo: counts.demo || 0,
     tmdb: counts.tmdb || 0,
     episodes,
   };

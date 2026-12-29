@@ -41,6 +41,7 @@ import {
   progressLabel,
 } from './ui.js';
 import {
+  STREMIO_CATALOG_FETCH_CONCURRENCY,
   activeStremioAddons,
   anySignal,
   enrichStremioSources,
@@ -67,13 +68,26 @@ function homeCacheSig(home, list) {
  * cache never helps. Keep the last successful page per addon/catalog in SPA
  * memory: return to home paints cached rows and only stale rows revalidate. */
 const STREMIO_CATALOG_CACHE_TTL_MS = 60_000;
-const STREMIO_CATALOG_CACHE_MAX = 32;
+const STREMIO_CATALOG_CACHE_MAX = 128;
 const stremioCatalogCache = createKeyedSwrCache(STREMIO_CATALOG_CACHE_TTL_MS, {
   maxEntries: STREMIO_CATALOG_CACHE_MAX,
 });
 
 function stremioCatalogKey(row) {
   return `${row.addon.base}\n${row.catalog.type}\n${row.catalog.id}`;
+}
+
+async function mapLimit(items, limit, worker) {
+  const results = new Array(items.length);
+  let next = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await worker(items[index], index);
+    }
+  });
+  await Promise.all(runners);
+  return results;
 }
 
 /* ---------------------------------- helpers ---------------------------------- */
@@ -613,13 +627,24 @@ export function homeView(el, ctx) {
       wrap.appendChild(section);
     }
 
-    for (const row of home.rows || []) {
-      if (!row.items?.length) continue;
+    const rows = (home.rows || []).filter((row) => row.items?.length);
+    for (const row of rows) {
       const isAnimeRow = String(row.key || '').includes('anime');
       const allSeries = row.items.every((i) => i.type === 'series');
       const allMovies = row.items.every((i) => i.type === 'movie');
       const seeAllHref = isAnimeRow ? '/anime' : allSeries ? '/series' : allMovies ? '/movies' : null;
       wrap.appendChild(rowSection(row.title, row.items, { seeAllHref }));
+    }
+
+    if (!home.billboard?.length && !cont.length && !rows.length) {
+      wrap.appendChild(
+        emptyEl(
+          'No catalog available',
+          home.tmdb
+            ? 'TMDB returned no titles right now. Try again shortly.'
+            : 'Add TMDB_API_KEY or TMDB_READ_TOKEN on the server, or enable a Stremio addon in Settings.',
+        ),
+      );
     }
 
     kids.push(wrap);
@@ -641,13 +666,14 @@ export function homeView(el, ctx) {
     if (!rows.length) {
       syncStremioHomeVisibility();
       if (prefs.stremioAddons.length) {
-        if (!prefs.stremioEnabled) setStremioNote('Stremio addons are off. Turn them on in Settings to show their catalogs.');
-        else if (!activeAddons.length) setStremioNote('No Stremio addons are enabled. Turn one on in Settings to show its catalogs.');
-        else setStremioNote('Enabled Stremio addons have no home catalogs.');
+        if (!prefs.stremioEnabled) setStremioNote('Stremio addons are off. Showing the TMDB catalog — turn addons on in Settings to use their catalogs.');
+        else if (!activeAddons.length) setStremioNote('No Stremio addons are enabled. Showing the TMDB catalog — enable one in Settings to use its catalogs.');
+        else setStremioNote('Enabled Stremio addons have no home catalogs. Showing the TMDB catalog.');
       }
       return;
     }
-    // Active catalog addons take over the home page; the default home returns when they are off.
+    // Active catalog addons replace the home page only while they have rows to show;
+    // otherwise the default TMDB home stays visible underneath as the fallback.
     stremioRowsActive = true;
     syncStremioHomeVisibility();
     const signal = anySignal([ac.signal, reloadAc.signal]);
@@ -687,10 +713,12 @@ export function homeView(el, ctx) {
     function paintStremioOutput() {
       const { sections, failures } = buildStremioOutput();
       stremioHost.replaceChildren(...sections);
+      stremioRowsActive = sections.length > 0;
       if (failures.length) {
-        setStremioNote(`Some Stremio catalogs could not load — ${failures.slice(0, 3).join('; ')}`);
+        const suffix = sections.length ? '' : ' Showing the TMDB catalog instead.';
+        setStremioNote(`Some Stremio catalogs could not load — ${failures.slice(0, 3).join('; ')}.${suffix}`);
       } else if (!sections.length) {
-        setStremioNote('Stremio addons returned no catalog items.');
+        setStremioNote('Stremio addons returned no catalog items. Showing the TMDB catalog instead.');
       } else {
         setStremioNote('');
       }
@@ -707,15 +735,18 @@ export function homeView(el, ctx) {
       setStremioNote('');
     } else {
       stremioHost.replaceChildren(loadingEl('Loading Stremio catalogs…'));
+      setStremioNote('');
     }
 
     (async () => {
-      const results = await Promise.all(
-        fetchRows.map(async (row) => ({
+      const results = await mapLimit(
+        fetchRows,
+        STREMIO_CATALOG_FETCH_CONCURRENCY,
+        async (row) => ({
           row,
           key: stremioCatalogKey(row),
           res: await fetchCatalogPage(row.addon, row.catalog, { signal }),
-        })),
+        }),
       );
       if (disposed || reloadAc.signal.aborted) return;
       for (const { row, key, res } of results) {

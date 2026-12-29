@@ -56,14 +56,14 @@ test('defaults and normalization keep valid fields and repair invalid ones per f
     streamLanguage: ' EN ',
     subtitleLanguage: 'OFF',
     preferredResolution: '720P',
-    favoriteProviders: ['Demo', 'demo', 'bad id!', '', null, 'vidfast'],
+    favoriteProviders: ['VidFast', 'vidfast', 'bad id!', '', null, 'vidnest'],
     autoSwitchOnFail: false,
   });
   assert.deepEqual(cleaned, {
     streamLanguage: 'en',
     subtitleLanguage: 'off',
     preferredResolution: '720p',
-    favoriteProviders: ['demo', 'vidfast'],
+    favoriteProviders: ['vidfast', 'vidnest'],
     autoSwitchOnFail: false,
     pauseWhenHidden: true,
     stremioEnabled: false,
@@ -158,12 +158,12 @@ test('storage round-trips normalized prefs and survives missing, corrupt or part
 
 test('favorites toggle cleanly without mutating the input array', () => {
   const prefs = { favoriteProviders: ['vidfast'] };
-  const added = toggleFavoriteProvider('demo', prefs);
-  assert.deepEqual(added, ['vidfast', 'demo']);
+  const added = toggleFavoriteProvider('vidnest', prefs);
+  assert.deepEqual(added, ['vidfast', 'vidnest']);
   assert.deepEqual(prefs.favoriteProviders, ['vidfast']);
   const removed = toggleFavoriteProvider('VIDFAST', { favoriteProviders: added });
-  assert.deepEqual(removed, ['demo']);
-  assert.deepEqual(toggleFavoriteProvider('  ', { favoriteProviders: added }), ['vidfast', 'demo']);
+  assert.deepEqual(removed, ['vidnest']);
+  assert.deepEqual(toggleFavoriteProvider('  ', { favoriteProviders: added }), ['vidfast', 'vidnest']);
 });
 
 test('scoring and stable sorting: favorites first, then language, resolution, subtitles, original order', () => {

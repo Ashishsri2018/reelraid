@@ -1,7 +1,7 @@
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { startTestServer, Session } from './helpers.mjs';
+import { startTestServer, seedCatalogFixture, Session } from './helpers.mjs';
 
 const ADMIN_TOKEN = 'test-admin-token';
 
@@ -15,6 +15,7 @@ const embedProbeLog = [];
 
 before(async () => {
   srv = await startTestServer();
+  seedCatalogFixture(srv.dataDir);
   admin = new Session(srv.base, { token: ADMIN_TOKEN });
 
   // Deterministic non-video upstream for the direct-provider checkStream failure path.
@@ -67,8 +68,8 @@ test('admin auth checks the token and every admin route demands a bearer header'
     ['GET', '/api/admin/providers'],
     ['POST', '/api/admin/providers'],
     ['POST', '/api/admin/providers/test'],
-    ['POST', '/api/admin/providers/demo/test'],
-    ['DELETE', '/api/admin/providers/demo'],
+    ['POST', '/api/admin/providers/vidfast/test'],
+    ['DELETE', '/api/admin/providers/vidfast'],
     ['GET', '/api/admin/reports'],
     ['POST', '/api/admin/reports/1/resolve'],
     ['POST', '/api/admin/sync'],
@@ -107,8 +108,8 @@ test('overview reports catalog, provider, report and client counters', async () 
   assert.equal(res.json.tmdb, false);
   assert.equal(typeof res.json.ffprobe, 'boolean');
   assert.equal(res.json.adminTokenFromEnv, true);
-  assert.deepEqual(res.json.catalog, { total: 10, movies: 8, series: 2, demo: 10, tmdb: 0, episodes: 5 });
-  assert.deepEqual(res.json.providers, { total: 18, enabled: 18, direct: 0, embed: 17 });
+  assert.deepEqual(res.json.catalog, { total: 10, movies: 8, series: 2, tmdb: 10, episodes: 5 });
+  assert.deepEqual(res.json.providers, { total: 17, enabled: 17, direct: 0, embed: 17 });
   assert.equal(res.json.reportsOpen, 0);
   assert.equal(res.json.watchlistEntries, 0);
   assert.equal(res.json.progressEntries, 0);
@@ -135,45 +136,32 @@ test('overview reports catalog, provider, report and client counters', async () 
 
   const list = await admin.get('/api/admin/providers');
   assert.equal(list.status, 200);
-  assert.equal(list.json.providers.length, 18);
-  const demo = list.json.providers[0];
-  assert.equal(demo.id, 'demo');
-  assert.equal(demo.name, 'Open Library');
-  assert.equal(demo.kind, 'demo');
-  assert.equal(demo.enabled, true);
-  assert.equal(demo.builtin, true);
-  assert.equal(demo.priority, 1);
-  assert.equal(demo.movieUrl, '');
-  assert.equal(demo.seriesUrl, '');
-  assert.deepEqual(demo.headers, {});
-  assert.equal(demo.language, 'en');
-  assert.deepEqual(demo.subtitleLanguages, []);
-  assert.ok(demo.note.length > 0);
-
-  const seeded = list.json.providers.slice(1);
+  assert.equal(list.json.providers.length, 17);
+  const seeded = list.json.providers;
   assert.deepEqual(
-    seeded.map((p) => [p.id, p.kind, p.enabled, p.builtin, p.priority]),
+    seeded.map((p) => [p.id, p.kind, p.enabled, p.priority]),
     [
-      ['vidfast', 'embed', true, false, 10],
-      ['vidnest', 'embed', true, false, 20],
-      ['vidrift', 'embed', true, false, 30],
-      ['vidcine', 'embed', true, false, 40],
-      ['cinezo', 'embed', true, false, 50],
-      ['vidcore', 'embed', true, false, 60],
-      ['vidy', 'embed', true, false, 70],
-      ['videm', 'embed', true, false, 80],
-      ['vidbolt', 'embed', true, false, 90],
-      ['vidsrc', 'embed', true, false, 100],
-      ['vidlink', 'embed', true, false, 110],
-      ['2embed', 'embed', true, false, 120],
-      ['autoembed', 'embed', true, false, 130],
-      ['vixsrc', 'embed', true, false, 140],
-      ['multiembed', 'embed', true, false, 150],
-      ['vidprime', 'embed', true, false, 160],
-      ['anyembed', 'embed', true, false, 170],
+      ['vidfast', 'embed', true, 10],
+      ['vidnest', 'embed', true, 20],
+      ['vidrift', 'embed', true, 30],
+      ['vidcine', 'embed', true, 40],
+      ['cinezo', 'embed', true, 50],
+      ['vidcore', 'embed', true, 60],
+      ['vidy', 'embed', true, 70],
+      ['videm', 'embed', true, 80],
+      ['vidbolt', 'embed', true, 90],
+      ['vidsrc', 'embed', true, 100],
+      ['vidlink', 'embed', true, 110],
+      ['2embed', 'embed', true, 120],
+      ['autoembed', 'embed', true, 130],
+      ['vixsrc', 'embed', true, 140],
+      ['multiembed', 'embed', true, 150],
+      ['vidprime', 'embed', true, 160],
+      ['anyembed', 'embed', true, 170],
     ],
   );
   for (const p of seeded) {
+    assert.equal(Object.hasOwn(p, 'builtin'), false);
     assert.match(p.movieUrl, /\{tmdb\}/);
     assert.match(p.seriesUrl, /\{tmdb\}/);
     assert.match(p.seriesUrl, /\{season\}/);
@@ -206,7 +194,6 @@ test('provider drafts fail closed with specific validation errors', async () => 
     [{ name: 'X', kind: 'embed', movieUrl: 'https://example.com/{tmdb}', priority: 1001 }, 'Priority must be an integer between 0 and 1000 (lower runs first).'],
     [{ name: 'X', kind: 'embed', movieUrl: 'https://example.com/{tmdb}', priority: -1 }, 'Priority must be an integer between 0 and 1000 (lower runs first).'],
     [{ name: 'X', kind: 'embed', movieUrl: 'https://example.com/{tmdb}', priority: 'soon' }, 'Priority must be an integer between 0 and 1000 (lower runs first).'],
-    [{ name: 'X', kind: 'embed', id: 'demo', movieUrl: 'https://example.com/{tmdb}' }, 'The id "demo" is reserved.'],
   ];
   for (const [draft, message] of cases) {
     const res = await admin.post('/api/admin/providers/test', draft);
@@ -297,14 +284,13 @@ test('embed providers can be added, updated in place and deleted with sanitized 
     'User-Agent': 'ReelraidTest/1.0',
   });
   assert.equal(p.note, 'mirror one');
-  assert.equal(p.builtin, false);
+  assert.equal(Object.hasOwn(p, 'builtin'), false);
 
   let list = await admin.get('/api/admin/providers');
-  assert.equal(list.json.providers.length, 19);
-  assert.equal(list.json.providers[0].id, 'demo');
+  assert.equal(list.json.providers.length, 18);
   assert.equal(list.json.providers.filter((x) => x.id === 'my-embeds').length, 1);
   let overview = await admin.get('/api/admin/overview');
-  assert.deepEqual(overview.json.providers, { total: 19, enabled: 19, direct: 0, embed: 18 });
+  assert.deepEqual(overview.json.providers, { total: 18, enabled: 18, direct: 0, embed: 18 });
 
   // Unknown provider in a test call is a 404.
   const unknownTest = await admin.post('/api/admin/providers/nope/test');
@@ -352,12 +338,12 @@ test('embed providers can be added, updated in place and deleted with sanitized 
   list = await admin.get('/api/admin/providers');
   assert.equal(list.json.providers.filter((x) => x.id === 'my-embeds').length, 1);
   overview = await admin.get('/api/admin/overview');
-  assert.deepEqual(overview.json.providers, { total: 19, enabled: 18, direct: 0, embed: 18 });
+  assert.deepEqual(overview.json.providers, { total: 18, enabled: 17, direct: 0, embed: 18 });
 
   // Disabled providers disappear from the public settings list, then return with updated metadata.
   const pubSession = new Session(srv.base);
   let publicProviders = await pubSession.get('/api/providers');
-  assert.equal(publicProviders.json.providers.length, 18);
+  assert.equal(publicProviders.json.providers.length, 17);
   assert.ok(!publicProviders.json.providers.some((x) => x.id === 'my-embeds'));
   assert.ok(!('headers' in publicProviders.json.providers[0]) && !('movieUrl' in publicProviders.json.providers[0]));
 
@@ -376,7 +362,7 @@ test('embed providers can be added, updated in place and deleted with sanitized 
   assert.deepEqual(partial.json.provider.subtitleLanguages, ['fr', 'en']);
 
   publicProviders = await pubSession.get('/api/providers');
-  assert.equal(publicProviders.json.providers.length, 19);
+  assert.equal(publicProviders.json.providers.length, 18);
   const publicMine = publicProviders.json.providers.find((x) => x.id === 'my-embeds');
   assert.deepEqual(publicMine, { id: 'my-embeds', name: 'My Embeds v2', kind: 'embed', priority: 5, language: 'fr', subtitleLanguages: ['fr', 'en'] });
   assert.deepEqual(Object.keys(publicMine).sort(), ['id', 'kind', 'language', 'name', 'priority', 'subtitleLanguages']);
@@ -391,7 +377,7 @@ test('embed providers can be added, updated in place and deleted with sanitized 
   assert.equal(badSubtitles.status, 400);
   assert.match(badSubtitles.json.error.message, /^Subtitle languages must be/);
   const still = await admin.get('/api/admin/providers');
-  assert.equal(still.json.providers.length, 19);
+  assert.equal(still.json.providers.length, 18);
   const stillMine = still.json.providers.find((x) => x.id === 'my-embeds');
   assert.equal(stillMine.language, 'fr');
   assert.deepEqual(stillMine.subtitleLanguages, ['fr', 'en']);
@@ -406,73 +392,50 @@ test('embed providers can be added, updated in place and deleted with sanitized 
   assert.equal(gone.json.error.message, 'Provider not found.');
 
   overview = await admin.get('/api/admin/overview');
-  assert.deepEqual(overview.json.providers, { total: 18, enabled: 18, direct: 0, embed: 17 });
+  assert.deepEqual(overview.json.providers, { total: 17, enabled: 17, direct: 0, embed: 17 });
 });
 
 /* ------------------------------------------------------------------ */
-/* Built-in provider                                                   */
+/* Seeded providers                                                    */
 /* ------------------------------------------------------------------ */
 
-test('built-in demo provider cannot be deleted or change kind, can be disabled and re-enabled', async () => {
-  const kindChange = await admin.post('/api/admin/providers', { id: 'demo', kind: 'embed' });
-  assert.equal(kindChange.status, 400);
-  assert.equal(kindChange.json.error.message, 'Built-in provider kind cannot be changed.');
-
-  const deleteBuiltin = await admin.del('/api/admin/providers/demo');
-  assert.equal(deleteBuiltin.status, 400);
-  assert.equal(deleteBuiltin.json.error.message, 'Built-in providers cannot be deleted — disable them instead.');
-
-  const badPriority = await admin.post('/api/admin/providers', { id: 'demo', priority: 5000 });
-  assert.equal(badPriority.status, 400);
-  assert.equal(badPriority.json.error.message, 'Priority must be 0–1000.');
-
-  const demoTest = await admin.post('/api/admin/providers/demo/test');
-  assert.equal(demoTest.status, 200);
-  assert.equal(demoTest.json.ok, true);
-  assert.equal(demoTest.json.kind, 'demo');
-  assert.equal(demoTest.json.results.length, 1);
-
+test('seeded embed providers can be disabled and re-enabled and sources follow', async () => {
   const pub = new Session(srv.base);
   await pub.get('/api/list');
   const before = await pub.get('/api/titles/sintel-2010/sources');
-  assert.equal(before.json.sources.length, 2);
+  assert.equal(before.status, 200);
+  assert.equal(before.json.sources.length, 17);
+  assert.equal(before.json.sources[0].providerId, 'vidfast');
+  assert.deepEqual(before.json.skipped, []);
 
-  // Disable the built-in provider: demo streams vanish; an enabled template provider explains why it has nothing for a demo title.
-  const disabled = await admin.post('/api/admin/providers', { id: 'demo', enabled: false, priority: 7 });
+  const badPriority = await admin.post('/api/admin/providers', { id: 'vidfast', priority: 5000 });
+  assert.equal(badPriority.status, 400);
+  assert.equal(badPriority.json.error.message, 'Priority must be an integer between 0 and 1000 (lower runs first).');
+
+  const disabled = await admin.post('/api/admin/providers', { id: 'vidfast', enabled: false, priority: 5 });
   assert.equal(disabled.status, 201);
   assert.equal(disabled.json.provider.enabled, false);
-  assert.equal(disabled.json.provider.priority, 7);
-  assert.equal(disabled.json.provider.kind, 'demo');
-
-  const embed = await admin.post('/api/admin/providers', {
-    name: 'Template Only',
-    kind: 'embed',
-    movieUrl: 'https://embed.example.com/movie/{tmdb}',
-  });
-  assert.equal(embed.status, 201);
+  assert.equal(disabled.json.provider.priority, 5);
+  assert.equal(disabled.json.provider.kind, 'embed');
 
   const off = await pub.get('/api/titles/sintel-2010/sources');
   assert.equal(off.status, 200);
-  assert.deepEqual(off.json.sources, []);
-  assert.equal(off.json.skipped.length, 18);
-  assert.deepEqual(off.json.skipped.find((s) => s.providerId === 'template-only'), {
-    providerId: 'template-only',
-    reason: 'needs a TMDB id',
-  });
-  assert.ok(off.json.skipped.filter((s) => s.providerId !== 'template-only').every((s) => s.reason === 'needs a TMDB id'));
+  assert.equal(off.json.sources.length, 16);
+  assert.ok(!off.json.sources.some((s) => s.providerId === 'vidfast'));
+  assert.deepEqual(off.json.skipped, []);
 
   const overview = await admin.get('/api/admin/overview');
-  assert.deepEqual(overview.json.providers, { total: 19, enabled: 18, direct: 0, embed: 18 });
+  assert.deepEqual(overview.json.providers, { total: 17, enabled: 16, direct: 0, embed: 17 });
 
-  // Re-enable and clean up the extra provider.
-  const enabled = await admin.post('/api/admin/providers', { id: 'demo', enabled: true, priority: 1 });
+  const enabled = await admin.post('/api/admin/providers', { id: 'vidfast', enabled: true, priority: 10 });
+  assert.equal(enabled.status, 201);
   assert.equal(enabled.json.provider.enabled, true);
-  assert.equal(enabled.json.provider.priority, 1);
-  await admin.del('/api/admin/providers/template-only');
+  assert.equal(enabled.json.provider.priority, 10);
 
   const after = await pub.get('/api/titles/sintel-2010/sources');
-  assert.equal(after.json.sources.length, 2);
-  assert.ok(after.json.skipped.every((s) => s.reason === 'needs a TMDB id' && s.providerId !== 'demo'));
+  assert.equal(after.json.sources.length, 17);
+  assert.equal(after.json.sources[0].providerId, 'vidfast');
+  assert.deepEqual(after.json.skipped, []);
 });
 
 /* ------------------------------------------------------------------ */
@@ -482,7 +445,7 @@ test('built-in demo provider cannot be deleted or change kind, can be disabled a
 test('reports list, filter, resolve and update the overview counter', async () => {
   const pub = new Session(srv.base);
   await pub.get('/api/list');
-  const r1 = await pub.post('/api/reports', { titleId: 'sintel-2010', providerId: 'demo', note: 'Audio drifts.' });
+  const r1 = await pub.post('/api/reports', { titleId: 'sintel-2010', providerId: 'vidfast', note: 'Audio drifts.' });
   const r2 = await pub.post('/api/reports', { titleId: 'pioneer-one-2011', season: 1, episode: 2, note: 'Wrong episode.' });
   assert.equal(r1.status, 201);
   assert.equal(r2.status, 201);
@@ -494,12 +457,12 @@ test('reports list, filter, resolve and update the overview counter', async () =
   assert.equal(all.status, 200);
   assert.equal(all.json.reports.length, 2);
   const first = all.json.reports.find((r) => r.id === r1.json.id);
-  assert.equal(first.titleId, 'demo:sintel');
+  assert.equal(first.titleId, 'tmdb:movie:7002');
   assert.equal(first.title, 'Sintel');
   assert.equal(first.slug, 'sintel-2010');
   assert.equal(first.season, null);
   assert.equal(first.episode, null);
-  assert.equal(first.providerId, 'demo');
+  assert.equal(first.providerId, 'vidfast');
   assert.equal(first.note, 'Audio drifts.');
   assert.equal(first.resolved, false);
   assert.ok(first.createdAt > 0);

@@ -46,7 +46,7 @@ function resolutionOptions(current) {
 }
 
 function providerMeta(p) {
-  const parts = [p.kind === 'embed' ? 'Embed' : p.kind === 'direct' ? 'Direct' : 'Built-in'];
+  const parts = [p.kind === 'embed' ? 'Embed' : 'Direct'];
   if (p.language) parts.push(languageLabel(p.language));
   if (Array.isArray(p.subtitleLanguages) && p.subtitleLanguages.length) {
     parts.push(`subs: ${p.subtitleLanguages.map((c) => languageLabel(c)).join(', ')}`);

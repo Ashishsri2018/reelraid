@@ -110,7 +110,7 @@ api.post('/stremio/proxy', async (req, res) => {
   res.json({ results });
 });
 
-// Generated poster/backdrop art for titles without an image, and for the bundled demo catalog.
+// Generated poster/backdrop art for titles without an image.
 api.get('/art/:kind/:file', (req, res) => {
   const { kind } = req.params;
   if (kind !== 'poster' && kind !== 'backdrop') throw new ApiError(404, 'not_found', 'Unknown art kind.');
@@ -124,7 +124,7 @@ api.get('/art/:kind/:file', (req, res) => {
   const meta = row
     ? { title: row.title, year: row.year, type: row.type, tagline: row.tagline, rating: row.rating }
     : {
-        title: id.replace(/^demo:/, '').replace(/[-_]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
+        title: id.replace(/[-_:]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
         year: null,
         type: 'movie',
         rating: 0,
@@ -149,7 +149,7 @@ function browseType(value) {
   return BROWSE_TYPES.has(value) ? value : null;
 }
 
-// TMDB collections are only fetched when a viewer opens Movies, Series or Anime; Home reads the cache.
+// TMDB collections sync on demand from browse/genres and from Home when the cache is stale.
 async function ensureTypeCatalog(type) {
   if (!type || !tmdbConfigured()) return;
   try {
@@ -159,7 +159,7 @@ async function ensureTypeCatalog(type) {
   }
 }
 
-api.get('/home', async (_req, res) => {
+api.get('/home', rateLimit(120, 'home'), async (_req, res) => {
   res.json(await catalog.getHome());
 });
 

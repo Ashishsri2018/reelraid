@@ -54,9 +54,9 @@ const seriesRow = {
 
 test('default embed providers are seeded once as editable embed rows in priority order', () => {
   const list = listProviders();
-  assert.equal(list[0].id, 'demo');
-  assert.equal(list[0].builtin, true);
-  assert.equal(list[0].language, 'en');
+  assert.equal(list[0].id, 'vidfast');
+  assert.equal(list[0].kind, 'embed');
+  assert.equal(list[0].language, '');
   assert.deepEqual(list[0].subtitleLanguages, []);
   const embeds = list.filter((p) => p.kind === 'embed');
   assert.equal(embeds.length, 17);
@@ -64,7 +64,7 @@ test('default embed providers are seeded once as editable embed rows in priority
   assert.deepEqual(embeds.map((p) => p.priority), [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170]);
   for (const p of embeds) {
     assert.equal(p.enabled, true);
-    assert.equal(p.builtin, false);
+    assert.equal(Object.hasOwn(p, 'builtin'), false);
     assert.match(p.movieUrl, /^https:\/\//);
     assert.match(p.movieUrl, /\{tmdb\}/);
     assert.match(p.seriesUrl, /\{tmdb\}/);
@@ -141,7 +141,6 @@ test('provider language metadata validates, persists, stays private where needed
     }
   }
   assert.ok(!pub.some((p) => p.id === 'lang-hidden'));
-  assert.equal(pub.find((p) => p.id === 'demo').language, 'en');
 
   // Resolved embed sources carry the provider's language metadata.
   const { sources } = await resolveSources(movieRow);
@@ -230,7 +229,7 @@ test('seeded providers stay editable and are not recreated after an admin delete
   assert.ok(!sources.some((s) => s.providerId === 'vidy'));
 });
 
-test('custom embed providers join resolution by priority and demo rows stay direct', async () => {
+test('custom embed providers join resolution by priority and titles without a TMDB id are skipped', async () => {
   const created = saveProvider({
     id: 'priority-zero',
     name: 'Priority Zero',
@@ -246,11 +245,10 @@ test('custom embed providers join resolution by priority and demo rows stay dire
   assert.equal(sources.length, 17); // 16 remaining seeded + custom
   deleteProvider('priority-zero');
 
-  const demo = await resolveSources({ id: 'demo:sintel', tmdb_id: null, type: 'movie', slug: 'sintel-2010', source: 'demo' });
-  assert.equal(demo.sources.length, 2);
-  assert.ok(demo.sources.every((s) => s.mode === 'direct' && s.providerId === 'demo' && s.url.startsWith('/api/proxy?t=')));
-  assert.ok(demo.sources.every((s) => /^https:\/\//.test(s.directUrl) && s.directUrl !== s.url));
-  assert.ok(demo.skipped.length === 16 && demo.skipped.every((s) => s.reason === 'needs a TMDB id'));
+  const noId = await resolveSources({ id: 'tmdb:movie:999999', tmdb_id: null, type: 'movie', slug: 'no-tmdb-id', source: 'tmdb' });
+  assert.deepEqual(noId.sources, []);
+  assert.equal(noId.skipped.length, 16);
+  assert.ok(noId.skipped.every((s) => s.reason === 'needs a TMDB id'));
 });
 
 test('direct providers expose directUrl only when no upstream headers are required', async () => {
@@ -406,7 +404,7 @@ test('captcha provider batch seeds once into existing databases without reviving
   const v2 = get("SELECT value FROM meta WHERE key = 'default_embed_providers_v2'");
   assert.equal(v2.value, '3');
   assert.deepEqual(
-    listProviders().filter((p) => p.id !== 'demo').map((p) => p.id),
+    listProviders().map((p) => p.id),
     ['autoembed', 'vidfast', 'vidnest', 'vidrift', 'vidcine', 'cinezo', 'vidcore', 'videm', 'vidbolt', 'vidsrc', 'vidlink', 'vixsrc', 'multiembed', 'vidprime', 'anyembed'],
   );
   assert.equal(getProvider('autoembed').name, 'My AutoEmbed');

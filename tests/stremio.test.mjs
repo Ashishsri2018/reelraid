@@ -1,11 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  STREMIO_CATALOG_FETCH_CONCURRENCY,
   STREMIO_ENRICH_BATCH_SIZE,
   STREMIO_MAX_ADDONS,
-  STREMIO_MAX_CATALOGS_PER_ADDON,
   STREMIO_MAX_CATALOG_ITEMS,
-  STREMIO_MAX_CATALOG_ROWS,
   STREMIO_MAX_STREAM_SCAN,
   STREMIO_MAX_STREAMS_PER_ADDON,
   STREMIO_TIMEOUT_DEFAULT,
@@ -244,6 +243,22 @@ test('cleanStoredAddons repairs fields, deduplicates by URL and caps stored entr
   }));
   assert.equal(cleanStoredAddons(many).length, STREMIO_MAX_ADDONS);
   assert.deepEqual(cleanStoredAddons('nope'), []);
+
+  const broad = cleanStoredAddons([
+    {
+      url: 'https://broad.example/manifest.json',
+      id: 'org.broad',
+      name: 'Broad Addon',
+      types: ['movie', 'series'],
+      resources: ['catalog'],
+      catalogs: Array.from({ length: 60 }, (_, i) => ({
+        type: i % 2 ? 'movie' : 'series',
+        id: `c${i}`,
+        name: `Catalog ${i}`,
+      })),
+    },
+  ]);
+  assert.equal(broad[0].catalogs.length, 60, 'stored addons keep every catalog');
 });
 
 test('activeStremioAddons requires the master switch and each addon toggle', () => {
@@ -277,7 +292,8 @@ test('provider ids are stable lowercase stremio- hashes of the addon base', () =
   assert.match(stremioProviderId(''), /^stremio-[0-9a-f]{8}$/);
 });
 
-test('selectStremioCatalogs skips required extras, titles rows and caps per addon and overall', () => {
+test('selectStremioCatalogs returns every catalog across addons and skips required extras', () => {
+  assert.equal(STREMIO_CATALOG_FETCH_CONCURRENCY, 6);
   const addon = streamAddon({
     name: 'Catalog Addon',
     catalogs: [
@@ -290,7 +306,7 @@ test('selectStremioCatalogs skips required extras, titles rows and caps per addo
     ],
   });
   const rows = selectStremioCatalogs([addon]);
-  assert.equal(rows.length, STREMIO_MAX_CATALOGS_PER_ADDON);
+  assert.equal(rows.length, 5);
   assert.deepEqual(
     rows.map((r) => r.title),
     [
@@ -298,6 +314,7 @@ test('selectStremioCatalogs skips required extras, titles rows and caps per addo
       'Catalog Addon · Shows · Series',
       'Catalog Addon · Movies Two · Movies',
       'Catalog Addon · Shows Two · Series',
+      'Catalog Addon · Movies Three · Movies',
     ],
   );
 
@@ -311,8 +328,27 @@ test('selectStremioCatalogs skips required extras, titles rows and caps per addo
       `https://addon${i}.example/manifest.json`,
     ),
   );
-  const capped = selectStremioCatalogs(addons);
-  assert.equal(capped.length, STREMIO_MAX_CATALOG_ROWS);
+  const all = selectStremioCatalogs(addons);
+  assert.equal(all.length, 12);
+  assert.deepEqual(all.slice(0, 3).map((r) => r.addon.name), ['Addon 0', 'Addon 0', 'Addon 0']);
+  assert.deepEqual(all.slice(-3).map((r) => r.addon.name), ['Addon 3', 'Addon 3', 'Addon 3']);
+
+  const big = streamAddon(
+    {
+      id: 'org.big',
+      name: 'Big Addon',
+      catalogs: Array.from({ length: 60 }, (_, i) => ({
+        type: i % 2 ? 'movie' : 'series',
+        id: `c${i}`,
+        name: `Catalog ${i}`,
+      })),
+    },
+    'https://big.example/manifest.json',
+  );
+  const bigRows = selectStremioCatalogs([big]);
+  assert.equal(bigRows.length, 60);
+  assert.equal(bigRows[0].title, 'Big Addon · Catalog 0 · Series');
+  assert.equal(bigRows[59].title, 'Big Addon · Catalog 59 · Movies');
   assert.equal(selectStremioCatalogs([]).length, 0);
   assert.equal(selectStremioCatalogs([streamAddon({ catalogs: [] })]).length, 0);
 });

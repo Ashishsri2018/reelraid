@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { startTestServer, Session } from './helpers.mjs';
 
-// Proves TMDB collections are lazy: Home never calls TMDB, and each media type
-// syncs only when its own browse/genres endpoint is requested.
+// Proves Home falls back to TMDB: a cold Home syncs every collection once, and
+// repeat Home, browse, genres and anime requests inside the TTL use the cache.
 const hits = [];
 let mock;
 let srv;
@@ -91,7 +91,31 @@ after(async () => {
   if (mock) await new Promise((resolve) => mock.close(resolve));
 });
 
-test('home reads cached collections only; Movies and Series sync lazily per type', async () => {
+const HOME_ROW_KEYS = [
+  'trending_movies',
+  'trending_series',
+  'popular_movies',
+  'popular_series',
+  'top_movies',
+  'top_series',
+  'trending_anime',
+  'popular_anime_movies',
+  'top_anime',
+];
+
+const ALL_TMDB_ENDPOINTS = [
+  '/discover/movie?sort_by=popularity.desc',
+  '/discover/tv?sort_by=popularity.desc',
+  '/discover/tv?sort_by=vote_average.desc',
+  '/movie/popular',
+  '/movie/top_rated',
+  '/trending/movie/week',
+  '/trending/tv/week',
+  '/tv/popular',
+  '/tv/top_rated',
+];
+
+test('home syncs all TMDB collections on cold start and repeat requests hit the cache', async () => {
   const s = new Session(srv.base);
   const admin = new Session(srv.base, { token: 'test-admin-token' });
 
@@ -99,103 +123,60 @@ test('home reads cached collections only; Movies and Series sync lazily per type
   assert.equal(overviewBefore.status, 200);
   assert.equal(overviewBefore.json.collectionsSyncedAt, null);
 
-  // Cold Home: TMDB is configured, but nothing is fetched — demo rows are served.
+  // Cold Home syncs each movie, series and anime collection, then renders all nine rows.
   const homeCold = await s.get('/api/home');
   assert.equal(homeCold.status, 200);
   assert.equal(homeCold.json.tmdb, true);
-  assert.deepEqual(
-    homeCold.json.rows.map((r) => r.key),
-    ['demo_movies', 'demo_series', 'demo_shorts', 'demo_new', 'demo_top'],
-  );
-  assert.deepEqual(hits, [], 'GET /api/home must not call TMDB');
+  assert.deepEqual(homeCold.json.rows.map((r) => r.key), HOME_ROW_KEYS);
+  assert.deepEqual(hits.slice().sort(), ALL_TMDB_ENDPOINTS);
+  assert.ok(homeCold.json.rows.every((r) => r.items.every((i) => i.source === 'tmdb')));
+  assert.deepEqual(homeCold.json.billboard.map((i) => i.title), ['TMDB Movie A', 'TMDB Movie B']);
 
-  // Opening Movies syncs only the three movie collections.
-  const movies = await s.get('/api/titles?type=movie&perPage=60');
-  assert.equal(movies.status, 200);
-  assert.equal(movies.json.total, 12); // 8 demo + 4 unique TMDB movies
-  assert.ok(movies.json.items.some((i) => i.title === 'TMDB Movie D' && i.source === 'tmdb'));
-  assert.deepEqual(hits.slice().sort(), ['/movie/popular', '/movie/top_rated', '/trending/movie/week']);
-
-  // A second Movies request inside the TTL uses the cache.
+  // Repeat Home inside the TTL does not touch TMDB.
   hits.length = 0;
-  const moviesAgain = await s.get('/api/titles?type=movie&perPage=60');
-  assert.equal(moviesAgain.json.total, 12);
-  assert.deepEqual(hits, []);
-
-  // Opening Series syncs only the three series collections (genres page triggers it too).
-  hits.length = 0;
-  const genres = await s.get('/api/genres?type=series');
-  assert.equal(genres.status, 200);
-  assert.deepEqual(hits.slice().sort(), ['/trending/tv/week', '/tv/popular', '/tv/top_rated']);
-  const sciFi = genres.json.genres.find((g) => g.name === 'Sci-Fi & Fantasy');
-  assert.equal(sciFi?.count, 4);
-
-  hits.length = 0;
-  const series = await s.get('/api/titles?type=series&perPage=60');
-  assert.equal(series.status, 200);
-  assert.equal(series.json.total, 6); // 2 demo + 4 unique TMDB series
-  assert.deepEqual(hits, []);
-
-  // Home now renders cached TMDB rows plus the demo row, still without touching TMDB.
   const homeWarm = await s.get('/api/home');
   assert.equal(homeWarm.status, 200);
-  assert.deepEqual(
-    homeWarm.json.rows.map((r) => r.key),
-    [
-      'trending_movies',
-      'trending_series',
-      'popular_movies',
-      'popular_series',
-      'top_movies',
-      'top_series',
-      'demo_library',
-    ],
-  );
-  assert.equal(homeWarm.json.rows[0].items[0].title, 'TMDB Movie A');
-  assert.equal(homeWarm.json.rows[1].items[0].title, 'TMDB Show A');
+  assert.deepEqual(homeWarm.json.rows.map((r) => r.key), HOME_ROW_KEYS);
+  assert.deepEqual(hits, [], 'warm Home should use cached collections');
+
+  // Movies, Series and Anime all read the same cached collections.
+  const movies = await s.get('/api/titles?type=movie&perPage=60');
+  assert.equal(movies.status, 200);
+  assert.equal(movies.json.total, 5); // 4 TMDB movies + 1 anime film
+  assert.ok(movies.json.items.some((i) => i.title === 'TMDB Movie D' && i.source === 'tmdb'));
+  assert.equal(movies.json.items.filter((i) => i.type === 'movie').length, 5);
   assert.deepEqual(hits, []);
 
-  // Opening Anime syncs only the three anime discover collections (series + anime films).
-  hits.length = 0;
+  const moviesAgain = await s.get('/api/titles?type=movie&perPage=60');
+  assert.equal(moviesAgain.json.total, 5);
+  assert.deepEqual(hits, []);
+
+  const genres = await s.get('/api/genres?type=series');
+  assert.equal(genres.status, 200);
+  const sciFi = genres.json.genres.find((g) => g.name === 'Sci-Fi & Fantasy');
+  assert.equal(sciFi?.count, 4);
+  assert.deepEqual(hits, []);
+
+  const series = await s.get('/api/titles?type=series&perPage=60');
+  assert.equal(series.status, 200);
+  assert.equal(series.json.total, 7); // 4 TMDB series + 3 anime series
+  assert.deepEqual(hits, []);
+
   const anime = await s.get('/api/titles?type=anime&perPage=60');
   assert.equal(anime.status, 200);
   assert.equal(anime.json.total, 4);
   assert.equal(anime.json.items.filter((i) => i.type === 'series').length, 3);
   assert.equal(anime.json.items.filter((i) => i.type === 'movie').length, 1);
   assert.ok(anime.json.items.every((i) => i.source === 'tmdb'));
-  assert.deepEqual(hits.slice().sort(), [
-    '/discover/movie?sort_by=popularity.desc',
-    '/discover/tv?sort_by=popularity.desc',
-    '/discover/tv?sort_by=vote_average.desc',
-  ]);
+  assert.deepEqual(hits, []);
 
-  hits.length = 0;
   const animeAgain = await s.get('/api/titles?type=anime&perPage=60&genre=Animation');
   assert.equal(animeAgain.json.total, 4);
   const animeGenres = await s.get('/api/genres?type=anime');
   assert.equal(animeGenres.status, 200);
   assert.equal(animeGenres.json.genres.find((g) => g.name === 'Animation')?.count, 4);
   assert.equal(animeGenres.json.genres.find((g) => g.name === 'Action & Adventure')?.count, 1);
-  assert.deepEqual(hits, [], 'cached anime collections should not refetch within TTL');
-
-  // Cached anime rows join Home once synced, still without any TMDB call from Home.
-  const homeWithAnime = await s.get('/api/home');
-  assert.deepEqual(
-    homeWithAnime.json.rows.map((r) => r.key),
-    [
-      'trending_movies',
-      'trending_series',
-      'popular_movies',
-      'popular_series',
-      'top_movies',
-      'top_series',
-      'trending_anime',
-      'popular_anime_movies',
-      'top_anime',
-      'demo_library',
-    ],
-  );
-  assert.deepEqual(hits, []);
+  assert.deepEqual(hits, [], 'cached collections should not refetch within TTL');
 
   const overviewAfter = await admin.get('/api/admin/overview');
   assert.ok(Number.isInteger(overviewAfter.json.collectionsSyncedAt));

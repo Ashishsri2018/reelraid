@@ -5,7 +5,6 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { config } from './config.js';
 import { seedProviders } from './providers.js';
-import { seedDemoCatalog } from './catalog.js';
 import { ApiError } from './util.js';
 import { TmdbError } from './tmdb.js';
 import { api } from './routes/api.js';
@@ -119,7 +118,6 @@ function serveSpaShell(req, res, publicDir) {
 
 export function createApp({ seed = true } = {}) {
   if (seed) seedProviders();
-  if (seed && config.seedDemo) seedDemoCatalog();
 
   const app = express();
   app.disable('x-powered-by');

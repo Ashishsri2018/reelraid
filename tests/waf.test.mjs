@@ -269,7 +269,7 @@ test('probeEmbed sends browser headers, forwards provider headers, caches result
 
 test('annotateEmbedSources attaches probes to embeds only and leaves direct sources alone', async () => {
   const sources = [
-    { id: 'demo:0', mode: 'direct', url: '/api/proxy?t=abc' },
+    { id: 'direct:0', mode: 'direct', url: '/api/proxy?t=abc' },
     { id: 'mock:embed', mode: 'embed', url: `${base}/cf-challenge-blocked` },
     { id: 'ok:embed', mode: 'embed', url: `${base}/ok` },
   ];
