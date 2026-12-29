@@ -68,6 +68,29 @@ test('npm run build emits minified dist/public with a stamped shell', () => {
   }
 });
 
+test('entry and module imports carry a cache-busting version query', () => {
+  const html = fs.readFileSync(path.join(ROOT, 'public/index.html'), 'utf8');
+  assert.match(html, /<script type="module" src="\/js\/app\.js\?v=[^"]+"><\/script>/);
+  const jsDir = path.join(ROOT, 'public/js');
+  for (const name of fs.readdirSync(jsDir).filter((n) => n.endsWith('.js'))) {
+    const src = fs.readFileSync(path.join(jsDir, name), 'utf8');
+    const imports = [
+      ...src.matchAll(/\bfrom\s+['"](\.\/[^'"]+\.js[^'"]*)['"]/g),
+      ...src.matchAll(/\bimport\(\s*['"](\.\/[^'"]+\.js[^'"]*)['"]\s*\)/g),
+    ];
+    for (const [, spec] of imports) {
+      assert.match(spec, /\?v=[^&'"]+$/, `${name} import ${spec} must carry ?v=`);
+    }
+    if (name === 'app.js') {
+      assert.ok(imports.some(([, spec]) => spec.startsWith('./settings.js?v=')), 'lazy Settings import must be versioned');
+      assert.ok(imports.some(([, spec]) => spec.startsWith('./admin.js?v=')), 'lazy Admin import must be versioned');
+    }
+    if (name === 'views.js') {
+      assert.ok(imports.some(([, spec]) => spec.startsWith('./player.js?v=')), 'lazy Player import must be versioned');
+    }
+  }
+});
+
 test('resolvePublicDir prefers dist, honors PUBLIC_DIR override', () => {
   const prev = process.env.PUBLIC_DIR;
   try {

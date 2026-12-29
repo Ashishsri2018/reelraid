@@ -1,5 +1,5 @@
-import { api } from './api.js';
-import { h, icon, toast, openModal } from './ui.js';
+import { api } from './api.js?v=20261229-2';
+import { h, icon, toast, openModal } from './ui.js?v=20261229-2';
 import {
   DEFAULT_PREFS,
   LANGUAGE_OPTIONS,
@@ -9,7 +9,7 @@ import {
   prefsPersisted,
   savePrefs,
   toggleFavoriteProvider,
-} from './prefs.js';
+} from './prefs.js?v=20261229-2';
 import {
   STREMIO_TIMEOUT_DEFAULT,
   STREMIO_TIMEOUT_MAX,
@@ -22,7 +22,7 @@ import {
   refreshStoredAddon,
   stremioConfigureUrl,
   stremioProviderId,
-} from './stremio.js';
+} from './stremio.js?v=20261229-2';
 
 function languageOptions(current, { includeOff = false, anyLabel }) {
   const options = [h('option', { value: 'any', selected: current === 'any' }, anyLabel)];

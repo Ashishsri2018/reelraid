@@ -611,3 +611,10 @@ Running log of changes shipped each session.
 
 - No browser capability test for every addon link; blocklist + bounded server probes only, per user clarification.
 - No push/deploy.
+
+## 2026-12-29 — Follow-up: cache-bust lazy modules (Refresh/Edit buttons still stale)
+
+- **Cause** — Older deployments served `/js/*` with `Cache-Control: public, max-age=604800` (removed in `8fecfc3`). A browser that had cached `settings.js` from before Refresh/Edit existed could keep using that lazy module for up to 7 days: a hard reload refreshed eager modules (`views.js`, so thumbnail episode cards appeared) but never requested `settings.js` until Settings was opened, and the stale `max-age` entry skipped revalidation.
+- **Fix** — `public/index.html` now loads `/js/app.js?v=20261229-2`, and every relative `import`/dynamic `import()` across `public/js/*.js` carries the same `?v=20261229-2` query, so a normal reload fetches fresh URLs for the entire module graph (including lazy Settings/Admin/Player modules) and bypasses old cached copies. Server still serves files ignoring the query; future module releases should bump the shared query (documented in README/architecture/known-issues).
+- **Regression test** — `tests/build-assets.test.mjs` asserts the versioned entry script, that every relative import is versioned, and that lazy `settings.js`/`admin.js`/`player.js` imports are present.
+- **Verification** — `npm test` 239/239 pass, `npm run build` rebuilt `dist/public/` with versioned imports, Playwright against the built server confirmed the Settings addon row renders working Refresh + Edit URL… buttons.
