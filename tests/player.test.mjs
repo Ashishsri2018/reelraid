@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   DIRECT_CONSENT_KEY,
   PROGRESS_SAVE_MS,
+  classifyDashError,
   directPlaybackUrl,
   downloadFileName,
   downloadFileTarget,
@@ -387,6 +388,50 @@ test('sourceCodecsSupported does not accept H.264 via a VP8/Vorbis fallback', ()
   });
   const h264 = { kind: 'mp4', codecs: { video: [{ name: 'h264', tag: 'avc1' }] } };
   assert.equal(sourceCodecsSupported(h264, onlyVp8), false);
+});
+
+test('classifyDashError maps dash.js 5.x DashJSError codes to fail-fast reasons', () => {
+  // Manifest load/parse/no-streams/mux/xlink/data-update errors.
+  for (const code of [10, 11, 12, 22, 25, 29, 31, 32, 34]) {
+    const info = classifyDashError({ error: { code, message: `manifest failure ${code}` } });
+    assert.equal(info.fail, true, `code ${code} should fail fast`);
+    assert.equal(info.reason, 'DASH manifest not supported', `code ${code}`);
+  }
+  // Capability/MSE/DRM errors.
+  for (const code of [23, 24, 35, 36]) {
+    const info = classifyDashError({ error: { code, message: 'mediasource is not supported' } });
+    assert.equal(info.fail, true, `code ${code} should fail fast`);
+    assert.equal(info.reason, 'DASH format not supported', `code ${code}`);
+  }
+  // Fragment load/init/sidx/append/url-resolution errors carry their detail.
+  for (const code of [15, 16, 17, 18, 19, 20, 21, 26, 27, 28]) {
+    const info = classifyDashError({ error: { code, message: 'request failed' } });
+    assert.equal(info.fail, true, `code ${code} should fail fast`);
+    assert.equal(info.reason, 'DASH request failed', `code ${code}`);
+  }
+  assert.deepEqual(classifyDashError({ error: { code: 10, message: 'parsing failed for https://cdn/x.mpd' } }), {
+    fail: true,
+    reason: 'DASH manifest not supported',
+  });
+  assert.deepEqual(classifyDashError({ error: { code: 17, message: 'DASH time out' } }), {
+    fail: true,
+    reason: 'DASH time out',
+  });
+  // Legacy string payloads and unknown codes.
+  assert.deepEqual(classifyDashError({ error: 'manifestError' }), {
+    fail: true,
+    reason: 'DASH manifest not supported',
+  });
+  assert.deepEqual(classifyDashError({ error: 'download', event: { message: 'segment 404' } }), {
+    fail: true,
+    reason: 'DASH segment 404',
+  });
+  assert.deepEqual(classifyDashError({ error: { code: 99, message: 'transient glitch' } }), {
+    fail: false,
+    reason: 'transient glitch',
+  });
+  assert.deepEqual(classifyDashError({ error: { code: 99 } }), { fail: false, reason: 'DASH error' });
+  assert.deepEqual(classifyDashError(null), { fail: false, reason: 'DASH error' });
 });
 
 test('loadDashLibrary: cached namespace, shared in-flight load, null on error', async () => {

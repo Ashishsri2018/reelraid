@@ -270,6 +270,44 @@ export function sourceCodecsSupported(source, env = {}) {
   return true;
 }
 
+// dash.js 5.3 Emits Events.ERROR with `{ error: DashJSError { code, message, data } }`
+// (see ErrorHandler / DashJSError). Codes are from src/core/errors/Errors.js.
+const DASH_MANIFEST_ERROR_CODES = new Set([10, 11, 12, 22, 25, 29, 31, 32, 34]);
+const DASH_CAPABILITY_ERROR_CODES = new Set([23, 24, 35, 36]);
+const DASH_MEDIA_ERROR_CODES = new Set([15, 16, 17, 18, 19, 20, 21, 26, 27, 28]);
+
+/**
+ * Classifies a dash.js ERROR payload (unit-testable). Manifest load/parse,
+ * capability/DRM, fragment and download failures fail the source immediately
+ * so failover does not wait for the 3-error cutoff or the 20 s stall watchdog.
+ * Other/unknown errors count toward the network-error cutoff.
+ */
+export function classifyDashError(data) {
+  const payload = data && typeof data === 'object' ? data : {};
+  const rawError = payload.error;
+  const legacyKind = typeof rawError === 'string' ? rawError : '';
+  const code = rawError && typeof rawError === 'object' ? Number(rawError.code) || 0 : 0;
+  const message =
+    (rawError && typeof rawError === 'object' ? String(rawError.message || '') : '') ||
+    String(payload.event?.message || payload.message || '') ||
+    '';
+  if (
+    DASH_MANIFEST_ERROR_CODES.has(code) ||
+    legacyKind === 'manifestError' ||
+    /manifest|parse|unsupported/i.test(message)
+  ) {
+    return { fail: true, reason: 'DASH manifest not supported' };
+  }
+  if (DASH_CAPABILITY_ERROR_CODES.has(code) || /codec|mediasource|drm|key/i.test(message)) {
+    return { fail: true, reason: 'DASH format not supported' };
+  }
+  if (DASH_MEDIA_ERROR_CODES.has(code) || legacyKind === 'download') {
+    const reason = message ? (/^dash\b/i.test(message) ? message : `DASH ${message}`) : 'DASH download failed';
+    return { fail: true, reason };
+  }
+  return { fail: false, reason: message || 'DASH error' };
+}
+
 /**
  * Custom video player: MP4/WebM/MKV/MOV through <video>, HLS through hls.js
  * (or native HLS), DASH through lazily loaded dash.js, optional embed iframes,
@@ -433,6 +471,7 @@ export function createPlayer({
   let dash = null;
   let dashStarted = false;
   let dashNetworkErrors = 0;
+  let pendingDashError = '';
   let dashPlayerElement = null;
   let stallCheckTimer = null;
   let stallLastProgressAt = 0;
@@ -1271,6 +1310,7 @@ export function createPlayer({
     failNextIndex = -1;
     wasPlayingWhenHidden = false;
     pausedForHidden = false;
+    pendingDashError = '';
     lastUiSecond = -1;
     lastUiDuration = -1;
     userPaused = false;
@@ -2323,25 +2363,25 @@ export function createPlayer({
           dashNetworkErrors = 0;
           noteStallProgress();
         });
-        // dash.js ERROR payloads: { error: 'manifestError'|'download'|{code,...},
-        // event: { message?, url? }, ... } — manifest/download failures fail
-        // fast (failover instead of retry loops); other errors count toward
-        // the network-error cutoff.
+        // dash.js 5.x emits { error: DashJSError { code, message, data } }.
+        // Manifest/capability/fragment/download failures fail fast (failover
+        // instead of retry loops); other errors count toward the cutoff. A
+        // fatal error reported while hidden is remembered and applied on
+        // return instead of being dropped or waiting for the stall watchdog.
         instance.on(DashJs.MediaPlayer.events.ERROR, (data) => {
           if (dash !== instance || destroyed || !data) return;
-          if (isPageHidden()) { resetStallClock(); return; }
-          const kind = typeof data.error === 'string' ? data.error : '';
-          const detail = String(data.event?.message || 'DASH error');
-          if (kind === 'manifestError' || /parse|unsupported|codec/i.test(detail)) {
-            failCurrent('DASH manifest not supported');
+          const info = classifyDashError(data);
+          if (isPageHidden()) {
+            resetStallClock();
+            if (info.fail && !pendingDashError) pendingDashError = info.reason;
             return;
           }
-          if (kind === 'download') {
-            failCurrent(detail || 'DASH download failed');
+          if (info.fail) {
+            failCurrent(info.reason);
             return;
           }
           dashNetworkErrors += 1;
-          if (dashNetworkErrors >= 3) failCurrent(detail || 'DASH network errors');
+          if (dashNetworkErrors >= 3) failCurrent(info.reason || 'DASH network errors');
         });
         instance.initialize(video, playbackUrl, false);
         return true;
@@ -2903,6 +2943,15 @@ export function createPlayer({
       // The up-next countdown must not keep waking a hidden tab (L20).
       stopCountdown();
       syncStallWatchdog();
+      return;
+    }
+    if (pendingDashError) {
+      const reason = pendingDashError;
+      pendingDashError = '';
+      pausedForHidden = false;
+      wasPlayingWhenHidden = false;
+      resetStallClock();
+      failCurrent(reason);
       return;
     }
     if (pausedForHidden) {
