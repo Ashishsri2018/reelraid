@@ -336,10 +336,10 @@ export function substituteSentinelValues(text, values) {
  *
  * `signRef(ref, { template, baseUrl, parentUrl })` is supplied by the proxy
  * (it owns the SSRF/host policy and token signing) and returns a same-origin
- * replacement string or null to leave the reference untouched (`parentUrl`
- * is the manifest URL, used as the host-policy parent; a rejected
- * cross-host <BaseURL> poisons its parent frame — children then inherit the
- * rejection instead of being re-parented to the manifest host):
+ * replacement string or null when the target is rejected (`parentUrl` is the
+ * manifest URL, used as the host-policy parent). A rejected reference or
+ * BaseURL fails the whole manifest with DashError('dash_unsupported') so no
+ * upstream URL is left live for dash.js to fetch directly:
  *  - template=false: `ref` is a fully resolved absolute URL (BaseURL stack
  *    already applied). Plain references become `/api/proxy?t=…` tokens.
  *  - template=true: `ref` is a template string (contains `$Number$` etc.);
@@ -357,11 +357,8 @@ export function substituteSentinelValues(text, values) {
 export function rewriteDashManifest(text, tokens, manifestUrl, signRef) {
   const edits = [];
   // Open-element stack: { localName, tokenIndex, baseUrl, baseIsTemplate }
-  const stack = [{ localName: '#root', tokenIndex: -1, baseUrl: manifestUrl, rawBaseUrl: null, baseAllowed: true, baseIsTemplate: false }];
+  const stack = [{ localName: '#root', tokenIndex: -1, baseUrl: manifestUrl, rawBaseUrl: null, baseIsTemplate: false }];
   const currentBase = () => stack[stack.length - 1].baseUrl;
-  // A <BaseURL> whose own rewrite was rejected by the host policy poisons all
-  // references beneath it (inheritance is tracked via baseAllowed frames).
-  const currentBaseAllowed = () => stack[stack.length - 1].baseAllowed !== false;
 
   const resolveAbs = (ref, base) => {
     // A query string on an enclosing <BaseURL> (e.g. `?token=...`) applies to
@@ -383,31 +380,32 @@ export function rewriteDashManifest(text, tokens, manifestUrl, signRef) {
     }
   };
 
+  const rejectRef = () => {
+    throw new DashError('dash_unsupported', 'DASH manifest contains a reference that cannot be proxied.');
+  };
+
   const rewriteAttr = (token, attr) => {
     const raw = attr.value;
     if (!raw || /^(data|blob|skd):/i.test(raw)) return;
-    if (!currentBaseAllowed()) return;
     const hasTemplate = templateIdentifiersIn(raw).length > 0;
     if (hasTemplate) {
       // Absolute/protocol-relative templates are resolved like relative ones so
       // signRef's host policy decides: same-host/proxy-allowed refs are
-      // rewritten through the path proxy, rejected cross-host refs stay as-is.
+      // rewritten through the path proxy; rejected refs fail the manifest.
       const base = currentBase();
       if (!/^[a-z][a-z0-9+.-]*:/i.test(raw) && !raw.startsWith('//') && templateIdentifiersIn(base).length) return;
       const absTemplate = resolveAbs(raw, base);
-      if (!absTemplate) return;
+      if (!absTemplate) rejectRef();
       const signed = signRef(absTemplate, { template: true, parentUrl: manifestUrl });
-      if (signed) {
-        edits.push({ start: attr.valueStart, end: attr.valueEnd, replacement: escapeXmlAttr(signed) });
-      }
+      if (!signed) rejectRef();
+      edits.push({ start: attr.valueStart, end: attr.valueEnd, replacement: escapeXmlAttr(signed) });
       return;
     }
     const abs = resolveAbs(raw, currentBase());
-    if (!abs) return;
+    if (!abs) rejectRef();
     const signed = signRef(abs, { template: false, parentUrl: manifestUrl });
-    if (signed) {
-      edits.push({ start: attr.valueStart, end: attr.valueEnd, replacement: escapeXmlAttr(signed) });
-    }
+    if (!signed) rejectRef();
+    edits.push({ start: attr.valueStart, end: attr.valueEnd, replacement: escapeXmlAttr(signed) });
   };
 
   for (let idx = 0; idx < tokens.length; idx++) {
@@ -422,24 +420,17 @@ export function rewriteDashManifest(text, tokens, manifestUrl, signRef) {
         // DASH semantics: a <BaseURL> sets the base for its PARENT element's
         // subtree (it is a sibling of Period/AdaptationSet, not an ancestor),
         // so it mutates the parent frame rather than pushing its own. Frames
-        // pushed afterwards inherit the updated values; a host-policy
-        // rejection poisons the parent's refs (they resolve against this host).
-        let baseAllowed = parentEntry.baseAllowed !== false;
-        if (textToken && abs && baseAllowed) {
+        // pushed afterwards inherit the updated values.
+        if (textToken) {
+          if (!abs) rejectRef();
           const signed = signRef(abs, { template: false, baseUrl: true, parentUrl: manifestUrl });
-          if (signed) {
-            // Escaping preserves XML well-formedness for signed query strings
-            // (`?a=1&b=2`) in both attribute values and element text.
-            edits.push({ start: textToken.start, end: textToken.end, replacement: escapeXmlText(signed) });
-          } else {
-            baseAllowed = false;
-          }
-        } else if (!abs) {
-          baseAllowed = false;
+          if (!signed) rejectRef();
+          // Escaping preserves XML well-formedness for signed query strings
+          // (`?a=1&b=2`) in both attribute values and element text.
+          edits.push({ start: textToken.start, end: textToken.end, replacement: escapeXmlText(signed) });
         }
         parentEntry.baseUrl = abs || parentEntry.baseUrl;
         parentEntry.rawBaseUrl = rawText || parentEntry.rawBaseUrl || null;
-        parentEntry.baseAllowed = baseAllowed;
         continue;
       }
 
@@ -469,11 +460,9 @@ export function rewriteDashManifest(text, tokens, manifestUrl, signRef) {
           localName: token.localName,
           tokenIndex: idx,
           // Children inherit the enclosing base-resolution state: the nearest
-          // BaseURL frame's baseUrl/baseAllowed already reflect the effective
-          // base, so copying from the parent frame is correct.
+          // BaseURL frame's baseUrl already reflects the effective base.
           baseUrl: parentEntry.baseUrl,
           rawBaseUrl: parentEntry.rawBaseUrl || null,
-          baseAllowed: parentEntry.baseAllowed !== false,
           baseIsTemplate: false,
         });
       }

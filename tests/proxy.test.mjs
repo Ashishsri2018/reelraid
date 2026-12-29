@@ -1322,24 +1322,54 @@ test('rewriteDash rewrites same-host absolute and protocol-relative templates', 
     `http://${PUBLIC_IP}/video/init-v1.m4s`,
   );
 
-  // Cross-host absolute templates follow the same host policy: untouched by
-  // default, proxied when the caller enables crossHost.
+  // Cross-host absolute templates follow the same host policy: rejected by
+  // default (no live upstream URL left in the manifest), proxied with crossHost.
   const foreign = mpd
     .replaceAll(`http://${PUBLIC_IP}/video/`, 'https://cdn.example/video/')
     .replaceAll(`//${PUBLIC_IP}/video/`, '//cdn.example/video/');
-  const blocked = rewriteDash(foreign, `http://${PUBLIC_IP}/manifest.mpd`, {}, {});
-  assert.match(blocked, /media='https:\/\/cdn\.example\/video\/seg-\$Number\$\.m4s'/);
-  assert.match(blocked, /initialization='\/\/cdn\.example\/video\/init-\$RepresentationID\$\.m4s'/);
+  assert.throws(
+    () => rewriteDash(foreign, `http://${PUBLIC_IP}/manifest.mpd`, {}, {}),
+    (err) => err.code === 'dash_unsupported' && /cannot be proxied/.test(err.message),
+  );
   const allowed = rewriteDash(foreign, `http://${PUBLIC_IP}/manifest.mpd`, {}, { crossHost: true });
   assert.match(allowed, /media='\/api\/proxy\/p\/[^']*\/video\/seg-\$Number\$\.m4s'/);
   assert.match(allowed, /initialization='\/api\/proxy\/p\/[^']*\/video\/init-\$RepresentationID\$\.m4s'/);
 });
 
-test('rewriteDash leaves cross-host refs untouched without crossHost', () => {
-  const foreign = DASH_MPD.replace(`http://${PUBLIC_IP}/dash/`, 'https://cdn.example/dash/');
-  const out = rewriteDash(foreign, `http://${PUBLIC_IP}/manifest.mpd`, {}, {});
-  assert.match(out, /<BaseURL>https:\/\/cdn\.example\/dash\/<\/BaseURL>/);
-  assert.match(out, /media='seg-\$Number\$\.m4s'/);
+test('rewriteDash rejects mixed or cross-host refs and BaseURLs without crossHost', () => {
+  // Cross-host BaseURL is rejected instead of left live for dash.js to fetch.
+  const foreignBase = DASH_MPD.replace(`http://${PUBLIC_IP}/dash/`, 'https://cdn.example/dash/');
+  assert.throws(
+    () => rewriteDash(foreignBase, `http://${PUBLIC_IP}/manifest.mpd`, {}, {}),
+    (err) => err.code === 'dash_unsupported' && /cannot be proxied/.test(err.message),
+  );
+
+  // A mixed manifest with same-host plus cross-host refs fails as a whole
+  // rather than leaving the rejected ref live.
+  const mixed = [
+    "<?xml version='1.0' encoding='UTF-8'?>",
+    "<MPD type='static' mediaPresentationDuration='PT60S'>",
+    `<BaseURL>http://${PUBLIC_IP}/dash/</BaseURL>`,
+    '<Period>',
+    "<AdaptationSet mimeType='video/mp4'>",
+    "<SegmentTemplate timescale='1' media='seg-$Number$.m4s'/>",
+    "<Representation id='v1' bandwidth='1000000'/>",
+    '</AdaptationSet>',
+    "<AdaptationSet mimeType='audio/mp4'>",
+    "<SegmentTemplate timescale='1' media='https://cdn.example/audio-$Number$.m4s'/>",
+    "<Representation id='a1' bandwidth='128000'/>",
+    '</AdaptationSet>',
+    '</Period>',
+    '</MPD>',
+  ].join('\n');
+  assert.throws(
+    () => rewriteDash(mixed, `http://${PUBLIC_IP}/dash/manifest.mpd`, {}, {}),
+    (err) => err.code === 'dash_unsupported',
+  );
+  assert.match(
+    rewriteDash(mixed, `http://${PUBLIC_IP}/dash/manifest.mpd`, {}, { crossHost: true }),
+    /media='\/api\/proxy\/p\/[^']*audio-\$Number\$\.m4s'/,
+  );
 });
 
 test('rewriteDash rejects live, multi-period, DRM and DOCTYPE manifests', () => {
@@ -1394,6 +1424,23 @@ test('proxy serves rewritten DASH manifests and resolves segment path requests',
   } finally {
     globalThis.fetch = realFetch;
     clearProxyCache();
+  }
+});
+
+test('proxy fails DASH manifests whose refs cannot be proxied without crossHost', async () => {
+  const foreign = DASH_MPD.replace(`http://${PUBLIC_IP}/dash/`, 'https://cdn.example/dash/');
+  const calls = stubUpstream(
+    () => new Response(foreign, { status: 200, headers: { 'Content-Type': 'application/dash+xml' } }),
+  );
+  try {
+    const token = signProxyToken(`http://${PUBLIC_IP}/dash/manifest.mpd`);
+    const res = await requestProxy(token);
+    assert.equal(res.status, 502);
+    assert.equal(res.json.error.code, 'dash_unsupported');
+    assert.match(res.json.error.message, /cannot be proxied/);
+    assert.equal(calls.length, 1);
+  } finally {
+    globalThis.fetch = realFetch;
   }
 });
 
