@@ -1195,6 +1195,57 @@ test('rewriteDash round-trips template query strings and query-bearing BaseURL c
   );
 });
 
+test('DASH template path proxy rejects encoded traversal values', async () => {
+  const mpd = [
+    "<?xml version='1.0' encoding='UTF-8'?>",
+    "<MPD type='static' mediaPresentationDuration='PT60S'>",
+    `<BaseURL>http://${PUBLIC_IP}/video/</BaseURL>`,
+    '<Period>',
+    "<AdaptationSet mimeType='video/mp4'>",
+    "<SegmentTemplate timescale='1' media='$Number$/seg.m4s'/>",
+    "<Representation id='v1' bandwidth='1000000'/>",
+    '</AdaptationSet>',
+    '</Period>',
+    '</MPD>',
+  ].join('\n');
+  const out = rewriteDash(mpd, `http://${PUBLIC_IP}/video/manifest.mpd`, {}, {});
+  const mediaUrl = out.match(/media='([^']+)'/)?.[1];
+  assert.ok(mediaUrl, out);
+  const rest = mediaUrl.slice('/api/proxy/p/'.length);
+  const slash = rest.indexOf('/');
+  const payload = verifyProxyToken(rest.slice(0, slash));
+  assert.ok(payload);
+  assert.equal(payload.u, `http://${PUBLIC_IP}/video/__rrp0__/seg.m4s`);
+  assert.equal(
+    resolvePathProxyTarget(payload, '/video/42/seg.m4s'),
+    `http://${PUBLIC_IP}/video/42/seg.m4s`,
+  );
+  assert.equal(
+    resolvePathProxyTarget(payload, '/video/a_b-c.d~e+f/seg.m4s'),
+    `http://${PUBLIC_IP}/video/a_b-c.d~e+f/seg.m4s`,
+  );
+  for (const bad of [
+    '/video/../seg.m4s',
+    '/video/./seg.m4s',
+    '/video/%2e%2e/seg.m4s',
+    '/video/%2E%2E/seg.m4s',
+    '/video/%252e%252e/seg.m4s',
+    '/video/..%2fseg.m4s',
+    '/video/%2f/seg.m4s',
+    '/video/a%20b/seg.m4s',
+    '/video/..%5c/seg.m4s',
+  ]) {
+    assert.equal(resolvePathProxyTarget(payload, bad), null, bad);
+  }
+
+  // Double-encoded traversal arrives decoded once at the route handler
+  // (`%252e` -> `%2e`) and must be rejected with 403 before any fetch.
+  const traversalUrl = mediaUrl.replace('$Number$', '%252e%252e');
+  const res = await realFetch(`${baseUrl}${traversalUrl}`);
+  assert.equal(res.status, 403);
+  assert.equal((await res.json()).error.code, 'bad_token');
+});
+
 test('proxy preserves query strings in DASH template path requests', async () => {
   const mpd = [
     "<?xml version='1.0' encoding='UTF-8'?>",

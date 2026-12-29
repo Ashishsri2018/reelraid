@@ -260,14 +260,16 @@ export function inspectDashManifest(text) {
 /**
  * Validates a template identifier value (as substituted by dash.js into the
  * request path, e.g. the `42` in `seg-42.m4s`) before it is substituted into a
- * signed upstream URL. Only URL-path-safe characters are allowed — no slashes,
- * query/fragment delimiters, whitespace or controls — so substitution can
- * never change the target host or path structure.
+ * signed upstream URL. Only literal URL-path-safe characters are allowed — no
+ * slashes, query/fragment delimiters, whitespace, controls or percent escapes
+ * (`%2e%2e`/`%2f` would be normalized/decoded as path traversal after URL
+ * resolution) — so substitution can never change the target host or escape
+ * the template's directory.
  */
 export function isSafeTemplateValue(value) {
   const v = String(value ?? '');
   if (!v || v.length > 128) return false;
-  return /^[A-Za-z0-9._~%+-]+$/.test(v) && !v.includes('..');
+  return /^[A-Za-z0-9._~+-]+$/.test(v) && v !== '.' && !v.includes('..');
 }
 
 /**

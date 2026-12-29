@@ -945,6 +945,15 @@ export function resolvePathProxyTarget(payload, suffix) {
     const target = new URL(substituted, `${signed.protocol}//${signed.host}`);
     target.host = signed.host;
     target.protocol = signed.protocol;
+    // Defense in depth: even with safe template values, the resolved pathname
+    // must stay under the fixed directory prefix preceding the first template
+    // segment (never normalized out of the signed template's directory).
+    const pathSentinelAt = signedPath.indexOf('__rrp');
+    const fixedDir =
+      pathSentinelAt === -1
+        ? signedPath.slice(0, signedPath.lastIndexOf('/') + 1)
+        : signedPath.slice(0, signedPath.lastIndexOf('/', pathSentinelAt - 1) + 1);
+    if (!target.pathname.startsWith(fixedDir)) return null;
     return target.href;
   }
   // A path request against a plain (non-sentinel) token must target the
