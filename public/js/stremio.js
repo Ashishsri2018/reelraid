@@ -13,6 +13,10 @@ export const STREMIO_MAX_ADDONS = 20;
 export const STREMIO_MAX_STREAMS_PER_ADDON = 100;
 export const STREMIO_MAX_STREAM_SCAN = 300;
 export const STREMIO_MAX_CATALOG_ITEMS = 20;
+// Home rows are bounded per addon and overall so a catalog-heavy addon cannot fan out
+// dozens of browser fetches or push every other addon off the home page.
+export const STREMIO_MAX_CATALOGS_PER_ADDON = 12;
+export const STREMIO_MAX_CATALOG_ROWS = 24;
 export const STREMIO_CATALOG_FETCH_CONCURRENCY = 6;
 // Addon response caps: generous enough for large aggregator addons (hundreds of
 // streams or big catalogs) while still bounding browser memory use.
@@ -39,11 +43,28 @@ const MEDIA_EXTENSIONS = new Map([
 ]);
 
 const MEDIA_KINDS = new Set(['hls', 'dash', 'mp4', 'webm', 'mkv', 'mov']);
+const MEDIA_CONTENT_TYPES = new Map([
+  ['application/vnd.apple.mpegurl', 'hls'],
+  ['application/x-mpegurl', 'hls'],
+  ['audio/mpegurl', 'hls'],
+  ['audio/x-mpegurl', 'hls'],
+  ['video/mp4', 'mp4'],
+  ['video/webm', 'webm'],
+  ['video/x-matroska', 'mkv'],
+  ['video/matroska', 'mkv'],
+  ['video/quicktime', 'mov'],
+  ['application/dash+xml', 'dash'],
+]);
 const UPSTREAM_HEADER_NAMES = new Map([
   ['referer', 'Referer'],
   ['user-agent', 'User-Agent'],
   ['origin', 'Origin'],
+  ['accept', 'Accept'],
   ['accept-language', 'Accept-Language'],
+  ['sec-fetch-site', 'Sec-Fetch-Site'],
+  ['sec-fetch-mode', 'Sec-Fetch-Mode'],
+  ['sec-fetch-dest', 'Sec-Fetch-Dest'],
+  ['sec-fetch-user', 'Sec-Fetch-User'],
 ]);
 
 // Stream URLs without an extension are only accepted when the path names a manifest
@@ -188,9 +209,11 @@ export function normalizeManifestUrl(input) {
   const url = parseAllowedUrl(input);
   if (!url) return '';
   url.hash = '';
-  if (!/\/manifest\.json$/i.test(url.pathname)) {
-    url.pathname = `${url.pathname.replace(/\/+$/, '')}/manifest.json`;
-  }
+  // Trim trailing path slashes before testing so `/manifest.json/` is recognized instead of
+  // becoming `/manifest.json/manifest.json`. Keep the stripped path in a local: assigning an
+  // empty `pathname` to a root URL resets it to `/`, which would produce `//manifest.json`.
+  const path = url.pathname.replace(/\/+$/, '');
+  url.pathname = /\/manifest\.json$/i.test(path) ? path : `${path}/manifest.json`;
   return url.href;
 }
 
@@ -200,13 +223,32 @@ export function baseFromManifestUrl(manifestUrl) {
   if (!url) return '';
   url.searchParams.delete('_rr_retry');
   url.hash = '';
-  url.pathname = url.pathname.replace(/\/manifest\.json$/i, '') || '/';
-  return url.href.replace(/\/+$/, '');
+  const stripped = url.pathname.replace(/\/manifest\.json\/?$/i, '');
+  const path = stripped.replace(/\/+$/, '');
+  // Build origin + path + query directly so root manifests keep a single slash-free base
+  // (`https://host?x=1`, never `https://host/?x=1` → `//stream`).
+  return `${url.origin}${path}${url.search}`;
 }
 
 function httpsUrlOnly(raw) {
   const url = parseAllowedUrl(raw, { allowLocalHttp: false });
   return url ? url.href : '';
+}
+
+/**
+ * Returns the addon's `/configure` page URL when its manifest advertises optional or required
+ * configuration, preserving any config path/query from the manifest URL. Otherwise `''`.
+ */
+export function stremioConfigureUrl(addon) {
+  if (!addon || typeof addon !== 'object') return '';
+  const hints = addon.behaviorHints;
+  if (!hints || typeof hints !== 'object') return '';
+  if (hints.configurable !== true && hints.configurationRequired !== true) return '';
+  const base =
+    (typeof addon.base === 'string' && addon.base) ||
+    baseFromManifestUrl(normalizeManifestUrl(addon.url));
+  if (!base) return '';
+  return addonResourceUrl(base, '/configure');
 }
 
 export function normalizeStremioTimeout(value) {
@@ -255,22 +297,30 @@ function normalizeResources(raw) {
   return entries;
 }
 
+function catalogNeedsExtra(cat) {
+  const extra = Array.isArray(cat?.extra) ? cat.extra : [];
+  if (extra.some((e) => e && typeof e === 'object' && e.isRequired === true)) return true;
+  // Legacy manifests (e.g. Cinemeta's year/last-videos rows) declare required extras as
+  // an array of names instead of `extra[].isRequired`.
+  const legacy = Array.isArray(cat?.extraRequired) ? cat.extraRequired : [];
+  return legacy.some((name) => typeof name === 'string' && name.trim() !== '');
+}
+
 function normalizeCatalogs(raw, types) {
   const out = [];
   for (const cat of Array.isArray(raw) ? raw : []) {
+    if (out.length >= STREMIO_MAX_CATALOGS_PER_ADDON) break;
     if (!cat || typeof cat !== 'object') continue;
     const type = cleanText(cat.type, 20).toLowerCase();
     if (type !== 'movie' && type !== 'series') continue;
     if (!types.includes(type)) continue;
     const id = cleanText(cat.id, 120);
     if (!id) continue;
-    const extra = Array.isArray(cat.extra) ? cat.extra : [];
-    const requiredExtra = extra.some((e) => e && typeof e === 'object' && e.isRequired === true);
     out.push({
       type,
       id,
       name: cleanText(cat.name, 80) || id,
-      requiredExtra,
+      requiredExtra: catalogNeedsExtra(cat),
     });
   }
   return out;
@@ -295,6 +345,10 @@ export function normalizeManifest(raw, manifestUrl) {
   const streamEntry = resourceEntries.find((e) => e.name === 'stream') || null;
   const streamTypes = streamEntry?.types ?? types;
   const streamIdPrefixes = streamEntry?.idPrefixes ?? manifestPrefixes;
+  const catalogEntry = resourceEntries.find((e) => e.name === 'catalog') || null;
+  const catalogTypes = catalogEntry?.types ?? types;
+  const catalogIdPrefixes = catalogEntry?.idPrefixes ?? manifestPrefixes;
+  const hints = raw.behaviorHints && typeof raw.behaviorHints === 'object' ? raw.behaviorHints : {};
   const base = baseFromManifestUrl(url);
   return {
     url,
@@ -307,7 +361,14 @@ export function normalizeManifest(raw, manifestUrl) {
     types,
     resources,
     stream: { types: [...streamTypes], idPrefixes: [...streamIdPrefixes] },
-    catalogs: normalizeCatalogs(raw.catalogs, types),
+    catalog: { types: [...catalogTypes], idPrefixes: [...catalogIdPrefixes] },
+    // Stremio addons may expose an optional or required /configure UI; never fetched here,
+    // only surfaced as a Settings link and preserved across reloads.
+    behaviorHints: {
+      configurable: hints.configurable === true,
+      configurationRequired: hints.configurationRequired === true,
+    },
+    catalogs: normalizeCatalogs(raw.catalogs, catalogTypes),
     enabled: false,
   };
 }
@@ -330,17 +391,26 @@ export function cleanStoredAddons(value) {
     const streamTypesRaw = Array.isArray(streamRaw.types) ? streamRaw.types : types;
     const streamTypes = cleanStringList(streamTypesRaw, { max: 20, maxLen: 40, lower: true });
     const streamIdPrefixes = cleanStringList(streamRaw.idPrefixes, { max: 40, maxLen: 40 });
+    const catalogRaw = item.catalog && typeof item.catalog === 'object' ? item.catalog : {};
+    const catalogTypesRaw = Array.isArray(catalogRaw.types) ? catalogRaw.types : types;
+    const catalogTypes = cleanStringList(catalogTypesRaw, { max: 20, maxLen: 40, lower: true });
+    const catalogIdPrefixes = Array.isArray(catalogRaw.idPrefixes)
+      ? cleanStringList(catalogRaw.idPrefixes, { max: 40, maxLen: 40 })
+      : [];
+    const hints = item.behaviorHints && typeof item.behaviorHints === 'object' ? item.behaviorHints : {};
     const catalogs = [];
     for (const cat of Array.isArray(item.catalogs) ? item.catalogs : []) {
+      if (catalogs.length >= STREMIO_MAX_CATALOGS_PER_ADDON) break;
       if (!cat || typeof cat !== 'object') continue;
       const type = cat.type === 'movie' || cat.type === 'series' ? cat.type : '';
       const cid = cleanText(cat.id, 120);
-      if (!type || !cid) continue;
+      if (!type || !cid || !catalogTypes.includes(type)) continue;
       catalogs.push({
         type,
         id: cid,
         name: cleanText(cat.name, 80) || cid,
-        requiredExtra: cat.requiredExtra === true,
+        // Repair older stored rows and tolerate raw `extra`/`extraRequired` arrays.
+        requiredExtra: cat.requiredExtra === true || catalogNeedsExtra(cat),
       });
     }
     out.push({
@@ -354,6 +424,11 @@ export function cleanStoredAddons(value) {
       types,
       resources,
       stream: { types: streamTypes, idPrefixes: streamIdPrefixes },
+      catalog: { types: catalogTypes, idPrefixes: catalogIdPrefixes },
+      behaviorHints: {
+        configurable: hints.configurable === true,
+        configurationRequired: hints.configurationRequired === true,
+      },
       catalogs,
       enabled: item.enabled === true,
     });
@@ -398,8 +473,10 @@ export function addonSupportsStream(addon, type, baseId) {
 }
 
 /**
- * Picks the stream id to request (IMDb `tt...` preferred over `tmdb:<id>`) and the addons
- * that can answer for the title type and id prefix.
+ * Plans one stream request per eligible addon. Each matched addon gets its own
+ * `streamBaseId`/`streamId` (IMDb `tt...` preferred, falling back to `tmdb:<id>` per addon) so
+ * an IMDb-only addon and a TMDB-only addon can both answer; the top-level `baseId`/`id`
+ * remain the preferred candidate for callers that only need one id.
  */
 export function planStremioStreams(addons, { type, imdbId = '', tmdbId = null, season = null, episode = null } = {}) {
   const list = cleanStoredAddons(addons);
@@ -419,22 +496,25 @@ export function planStremioStreams(addons, { type, imdbId = '', tmdbId = null, s
   if (tmdb) candidates.push(`tmdb:${tmdb}`);
   if (!candidates.length) return null;
 
-  let chosen = '';
-  let eligible = [];
-  for (const baseId of candidates) {
-    const matched = list.filter((addon) => addonSupportsStream(addon, type, baseId));
-    if (matched.length) {
-      chosen = baseId;
-      eligible = matched;
-      break;
-    }
+  const addonsWithIds = [];
+  for (const addon of list) {
+    const streamBaseId = candidates.find((candidate) => addonSupportsStream(addon, type, candidate));
+    if (!streamBaseId) continue;
+    addonsWithIds.push({
+      ...addon,
+      streamBaseId,
+      streamId: isSeries ? `${streamBaseId}:${Number(season)}:${Number(episode)}` : streamBaseId,
+    });
   }
-  if (!chosen) return null;
+  if (!addonsWithIds.length) return null;
+  const chosen =
+    candidates.find((candidate) => addonsWithIds.some((addon) => addon.streamBaseId === candidate)) ||
+    addonsWithIds[0].streamBaseId;
   return {
     type,
     baseId: chosen,
     id: isSeries ? `${chosen}:${Number(season)}:${Number(episode)}` : chosen,
-    addons: eligible,
+    addons: addonsWithIds,
   };
 }
 
@@ -461,6 +541,47 @@ export function catalogUrl(base, type, catalogId) {
 
 /* ------------------------------ playable filtering ------------------------------ */
 
+function kindFromExtensionName(value) {
+  const name = String(value || '').trim().replace(/^[\s"']+|[\s"']+$/g, '');
+  if (!name) return null;
+  const segment = name.slice(Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\')) + 1);
+  const dot = segment.lastIndexOf('.');
+  return dot >= 0 ? MEDIA_EXTENSIONS.get(segment.slice(dot).toLowerCase()) || null : null;
+}
+
+function dispositionFilename(raw) {
+  const value = String(raw || '').trim();
+  if (!value) return '';
+  const m = /filename\*?=(?:UTF-8''|")?([^";]+)/i.exec(value);
+  let name = m ? m[1] : value;
+  try {
+    name = decodeURIComponent(name);
+  } catch {
+    /* keep the raw filename */
+  }
+  return name.trim().replace(/^[\s"']+|[\s"']+$/g, '');
+}
+
+/** S3/R2 presigned URLs can carry the real filename or media type in query parameters. */
+function queryMediaKind(url) {
+  let disposition = '';
+  let contentType = '';
+  for (const [key, value] of url.searchParams) {
+    const lower = key.toLowerCase();
+    if (!disposition && lower === 'response-content-disposition') disposition = value;
+    else if (!contentType && lower === 'response-content-type') contentType = value;
+  }
+  if (disposition) {
+    const kind = kindFromExtensionName(dispositionFilename(disposition));
+    if (kind) return kind;
+  }
+  if (contentType) {
+    const kind = MEDIA_CONTENT_TYPES.get(contentType.split(';')[0].trim().toLowerCase());
+    if (kind) return kind;
+  }
+  return null;
+}
+
 /** Classifies a direct stream URL as browser-playable HLS/DASH/MP4/WebM/MKV/MOV, or null. */
 export function classifyMediaUrl(raw, options = {}) {
   const url = parseAllowedUrl(typeof raw === 'string' ? raw : '', { allowLocalHttp: true });
@@ -470,8 +591,11 @@ export function classifyMediaUrl(raw, options = {}) {
   const dot = segment.lastIndexOf('.');
   if (dot >= 0) {
     const kind = MEDIA_EXTENSIONS.get(segment.slice(dot));
-    return kind ? { url: url.href, kind } : null;
+    if (kind) return { url: url.href, kind };
   }
+  const queryKind = queryMediaKind(url);
+  if (queryKind) return { url: url.href, kind: queryKind };
+  if (dot >= 0) return null;
   const pathHints = options?.pathHints !== false;
   if (pathHints && HLS_PATH_HINT.test(path)) return { url: url.href, kind: 'hls' };
   return null;
@@ -480,7 +604,8 @@ export function classifyMediaUrl(raw, options = {}) {
 /**
  * Recognizes known redirect/file pages that the server can resolve into direct media:
  * PenguPlay `/play/<token>`, PixelDrain `/api/file/<id>`, HubCloud `/drive|file/...`,
- * HubDrive `/file/...`.
+ * HubDrive `/file/...`, FshareTV `/api/media/<token>`, Cno `/api/s/<n>/<type>/<id>` and
+ * Workers `/d/<token>` download gates.
  */
 export function classifyResolvableUrl(raw) {
   const url = parseAllowedUrl(typeof raw === 'string' ? raw : '', { allowLocalHttp: true });
@@ -498,6 +623,15 @@ export function classifyResolvableUrl(raw) {
   }
   if (/(^|\.)hubdrive\.[a-z]+$/i.test(host) && /^\/file\//i.test(path)) {
     return { url: url.href, resolver: 'hubdrive' };
+  }
+  if (/(^|\.)fsharetv\.co$/i.test(host) && /^\/api\/media\/[^/]+/i.test(path)) {
+    return { url: url.href, resolver: 'fsharetv' };
+  }
+  if (/(^|\.)cno\.to$/i.test(host) && /^\/api\/s\/[^/]+\/(?:movie|series)\/[^/]+/i.test(path)) {
+    return { url: url.href, resolver: 'cno' };
+  }
+  if (host.endsWith('.workers.dev') && /^\/d\/[^/]+/i.test(path)) {
+    return { url: url.href, resolver: 'workers' };
   }
   return null;
 }
@@ -579,6 +713,8 @@ export function extractPlayableSources(payload, addon, options = {}) {
   const streams = Array.isArray(payload?.streams) ? payload.streams : [];
   const seen = options.seenUrls instanceof Set ? options.seenUrls : new Set();
   const maxStreams = Number.isInteger(options.maxStreams) ? options.maxStreams : STREMIO_MAX_STREAMS_PER_ADDON;
+  // The scan cap bounds every inspected entry, including rejected torrents/invalid links and
+  // duplicates, so a payload full of unplayable entries still has a hard work bound.
   const maxScan = Number.isInteger(options.maxScan) ? options.maxScan : STREMIO_MAX_STREAM_SCAN;
   const sources = [];
   let scanned = 0;
@@ -1141,12 +1277,20 @@ export async function fetchCatalogPage(
   }
 }
 
-/** Picks every home-page catalog row across active addons (skipping required-extra catalogs). */
+/**
+ * Picks home-page catalog rows across active addons that actually declare the `catalog`
+ * resource, skipping required-extra catalogs and bounding total rows. Catalog `types` come
+ * from the catalog resource summary (idPrefixes do not restrict catalog requests).
+ */
 export function selectStremioCatalogs(addons) {
   const rows = [];
   for (const addon of cleanStoredAddons(addons)) {
+    if (!Array.isArray(addon.resources) || !addon.resources.includes('catalog')) continue;
+    const catalogTypes = Array.isArray(addon.catalog?.types) ? addon.catalog.types : addon.types;
     for (const catalog of addon.catalogs) {
       if (catalog.requiredExtra) continue;
+      if (Array.isArray(catalogTypes) && !catalogTypes.includes(catalog.type)) continue;
+      if (rows.length >= STREMIO_MAX_CATALOG_ROWS) return rows;
       const typeLabel = catalog.type === 'series' ? 'Series' : 'Movies';
       rows.push({
         addon,

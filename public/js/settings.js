@@ -18,6 +18,7 @@ import {
   STREMIO_MAX_ADDONS,
   normalizeManifestUrl,
   normalizeStremioTimeout,
+  stremioConfigureUrl,
   stremioProviderId,
 } from './stremio.js';
 
@@ -233,6 +234,22 @@ export function openSettingsModal() {
         renderAddons();
       });
       const flag = h('span', { class: 'settings-addon-flag' }, isEnabled ? 'Enabled' : 'Disabled');
+      const configureUrl = stremioConfigureUrl(addon);
+      const configureLink = configureUrl
+        ? h(
+            'a',
+            {
+              class: 'settings-addon-configure',
+              href: configureUrl,
+              target: '_blank',
+              rel: 'noopener',
+              title: addon.behaviorHints?.configurationRequired
+                ? 'This addon requires configuration — open its setup page in a new tab'
+                : 'Open this addon’s configuration page in a new tab',
+            },
+            addon.behaviorHints?.configurationRequired ? 'Configure (required)' : 'Configure',
+          )
+        : null;
       const enableBtn = h('input', {
         class: 'switch settings-addon-switch',
         type: 'checkbox',
@@ -267,6 +284,7 @@ export function openSettingsModal() {
             { class: 'settings-addon-title' },
             h('span', { class: 'settings-addon-name' }, addon.name),
             flag,
+            configureLink,
           ),
           h('span', { class: 'settings-addon-meta' }, addonMeta(addon)),
         ),

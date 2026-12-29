@@ -122,9 +122,42 @@ test('classifyStremioMedia recognizes direct media kinds and rejects non-media U
     kind: 'mov',
   });
   assert.equal(classifyStremioMedia('http://127.0.0.1:8080/dev.m3u8').kind, 'hls');
+
+  // Explicit S3 response-content-* query metadata classifies extensionless URLs.
+  assert.equal(
+    classifyStremioMedia(
+      'https://cdn.example/v2/opaque?sig=1&response-content-disposition=attachment%3B%20filename%3D%22Film.mkv%22',
+    ).kind,
+    'mkv',
+  );
+  assert.equal(classifyStremioMedia('https://cdn.example/v2/opaque?response-content-disposition=Film.MP4').kind, 'mp4');
+  assert.equal(
+    classifyStremioMedia('https://cdn.example/v2/opaque?response-content-type=video%2Fwebm').kind,
+    'webm',
+  );
+  assert.equal(
+    classifyStremioMedia('https://cdn.example/v2/opaque?response-content-type=application%2Fvnd.apple.mpegurl').kind,
+    'hls',
+  );
+  // Query metadata is explicit even when known-page resolution disables path hints.
+  assert.equal(
+    classifyStremioMedia('https://cdn.example/v2/opaque?response-content-disposition=Film.mkv', { pathHints: false })
+      .kind,
+    'mkv',
+  );
+  // A path extension wins over conflicting query metadata.
+  assert.equal(
+    classifyStremioMedia(
+      'https://cdn.example/movie.mp4?response-content-disposition=attachment%3B%20filename%3D%22Film.mkv%22',
+    ).kind,
+    'mp4',
+  );
   for (const bad of [
     'https://cdn.example/movie.avi',
     'https://cdn.example/file.avi',
+    'https://cdn.example/v2/opaque?response-content-disposition=attachment%3B%20filename%3D%22Film.avi%22',
+    'https://cdn.example/v2/opaque?response-content-type=text%2Fplain',
+    'https://cdn.example/v2/opaque?response-content-disposition=attachment',
     'ftp://cdn.example/movie.mp4',
     'https://user:pass@cdn.example/movie.mp4',
     `https://cdn.example/${'a'.repeat(8200)}.mp4`, // over the shared 8192 cap (L38)
@@ -144,6 +177,20 @@ test('classifyResolvablePage recognizes known pages and tightens host matching',
   assert.equal(classifyResolvablePage('https://pixeldrain.com/api/file/GG2MJSpy').resolver, 'pixeldrain');
   assert.equal(classifyResolvablePage('https://hubcloud.mov/drive/abc').resolver, 'hubcloud');
   assert.equal(classifyResolvablePage('https://hubdrive.xyz/file/xyz').resolver, 'hubdrive');
+  assert.deepEqual(classifyResolvablePage('https://fsharetv.co/api/media/abc123'), {
+    url: 'https://fsharetv.co/api/media/abc123',
+    resolver: 'fsharetv',
+  });
+  assert.equal(classifyResolvablePage('https://cdn.fsharetv.co/api/media/tok').resolver, 'fsharetv');
+  assert.deepEqual(classifyResolvablePage('https://cno.to/api/s/21/movie/603'), {
+    url: 'https://cno.to/api/s/21/movie/603',
+    resolver: 'cno',
+  });
+  assert.equal(classifyResolvablePage('https://www.cno.to/api/s/9/series/123').resolver, 'cno');
+  assert.deepEqual(classifyResolvablePage('https://files.example.workers.dev/d/tok123'), {
+    url: 'https://files.example.workers.dev/d/tok123',
+    resolver: 'workers',
+  });
 
   for (const bad of [
     'https://pengu.uk/watch/abc',
@@ -153,6 +200,11 @@ test('classifyResolvablePage recognizes known pages and tightens host matching',
     'https://hubcloud.evil.example/drive/abc',
     'https://hubdrive.evil.example/file/abc',
     'https://hubdrive.xyz/',
+    'https://fsharetv.co/api/stream/abc',
+    'https://fsharetv.co/api/media/',
+    'https://cno.to/api/s/21/other/603',
+    'https://workers.dev/d/tok123',
+    'https://example.workers.dev/dl/tok123',
     'http://pengu.uk/play/abc',
     'https://user:pass@pengu.uk/play/abc',
     '',
@@ -173,14 +225,37 @@ test('resolveStremioItem signs direct media with cross-host capability and sanit
 
   const res = await resolveStremioItem({
     url: 'https://93.184.216.34/movie.mkv?sig=1',
-    headers: { referer: 'https://ref.example/\r\nX-Evil: 1', Cookie: 'nope', 'User-Agent': 'Agent/1.0' },
+    headers: {
+      referer: 'https://ref.example/\r\nX-Evil: 1',
+      Cookie: 'nope',
+      Range: 'bytes=0-1',
+      'Cache-Control': 'no-store',
+      'User-Agent': 'Agent/1.0',
+      origin: 'https://site.example',
+      accept: '*/*',
+      'Accept-Language': 'en-US,en;q=0.9',
+      'Sec-Fetch-Site': 'cross-site',
+      'Sec-Fetch-Mode': 'cors',
+      'Sec-Fetch-Dest': 'empty',
+      'Sec-Fetch-User': '?1',
+    },
   });
   assert.equal(res.ok, true);
   assert.equal(res.kind, 'mkv');
   const payload = proxyPayload(res.url);
   assert.equal(payload.u, 'https://93.184.216.34/movie.mkv?sig=1');
   assert.equal(payload.x, true);
-  assert.deepEqual(payload.h, { Referer: 'https://ref.example/  X-Evil: 1', 'User-Agent': 'Agent/1.0' });
+  assert.deepEqual(payload.h, {
+    Referer: 'https://ref.example/  X-Evil: 1',
+    'User-Agent': 'Agent/1.0',
+    Origin: 'https://site.example',
+    Accept: '*/*',
+    'Accept-Language': 'en-US,en;q=0.9',
+    'Sec-Fetch-Site': 'cross-site',
+    'Sec-Fetch-Mode': 'cors',
+    'Sec-Fetch-Dest': 'empty',
+    'Sec-Fetch-User': '?1',
+  });
   assert.equal(Object.hasOwn(res, 'directUrl'), false);
 
   const hls = await resolveStremioItem({ url: 'https://93.184.216.34/master.m3u8', resolve: false });
@@ -227,6 +302,46 @@ test('resolveStremioItem signs direct media with cross-host capability and sanit
     error: 'Unsupported stream link.',
   });
   assert.equal(calls.length, 0);
+});
+
+test('resolveStremioItem signs extensionless S3 query-metadata media directly without fetching', async () => {
+  const calls = installFetch(() => {
+    throw new Error('direct links must not fetch upstream');
+  });
+
+  const url =
+    'https://93.184.216.34/v2/opaque?sig=1&response-content-disposition=attachment%3B%20filename%3D%22Film.mkv%22';
+  const res = await resolveStremioItem({ url });
+  assert.equal(res.ok, true);
+  assert.equal(res.kind, 'mkv');
+  assert.equal(res.directUrl, url);
+  assert.equal(proxyPayload(res.url).u, url);
+  assert.equal(Object.hasOwn(res, 'manifestProxyUrl'), false);
+  assert.equal(calls.length, 0);
+});
+
+test('resolveStremioItem resolves FshareTV, Cno and workers.dev download gates', async () => {
+  const pages = [
+    ['https://fsharetv.co/api/media/fs-token', 'https://cdn.example/fs/film.mp4', 'mp4'],
+    ['https://cno.to/api/s/21/movie/603', 'https://cdn.example/cno/film.mkv', 'mkv'],
+    ['https://files.example.workers.dev/d/wk-token', 'https://cdn.example/wk/film.webm', 'webm'],
+  ];
+  const calls = installFetch((call) => {
+    for (const [page, target] of pages) {
+      if (call.url === page) return redirectResponse(target, 302);
+      if (call.url === target) return mediaResponse('application/octet-stream');
+    }
+    throw new Error(`unexpected fetch: ${call.url}`);
+  });
+
+  for (const [page, target, kind] of pages) {
+    const res = await resolveStremioItem({ url: page });
+    assert.equal(res.ok, true, page);
+    assert.equal(res.kind, kind, page);
+    assert.equal(proxyPayload(res.url).u, target, page);
+    assert.equal(res.directUrl, target, page);
+  }
+  assert.equal(calls.length, pages.length * 2);
 });
 
 test('resolveStremioItem prefers known-page resolution over manifest-like path hints', async () => {

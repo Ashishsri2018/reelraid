@@ -12,12 +12,18 @@ const ALLOWED_UPSTREAM_HEADERS = new Map([
   ['referer', 'Referer'],
   ['user-agent', 'User-Agent'],
   ['origin', 'Origin'],
+  ['accept', 'Accept'],
   ['accept-language', 'Accept-Language'],
+  ['sec-fetch-site', 'Sec-Fetch-Site'],
+  ['sec-fetch-mode', 'Sec-Fetch-Mode'],
+  ['sec-fetch-dest', 'Sec-Fetch-Dest'],
+  ['sec-fetch-user', 'Sec-Fetch-User'],
 ]);
 
 // Longest signed proxy token we accept. A raw upstream URL is capped at 8192
-// characters and sanitized headers at 4 × 600, so the base64url payload plus
-// signature comfortably fits here while still bounding verification work.
+// characters and sanitized headers at 9 × 600, so the base64url payload plus
+// signature comfortably fits here for ordinary values while still bounding
+// verification work; unusually escape-heavy payloads fail closed as bad tokens.
 export const MAX_PROXY_TOKEN_LENGTH = 24576;
 
 export function sanitizeUpstreamHeaders(input) {

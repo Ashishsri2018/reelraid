@@ -2365,7 +2365,9 @@ export function watchView(el, ctx, params = {}) {
           try {
             res = await fetchStreamsFromAddon(addon, {
               type: plan.type,
-              id: plan.id,
+              // Each addon asks for the id prefix it supports (IMDb or TMDB); fall back to
+              // the plan-level id for callers/tests that pass a plain addon.
+              id: addon.streamId || plan.id,
               signal: controller.signal,
               // The per-addon controller timer is the single deadline for fetch + enrichment;
               // disable the default 15 s fetch timer so it cannot cut a 5–180 s pref short.

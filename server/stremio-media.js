@@ -83,38 +83,11 @@ function extensionKind(pathname, { pathHints = true } = {}) {
   return null;
 }
 
-/**
- * Recognizes direct media URLs by extension or manifest-like path. Known
- * resolvable pages disable the path hint so e.g. a `/play/.../manifest` page
- * is not mistaken for a direct HLS URL; explicit media extensions still win.
- */
-export function classifyStremioMedia(raw, options = {}) {
-  const url = parseHttpUrl(raw);
-  if (!url) return null;
-  const { pathHints = true } = options || {};
-  const kind = extensionKind(url.pathname, { pathHints });
-  return kind ? { url: url.href, kind } : null;
-}
-
-/** Recognizes known page/file hosts that need a server-side redirect or HTML probe. */
-export function classifyResolvablePage(raw) {
-  const url = parseHttpUrl(raw);
-  if (!url) return null;
-  const host = url.hostname.toLowerCase();
-  const path = url.pathname;
-  if ((host === 'pengu.uk' || host.endsWith('.pengu.uk')) && /^\/play\/[^/]+/i.test(path)) {
-    return { url: url.href, resolver: 'pengu' };
-  }
-  if (/(^|\.)pixeldrain\.(?:dev|com)$/i.test(host) && /^\/api\/file\/[A-Za-z0-9]+/i.test(path)) {
-    return { url: url.href, resolver: 'pixeldrain' };
-  }
-  if (/(^|\.)hubcloud\.[a-z]+$/i.test(host) && /^\/(?:drive|file)\/(?!admin(?:\/|$))/i.test(path)) {
-    return { url: url.href, resolver: 'hubcloud' };
-  }
-  if (/(^|\.)hubdrive\.[a-z]+$/i.test(host) && /^\/file\//i.test(path)) {
-    return { url: url.href, resolver: 'hubdrive' };
-  }
-  return null;
+function pathExtensionKind(pathname) {
+  const path = String(pathname || '').toLowerCase();
+  const segment = path.slice(path.lastIndexOf('/') + 1);
+  const dot = segment.lastIndexOf('.');
+  return dot >= 0 ? MEDIA_EXTENSIONS.get(segment.slice(dot)) || null : null;
 }
 
 function kindFromContentType(raw) {
@@ -137,15 +110,90 @@ function kindFromContentType(raw) {
 }
 
 function kindFromDisposition(raw) {
-  const m = /filename\*?=(?:UTF-8''|")?([^";]+)/i.exec(String(raw || ''));
-  if (!m) return null;
-  let name = m[1].trim();
+  const value = String(raw || '').trim();
+  if (!value) return null;
+  // Accept both `attachment; filename="Film.mkv"` and the bare filename form S3
+  // presigned URLs sometimes use for `response-content-disposition`.
+  const m = /filename\*?=(?:UTF-8''|")?([^";]+)/i.exec(value);
+  let name = (m ? m[1] : value).trim();
   try {
     name = decodeURIComponent(name);
   } catch {
     /* keep raw filename */
   }
-  return extensionKind(`/${name}`);
+  name = name.replace(/^[\s"']+|[\s"']+$/g, '');
+  if (!name) return null;
+  return extensionKind(`/${name}`, { pathHints: false });
+}
+
+function queryMediaKind(url) {
+  let disposition = '';
+  let contentType = '';
+  for (const [key, value] of url.searchParams) {
+    const lower = key.toLowerCase();
+    if (!disposition && lower === 'response-content-disposition') disposition = value;
+    else if (!contentType && lower === 'response-content-type') contentType = value;
+  }
+  if (disposition) {
+    const kind = kindFromDisposition(disposition);
+    if (kind) return kind;
+  }
+  if (contentType) {
+    const kind = kindFromContentType(contentType);
+    if (kind) return kind;
+  }
+  return null;
+}
+
+/**
+ * Recognizes direct media URLs by extension, explicit S3 response-content-* query
+ * metadata, or manifest-like path. Known resolvable pages disable the path hint so
+ * e.g. a `/play/.../manifest` page is not mistaken for a direct HLS URL; explicit
+ * media extensions/query metadata still win.
+ */
+export function classifyStremioMedia(raw, options = {}) {
+  const url = parseHttpUrl(raw);
+  if (!url) return null;
+  const { pathHints = true } = options || {};
+  const explicit = pathExtensionKind(url.pathname);
+  if (explicit) return { url: url.href, kind: explicit };
+  const queryKind = queryMediaKind(url);
+  if (queryKind) return { url: url.href, kind: queryKind };
+  const path = url.pathname.toLowerCase();
+  const segment = path.slice(path.lastIndexOf('/') + 1);
+  if (segment.lastIndexOf('.') >= 0) return null;
+  if (pathHints && HLS_PATH_HINT.test(path)) return { url: url.href, kind: 'hls' };
+  return null;
+}
+
+/** Recognizes known page/file hosts that need a server-side redirect or HTML probe. */
+export function classifyResolvablePage(raw) {
+  const url = parseHttpUrl(raw);
+  if (!url) return null;
+  const host = url.hostname.toLowerCase();
+  const path = url.pathname;
+  if ((host === 'pengu.uk' || host.endsWith('.pengu.uk')) && /^\/play\/[^/]+/i.test(path)) {
+    return { url: url.href, resolver: 'pengu' };
+  }
+  if (/(^|\.)pixeldrain\.(?:dev|com)$/i.test(host) && /^\/api\/file\/[A-Za-z0-9]+/i.test(path)) {
+    return { url: url.href, resolver: 'pixeldrain' };
+  }
+  if (/(^|\.)hubcloud\.[a-z]+$/i.test(host) && /^\/(?:drive|file)\/(?!admin(?:\/|$))/i.test(path)) {
+    return { url: url.href, resolver: 'hubcloud' };
+  }
+  if (/(^|\.)hubdrive\.[a-z]+$/i.test(host) && /^\/file\//i.test(path)) {
+    return { url: url.href, resolver: 'hubdrive' };
+  }
+  if (/(^|\.)fsharetv\.co$/i.test(host) && /^\/api\/media\/[^/]+/i.test(path)) {
+    return { url: url.href, resolver: 'fsharetv' };
+  }
+  if (/(^|\.)cno\.to$/i.test(host) && /^\/api\/s\/[^/]+\/(?:movie|series)\/[^/]+/i.test(path)) {
+    return { url: url.href, resolver: 'cno' };
+  }
+  if (host.endsWith('.workers.dev') && /^\/d\/[^/]+/i.test(path)) {
+    return { url: url.href, resolver: 'workers' };
+  }
+  return null;
 }
 
 function signedProxyUrl(target, headers, { manifestOnly = false } = {}) {

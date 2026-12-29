@@ -10,6 +10,8 @@ import {
   STREMIO_MANIFEST_BODY_LIMIT,
   STREMIO_MAX_ADDONS,
   STREMIO_MAX_CATALOG_ITEMS,
+  STREMIO_MAX_CATALOG_ROWS,
+  STREMIO_MAX_CATALOGS_PER_ADDON,
   STREMIO_MAX_STREAM_SCAN,
   STREMIO_MAX_STREAMS_PER_ADDON,
   STREMIO_STREAM_BODY_LIMIT,
@@ -42,6 +44,7 @@ import {
   sanitizeStreamHeaders,
   selectStremioCatalogs,
   sourceFromStream,
+  stremioConfigureUrl,
   stremioProviderId,
   streamUrl,
 } from '../public/js/stremio.js';
@@ -99,6 +102,11 @@ test('manifest URLs normalize, preserve config paths, and only allow https or lo
     normalizeManifestUrl('https://addon.example/cfg/manifest.json?x=1#frag'),
     'https://addon.example/cfg/manifest.json?x=1',
   );
+  assert.equal(normalizeManifestUrl('https://addon.example/manifest.json/'), 'https://addon.example/manifest.json');
+  assert.equal(
+    normalizeManifestUrl('https://addon.example/cfg/manifest.json/?x=1#f'),
+    'https://addon.example/cfg/manifest.json?x=1',
+  );
   assert.equal(normalizeManifestUrl('http://127.0.0.1:7000'), 'http://127.0.0.1:7000/manifest.json');
   assert.equal(normalizeManifestUrl('http://localhost:7000/cfg'), 'http://localhost:7000/cfg/manifest.json');
   assert.equal(normalizeManifestUrl('http://addon.example/manifest.json'), '');
@@ -109,6 +117,15 @@ test('manifest URLs normalize, preserve config paths, and only allow https or lo
 
   assert.equal(baseFromManifestUrl('https://addon.example/config/manifest.json?x=1#h'), 'https://addon.example/config?x=1'); // query config preserved (M8)
   assert.equal(baseFromManifestUrl('https://addon.example/manifest.json'), 'https://addon.example');
+  assert.equal(baseFromManifestUrl('https://addon.example/manifest.json/?x=1'), 'https://addon.example?x=1');
+  assert.equal(
+    streamUrl(baseFromManifestUrl('https://addon.example/manifest.json?x=1'), 'movie', 'tt1234567'),
+    'https://addon.example/stream/movie/tt1234567.json?x=1',
+  );
+  assert.equal(
+    streamUrl(baseFromManifestUrl('https://addon.example/manifest.json/?x=1'), 'movie', 'tt1234567'),
+    'https://addon.example/stream/movie/tt1234567.json?x=1',
+  );
   assert.equal(baseFromManifestUrl('http://127.0.0.1:7000/cfg/manifest.json'), 'http://127.0.0.1:7000/cfg');
   assert.equal(baseFromManifestUrl('http://addon.example/manifest.json'), '');
 
@@ -154,12 +171,60 @@ test('normalizeManifest builds the stored addon shape and drops unsupported reso
   assert.deepEqual(addon.types, ['movie', 'series', 'bogus']);
   assert.deepEqual(addon.resources, ['catalog', 'stream']);
   assert.deepEqual(addon.stream, { types: ['movie', 'series'], idPrefixes: ['tt'] });
+  assert.deepEqual(addon.catalog, { types: ['movie', 'series', 'bogus'], idPrefixes: ['tt'] });
+  assert.deepEqual(addon.behaviorHints, { configurable: false, configurationRequired: false });
   assert.deepEqual(addon.catalogs, [
     { type: 'movie', id: 'top-movies', name: 'Top Movies', requiredExtra: false },
     { type: 'series', id: 'trending-series', name: 'Trending Series', requiredExtra: true },
     { type: 'movie', id: 'search', name: 'Search', requiredExtra: false },
   ]);
   assert.equal(addon.enabled, false, 'new manifests start disabled');
+
+  // Catalog resource types filter catalogs; legacy extraRequired arrays mark required extras;
+  // behaviorHints flags are preserved for Settings' Configure link.
+  const scoped = normalizeManifest(
+    {
+      id: 'org.scoped',
+      name: 'Scoped',
+      types: ['movie', 'series'],
+      idPrefixes: ['tt'],
+      behaviorHints: { configurable: true, configurationRequired: true, unknown: true },
+      resources: [
+        { name: 'catalog', types: ['movie'] },
+        { name: 'stream', types: ['series'], idPrefixes: ['tmdb:'] },
+      ],
+      catalogs: [
+        { type: 'movie', id: 'm1', name: 'Movies' },
+        { type: 'series', id: 's1', name: 'Shows' },
+        { type: 'movie', id: 'year', name: 'Year', extraRequired: ['genre'] },
+        { type: 'movie', id: 'search', name: 'Search', extra: [{ name: 'genre', isRequired: false }], extraRequired: [] },
+      ],
+    },
+    'https://scoped.example/cfg/manifest.json?x=1',
+  );
+  assert.deepEqual(scoped.stream, { types: ['series'], idPrefixes: ['tmdb:'] });
+  assert.deepEqual(scoped.catalog, { types: ['movie'], idPrefixes: ['tt'] });
+  assert.deepEqual(scoped.catalogs, [
+    { type: 'movie', id: 'm1', name: 'Movies', requiredExtra: false },
+    { type: 'movie', id: 'year', name: 'Year', requiredExtra: true },
+    { type: 'movie', id: 'search', name: 'Search', requiredExtra: false },
+  ]);
+  assert.deepEqual(scoped.behaviorHints, { configurable: true, configurationRequired: true });
+  assert.equal(stremioConfigureUrl(scoped), 'https://scoped.example/cfg/configure?x=1');
+  assert.equal(stremioConfigureUrl(addon), '');
+  assert.equal(stremioConfigureUrl(null), '');
+  const requiredOnly = normalizeManifest(
+    {
+      id: 'org.required',
+      name: 'Required',
+      types: ['movie'],
+      resources: ['catalog'],
+      behaviorHints: { configurationRequired: true },
+    },
+    'https://required.example/manifest.json',
+  );
+  assert.deepEqual(requiredOnly.behaviorHints, { configurable: false, configurationRequired: true });
+  assert.equal(stremioConfigureUrl(requiredOnly), 'https://required.example/configure');
 
   // Resource-level types/idPrefixes win; otherwise the manifest-level values apply.
   const fallback = normalizeManifest(
@@ -174,9 +239,25 @@ test('normalizeManifest builds the stored addon shape and drops unsupported reso
     'http://127.0.0.1:9000/addon/manifest.json',
   );
   assert.deepEqual(fallback.stream, { types: ['series'], idPrefixes: ['tt', 'tmdb:'] });
+  assert.deepEqual(fallback.catalog, { types: ['series'], idPrefixes: ['tt', 'tmdb:'] });
   assert.equal(fallback.logo, '');
   assert.equal(fallback.url, 'http://127.0.0.1:9000/addon/manifest.json');
   assert.equal(fallback.base, 'http://127.0.0.1:9000/addon');
+
+  // Catalog lists are capped per addon during normalization.
+  const manyCatalogs = normalizeManifest(
+    {
+      id: 'org.many',
+      name: 'Many',
+      types: ['movie'],
+      resources: ['catalog'],
+      catalogs: Array.from({ length: 60 }, (_, i) => ({ type: 'movie', id: `c${i}`, name: `Catalog ${i}` })),
+    },
+    'https://many.example/manifest.json',
+  );
+  assert.equal(manyCatalogs.catalogs.length, STREMIO_MAX_CATALOGS_PER_ADDON);
+  assert.equal(manyCatalogs.catalogs[0].id, 'c0');
+  assert.equal(manyCatalogs.catalogs.at(-1).id, `c${STREMIO_MAX_CATALOGS_PER_ADDON - 1}`);
 
   assert.throws(() => normalizeManifest(STREAM_ADDON_MANIFEST, 'http://addon.example/manifest.json'), (err) => {
     assert.ok(err instanceof StremioFetchError);
@@ -198,8 +279,12 @@ test('cleanStoredAddons repairs fields, deduplicates by URL and caps stored entr
       types: ['movie', 'MOVIE', 'series'],
       resources: ['catalog', 'stream'],
       stream: { types: ['movie'], idPrefixes: ['tt'] },
+      catalog: { types: ['movie'], idPrefixes: ['tt'] },
+      behaviorHints: { configurable: true },
       catalogs: [
         { type: 'movie', id: 'top', name: 'Top', requiredExtra: false },
+        { type: 'movie', id: 'year', name: 'Year', extraRequired: ['genre'] },
+        { type: 'series', id: 'dropped', name: 'Dropped' },
         { type: 'bad', id: 'x', name: 'Bad' },
       ],
     },
@@ -216,8 +301,26 @@ test('cleanStoredAddons repairs fields, deduplicates by URL and caps stored entr
   assert.equal(clean[0].base, 'https://addon.example');
   assert.deepEqual(clean[0].types, ['movie', 'series']);
   assert.deepEqual(clean[0].stream, { types: ['movie'], idPrefixes: ['tt'] });
-  assert.deepEqual(clean[0].catalogs, [{ type: 'movie', id: 'top', name: 'Top', requiredExtra: false }]);
+  assert.deepEqual(clean[0].catalog, { types: ['movie'], idPrefixes: ['tt'] });
+  assert.deepEqual(clean[0].behaviorHints, { configurable: true, configurationRequired: false });
+  assert.deepEqual(clean[0].catalogs, [
+    { type: 'movie', id: 'top', name: 'Top', requiredExtra: false },
+    { type: 'movie', id: 'year', name: 'Year', requiredExtra: true },
+  ]);
   assert.equal(clean[0].enabled, false, 'addons saved before the toggle existed stay disabled');
+
+  const legacy = cleanStoredAddons([
+    {
+      url: 'https://legacy.example/manifest.json',
+      id: 'org.legacy',
+      name: 'Legacy',
+      types: ['movie', 'series'],
+      resources: ['catalog'],
+      catalogs: [{ type: 'movie', id: 'top', name: 'Top' }],
+    },
+  ]);
+  assert.deepEqual(legacy[0].catalog, { types: ['movie', 'series'], idPrefixes: [] });
+  assert.deepEqual(legacy[0].behaviorHints, { configurable: false, configurationRequired: false });
 
   const enabled = cleanStoredAddons([
     {
@@ -264,7 +367,7 @@ test('cleanStoredAddons repairs fields, deduplicates by URL and caps stored entr
       })),
     },
   ]);
-  assert.equal(broad[0].catalogs.length, 60, 'stored addons keep every catalog');
+  assert.equal(broad[0].catalogs.length, STREMIO_MAX_CATALOGS_PER_ADDON, 'stored addons are capped per addon');
 });
 
 test('activeStremioAddons requires the master switch and each addon toggle', () => {
@@ -352,9 +455,46 @@ test('selectStremioCatalogs returns every catalog across addons and skips requir
     'https://big.example/manifest.json',
   );
   const bigRows = selectStremioCatalogs([big]);
-  assert.equal(bigRows.length, 60);
+  assert.equal(bigRows.length, STREMIO_MAX_CATALOGS_PER_ADDON);
   assert.equal(bigRows[0].title, 'Big Addon · Catalog 0 · Series');
-  assert.equal(bigRows[59].title, 'Big Addon · Catalog 59 · Movies');
+  assert.equal(bigRows.at(-1).title, `Big Addon · Catalog ${STREMIO_MAX_CATALOGS_PER_ADDON - 1} · Movies`);
+
+  // Total rows are capped across addons (addon-major order).
+  const crowded = Array.from({ length: 3 }, (_, a) =>
+    streamAddon(
+      {
+        id: `org.crowded.${a}`,
+        name: `Crowded ${a}`,
+        catalogs: Array.from({ length: 12 }, (_, i) => ({
+          type: 'movie',
+          id: `m${i}`,
+          name: `Movie ${i}`,
+        })),
+      },
+      `https://crowded${a}.example/manifest.json`,
+    ),
+  );
+  const crowdedRows = selectStremioCatalogs(crowded);
+  assert.equal(crowdedRows.length, STREMIO_MAX_CATALOG_ROWS);
+  assert.equal(crowdedRows[0].addon.name, 'Crowded 0');
+  assert.equal(crowdedRows[11].addon.name, 'Crowded 0');
+  assert.equal(crowdedRows[12].addon.name, 'Crowded 1');
+  assert.equal(crowdedRows.at(-1).addon.name, 'Crowded 1');
+  assert.ok(!crowdedRows.some((r) => r.addon.name === 'Crowded 2'));
+
+  // Catalogs only render when the addon declares the catalog resource.
+  const streamOnly = normalizeManifest(
+    {
+      id: 'org.streamonly',
+      name: 'Stream Only',
+      types: ['movie'],
+      resources: [{ name: 'stream', types: ['movie'] }],
+      catalogs: [{ type: 'movie', id: 'm1', name: 'Movies' }],
+    },
+    'https://streamonly.example/manifest.json',
+  );
+  assert.equal(selectStremioCatalogs([streamOnly]).length, 0);
+
   assert.equal(selectStremioCatalogs([]).length, 0);
   assert.equal(selectStremioCatalogs([streamAddon({ catalogs: [] })]).length, 0);
 });
@@ -363,7 +503,7 @@ test('selectStremioCatalogs returns every catalog across addons and skips requir
 /* Stream planning                                                     */
 /* ------------------------------------------------------------------ */
 
-test('planStremioStreams picks imdb first, falls back to tmdb, builds episode ids and filters addons', () => {
+test('planStremioStreams plans per-addon ids, prefers imdb at top level and builds episode ids', () => {
   const imdbAddon = streamAddon({ id: 'org.imdb', name: 'IMDb Addon' }, 'https://imdb.example/manifest.json');
   const tmdbAddon = streamAddon(
     {
@@ -396,8 +536,11 @@ test('planStremioStreams picks imdb first, falls back to tmdb, builds episode id
     tmdbId: 550,
   });
   assert.deepEqual(
-    moviePlan.addons.map((a) => a.id),
-    ['org.imdb'],
+    moviePlan.addons.map((a) => [a.id, a.streamBaseId, a.streamId]),
+    [
+      ['org.tmdb', 'tmdb:550', 'tmdb:550'],
+      ['org.imdb', 'tt1234567', 'tt1234567'],
+    ],
   );
   assert.equal(moviePlan.type, 'movie');
   assert.equal(moviePlan.baseId, 'tt1234567');
@@ -413,9 +556,16 @@ test('planStremioStreams picks imdb first, falls back to tmdb, builds episode id
   assert.equal(seriesPlan.baseId, 'tt0944947');
   assert.equal(seriesPlan.id, 'tt0944947:1:2');
   assert.deepEqual(
-    seriesPlan.addons.map((a) => a.id),
-    ['org.imdb'],
+    seriesPlan.addons.map((a) => [a.id, a.streamBaseId, a.streamId]),
+    [
+      ['org.imdb', 'tt0944947', 'tt0944947:1:2'],
+      ['org.tmdb', 'tmdb:1399', 'tmdb:1399:1:2'],
+    ],
   );
+
+  // Top-level id prefers IMDb whenever any eligible addon supports it, even if a TMDB-only
+  // addon is first in the list.
+  assert.equal(moviePlan.id, 'tt1234567');
 
   const tmdbOnly = planStremioStreams([catalogOnly, tmdbAddon], {
     type: 'series',
@@ -426,10 +576,12 @@ test('planStremioStreams picks imdb first, falls back to tmdb, builds episode id
   });
   assert.equal(tmdbOnly.baseId, 'tmdb:1399');
   assert.equal(tmdbOnly.id, 'tmdb:1399:0:1');
+  assert.deepEqual(tmdbOnly.addons.map((a) => a.streamId), ['tmdb:1399:0:1']);
 
   const tmdbFallback = planStremioStreams([tmdbAddon], { type: 'movie', imdbId: 'tt1234567', tmdbId: 550 });
   assert.equal(tmdbFallback.baseId, 'tmdb:550');
   assert.equal(tmdbFallback.id, 'tmdb:550');
+  assert.equal(tmdbFallback.addons[0].streamId, 'tmdb:550');
 
   // Unprefixed manifests accept every id prefix.
   const openAddon = normalizeManifest(
@@ -485,6 +637,28 @@ test('classifyMediaUrl accepts browser-playable HTTPS HLS/DASH/MP4/WebM/MKV/MOV 
   assert.equal(classifyMediaUrl('https://cdn.example/live/playlist?x=1').kind, 'hls');
   assert.equal(classifyMediaUrl('http://127.0.0.1:8080/dev.m3u8').kind, 'hls');
   assert.equal(classifyMediaUrl('http://localhost:8080/dev.mp4').kind, 'mp4');
+  // S3/R2 presigned URLs without extensions classify from response-content-* query metadata.
+  const r2 = classifyMediaUrl(
+    'https://bucket.r2.cloudflarestorage.com/hub/opaque?X-Amz-Signature=1&response-content-disposition=attachment%3B%20filename%3D%22Film.2026.1080p.mkv%22',
+  );
+  assert.equal(r2.kind, 'mkv');
+  assert.equal(
+    r2.url,
+    'https://bucket.r2.cloudflarestorage.com/hub/opaque?X-Amz-Signature=1&response-content-disposition=attachment%3B%20filename%3D%22Film.2026.1080p.mkv%22',
+  );
+  assert.equal(
+    classifyMediaUrl('https://bucket.r2.cloudflarestorage.com/hub/opaque?response-content-disposition=Film.mkv').kind,
+    'mkv',
+  );
+  assert.equal(
+    classifyMediaUrl('https://cdn.example/file/opaque?response-content-type=video%2Fx-matroska').kind,
+    'mkv',
+  );
+  assert.equal(
+    classifyMediaUrl('https://cdn.example/file/opaque?response-content-type=application%2Fvnd.apple.mpegurl').kind,
+    'hls',
+  );
+  assert.equal(classifyMediaUrl('https://cdn.example/file/opaque?response-content-type=text%2Fplain'), null);
 
   for (const bad of [
     'https://cdn.example/movie.avi',
@@ -519,6 +693,20 @@ test('classifyResolvableUrl recognizes known redirect and file pages only', () =
     resolver: 'hubcloud',
   });
   assert.equal(classifyResolvableUrl('https://hubdrive.xyz/file/xyz').resolver, 'hubdrive');
+  assert.deepEqual(classifyResolvableUrl('https://fsharetv.co/api/media/abc123'), {
+    url: 'https://fsharetv.co/api/media/abc123',
+    resolver: 'fsharetv',
+  });
+  assert.equal(classifyResolvableUrl('https://cdn.fsharetv.co/api/media/tok?x=1').resolver, 'fsharetv');
+  assert.deepEqual(classifyResolvableUrl('https://cno.to/api/s/21/movie/603'), {
+    url: 'https://cno.to/api/s/21/movie/603',
+    resolver: 'cno',
+  });
+  assert.equal(classifyResolvableUrl('https://www.cno.to/api/s/9/series/123').resolver, 'cno');
+  assert.deepEqual(classifyResolvableUrl('https://files.example.workers.dev/d/tok123'), {
+    url: 'https://files.example.workers.dev/d/tok123',
+    resolver: 'workers',
+  });
 
   for (const bad of [
     'https://pengu.uk/watch/abc123',
@@ -526,6 +714,11 @@ test('classifyResolvableUrl recognizes known redirect and file pages only', () =
     'https://hubcloud.mov/drive/admin',
     'https://hubdrive.xyz/',
     'https://hubcloud.evil.example/drive/abc',
+    'https://fsharetv.co/api/stream/abc123',
+    'https://fsharetv.co/api/media/',
+    'https://cno.to/api/s/21/other/603',
+    'https://workers.dev/d/tok123',
+    'https://example.workers.dev/dl/tok123',
     'https://cdn.example/movie.mp4',
     'http://pengu.uk/play/abc123',
     'https://user:pass@pengu.uk/play/abc123',
@@ -542,7 +735,12 @@ test('sanitizeStreamHeaders keeps only allowed proxy headers and strips control 
       referer: 'https://ref.example/\r\nX-Evil: 1',
       'User-Agent': 'Agent/1.0',
       origin: 'https://site.example',
+      accept: '*/*',
       'Accept-Language': 'en-US,en;q=0.9',
+      'Sec-Fetch-Site': 'same-origin',
+      'Sec-Fetch-Mode': 'cors',
+      'Sec-Fetch-Dest': 'empty',
+      'Sec-Fetch-User': '?1',
       Cookie: 'secret=1',
       Range: 'bytes=0-1',
       Referer2: 'nope',
@@ -551,7 +749,12 @@ test('sanitizeStreamHeaders keeps only allowed proxy headers and strips control 
       Referer: 'https://ref.example/  X-Evil: 1',
       'User-Agent': 'Agent/1.0',
       Origin: 'https://site.example',
+      Accept: '*/*',
       'Accept-Language': 'en-US,en;q=0.9',
+      'Sec-Fetch-Site': 'same-origin',
+      'Sec-Fetch-Mode': 'cors',
+      'Sec-Fetch-Dest': 'empty',
+      'Sec-Fetch-User': '?1',
     },
   );
   assert.deepEqual(sanitizeStreamHeaders({ Referer: '  \n ', 'User-Agent': 42 }), {});
@@ -607,6 +810,14 @@ test('sourceFromStream converts playable links, keeps proxy headers and marks pa
   assert.equal(mkv.kind, 'mkv');
   assert.equal(mkv.needsResolve, false);
   assert.deepEqual(mkv.headers, {});
+
+  // Extensionless S3/R2 links classify from response-content-disposition without resolution.
+  const r2 = sourceFromStream(
+    { name: 'R2 1080p', url: 'https://bucket.r2.cloudflarestorage.com/hub/opaque?response-content-disposition=film.mkv' },
+    addon,
+  );
+  assert.equal(r2.kind, 'mkv');
+  assert.equal(r2.needsResolve, false);
 
   // Known pages become resolver-marked sources instead of being discarded.
   const page = sourceFromStream(
