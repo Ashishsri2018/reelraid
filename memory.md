@@ -401,3 +401,28 @@ Running log of changes shipped each session.
 
 - DASH scope stays VOD/single-Period/unencrypted; live/multi-period/DRM need a separate design (see `known-issues.md`).
 - `npm audit` high-severity finding in the dashjs dependency tree left for a dedicated bump.
+
+## 2026-12-29 — Review fixes for format/codec/DASH (`feat/dash-codec-formats`)
+
+### What changed
+
+- **Codec gate (`ba9b785`)** — normalized real ffprobe FourCC tags to RFC 6381 codec strings (bare `mp4a` → `mp4a.40.2`, `avc1`/`av01`/`flac`/PCM WAV/MP4 candidates), removed the H.264 VP8/Vorbis fallback; tests cover real ffprobe tags and the negative VP8 fallback.
+- **DASH XML (`43f30a9`)** — signed refs/BaseURLs XML-escaped in attributes and text nodes.
+- **DASH template queries/BaseURL (`aa3e994`)** — sentinel matching across full pathname+search, request query preservation, query-bearing BaseURL inheritance/merging, and path re-validation.
+- **DASH errors (`0f18401`)** — `classifyDashError` maps dash.js 5.3 `DashJSError` codes to fail-fast reasons; fatal errors reported while hidden are stored in `pendingDashError` and applied on visibility return.
+- **Template traversal (`90b6204`)** — `isSafeTemplateValue` rejects `%`, `.` and `..`; resolved template pathname is re-checked under the fixed template directory; direct and HTTP traversal tests added.
+- **Absolute template refs (`1170ac6`)** — absolute/protocol-relative template refs resolve through `signRef`, proxying same-host/proxy-allowed hosts; cross-host handling finalized in `4a77858`.
+- **DASH scheduling (`f82e4c4`)** — removed manual `startDashLoad`/`stopDashLoad`/`setDashScheduling` gate; permanent `streaming.scheduling.scheduleWhilePaused: false` lets dash.js stop scheduling on native pause and restart on `PLAYBACK_STARTED` (video play), covering manual pause, hidden-tab pause and the saver big-play gate; regression source-invariant test.
+- **Cleanup (`771a8e6`, `01e1794`, `4a77858`)** — streamcheck stale comment, no-op webm ternary, known-content-type-only mapping (unknown `video/*` rejected), summary reports first browser-possible tracks; no-source fallback copy includes DASH/MOV; removed dead `dashPlayerElement`; DASH manifests with non-proxyable refs/BaseURLs fail the whole manifest (`dash_unsupported` / HTTP 502) instead of leaving upstream URLs live.
+- **Docs** — README, architecture, known-issues, AGENTS and this log updated for the shipped behavior.
+
+### Verification
+
+- `npm test`: 163/163 pass across 14 suites (~26 s).
+- Targeted suites: `tests/player.test.mjs` 20/20, `tests/proxy.test.mjs` 32/32, `tests/streamcheck.test.mjs` 6/6.
+- `node --check` on modified client/server JS; `git diff --check` clean.
+
+### Decisions / open follow-ups
+
+- DASH cross-host refs from provider tokens (no `crossHost`) now fail over instead of being fetched directly by dash.js; Stremio tokens (`x: 1`) and `PROXY_ALLOW_HOSTS` still rewrite them through the proxy.
+- No push/deploy.
