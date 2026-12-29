@@ -23,8 +23,9 @@ export const DEFAULT_UA =
 // metadata). Anything outside these sets is refused server-side so a source
 // that no browser can decode never reaches the list and wastes a failover
 // cycle. Multi-track files are accepted when at least one possible video
-// track exists and every audio track is possible or absent — the browser
-// picks an audio track it can decode. Attached pictures are ignored.
+// track exists and, when audio tracks are present, at least one possible
+// audio track exists — the browser capability gate selects a decodable one.
+// Attached pictures are ignored.
 const BROWSER_VIDEO = new Set(['h264', 'hevc', 'vp8', 'vp9', 'av1']);
 const BROWSER_AUDIO = new Set(['aac', 'mp3', 'opus', 'vorbis', 'flac', 'ac3', 'eac3', 'alac', 'pcm_s16le', 'pcm_s24le']);
 const DIRECT_EXTENSIONS = new Set(['.mp4', '.m4v', '.mov', '.webm', '.mkv']);
@@ -34,6 +35,14 @@ const KIND_BY_EXT = new Map([
   ['.mov', 'mov'],
   ['.webm', 'webm'],
   ['.mkv', 'mkv'],
+]);
+const KIND_BY_CONTENT_TYPE = new Map([
+  ['video/mp4', 'mp4'],
+  ['video/x-m4v', 'mp4'],
+  ['video/webm', 'webm'],
+  ['video/quicktime', 'mov'],
+  ['video/x-matroska', 'mkv'],
+  ['video/matroska', 'mkv'],
 ]);
 
 const FFPROBE_PROBE_TTL_MS = 5 * 60 * 1000;
@@ -87,14 +96,15 @@ async function probeCodecs(url, headers) {
   const videos = streams.filter((s) => s.codec_type === 'video' && !isCoverArt(s));
   const audios = streams.filter((s) => s.codec_type === 'audio');
   if (!videos.length) return { available: true, ok: false, detail: 'no video stream found' };
-  // A file must offer at least one browser-decodable video track; extra tracks
-  // in other codecs are simply not selected by the browser.
+  // A file must offer at least one browser-decodable video track and, when
+  // audio exists, at least one browser-decodable audio track; extra tracks in
+  // other codecs are simply not selected by the browser.
   const possibleVideo = videos.filter((v) => BROWSER_VIDEO.has(v.codec_name));
   if (!possibleVideo.length) {
     return { available: true, ok: false, detail: `video codec "${videos[0].codec_name}" is not browser-playable` };
   }
-  const possibleAudio = audios.some((a) => BROWSER_AUDIO.has(a.codec_name));
-  if (audios.length && !possibleAudio) {
+  const possibleAudio = audios.filter((a) => BROWSER_AUDIO.has(a.codec_name));
+  if (audios.length && !possibleAudio.length) {
     return { available: true, ok: false, detail: `audio codec "${audios[0].codec_name}" is not browser-playable` };
   }
   const toTrack = (s) => ({
@@ -104,13 +114,15 @@ async function probeCodecs(url, headers) {
   return {
     available: true,
     ok: true,
-    video: videos[0].codec_name,
-    audio: audios[0]?.codec_name || null,
+    // Report the first browser-possible tracks, matching the filtered codecs
+    // metadata (a leading unsupported track is not representative).
+    video: possibleVideo[0].codec_name,
+    audio: possibleAudio[0]?.codec_name || null,
     // Metadata for the browser capability gate. Only possible tracks are
     // listed — the browser tests these against canPlayType/MediaSource.
     codecs: {
-      video: videos.filter((v) => BROWSER_VIDEO.has(v.codec_name)).map(toTrack),
-      audio: audios.filter((a) => BROWSER_AUDIO.has(a.codec_name)).map(toTrack),
+      video: possibleVideo.map(toTrack),
+      audio: possibleAudio.map(toTrack),
     },
   };
 }
@@ -230,6 +242,7 @@ async function performCheck(parsed, headers) {
   }
 
   const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+  const mime = contentType.split(';', 1)[0].trim();
   const finalUrl = res.url || parsed.href;
   const tooBig = res.ok || res.status === 206;
 
@@ -254,18 +267,21 @@ async function performCheck(parsed, headers) {
     return checkDashManifest(finalUrl, reqHeaders);
   }
 
-  if (contentType.startsWith('video/') || contentType === 'application/octet-stream' || contentType === '') {
+  if (mime.startsWith('video/') || mime === 'application/octet-stream' || mime === '') {
     res.body?.cancel().catch(() => {});
     const ext = (parsed.pathname.match(/\.[a-z0-9]+$/i) || [''])[0].toLowerCase();
     const finalExt = (new URL(finalUrl).pathname.match(/\.[a-z0-9]+$/i) || [''])[0].toLowerCase();
-    let kind = KIND_BY_EXT.get(ext) || KIND_BY_EXT.get(finalExt) || null;
-    if (contentType === 'video/x-matroska' || contentType === 'video/matroska') kind = 'mkv';
-    else if (contentType === 'video/quicktime') kind = kind || 'mov';
-    else if (contentType === 'video/webm') kind = kind === 'webm' ? 'webm' : 'webm';
-    if (!kind && (contentType === '' || contentType === 'application/octet-stream')) {
+    const byType = KIND_BY_CONTENT_TYPE.get(mime);
+    // Explicit video/* types must be known containers; never guess MP4 for
+    // FLV/MPEG-TS/AVI (or similar) payloads. Generic/empty types fall back to
+    // the URL extension.
+    if (!byType && mime.startsWith('video/')) {
+      return { ok: false, kind: null, detail: `Unsupported content-type "${contentType}"` };
+    }
+    const kind = byType || KIND_BY_EXT.get(ext) || KIND_BY_EXT.get(finalExt) || null;
+    if (!kind) {
       return { ok: false, kind: null, detail: `Unexpected content-type "${contentType || 'none'}"` };
     }
-    if (!kind) kind = 'mp4';
     const probe = await probeCodecs(finalUrl, reqHeaders);
     if (probe.available && !probe.ok) {
       return { ok: false, kind: null, detail: probe.detail || 'Codec check failed' };

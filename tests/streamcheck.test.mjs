@@ -29,6 +29,7 @@ else if (url.includes('/multi')) out = streams([v('h264', 'avc1.640028'), v('hev
 else if (url.includes('/cover')) out = streams([v('h264', 'avc1.640028'), v('mjpeg', '[1][2][3][4]', 1), a('aac', 'mp4a.40.2')]);
 else if (url.includes('/only-hevc-bad-audio')) out = streams([v('hevc', 'hev1.1.6.L120.B0'), a('truehd', '[0][0][0][0]')]);
 else if (url.includes('/mpeg4')) out = streams([v('mpeg4', 'mp4v'), a('aac', 'mp4a.40.2')]);
+else if (url.includes('/leading-unsupported')) out = streams([v('mpeg4', 'mp4v', 0), v('h264', 'avc1.640028'), a('truehd', '[0][0][0][0]'), a('aac', 'mp4a.40.2')]);
 else if (url.includes('/h264')) out = streams([v('h264', 'avc1.640028'), a('aac', 'mp4a.40.2')]);
 else out = streams([v('h264', 'avc1.640028'), a('aac', 'mp4a.40.2')]);
 process.stdout.write(out);
@@ -53,9 +54,20 @@ test.before(async () => {
     };
     switch (url.pathname) {
       case '/movie.mov':
-        return send(200, 'video/quicktime', Buffer.alloc(1024));
+      case '/generic.mov':
+        return send(200, url.pathname === '/generic.mov' ? 'application/octet-stream' : 'video/quicktime', Buffer.alloc(1024));
       case '/movie.mkv':
         return send(200, 'video/x-matroska', Buffer.alloc(1024));
+      case '/movie.webm':
+        return send(200, 'video/webm', Buffer.alloc(1024));
+      case '/params.mp4':
+        return send(200, 'video/mp4; codecs="avc1.640028"', Buffer.alloc(1024));
+      case '/leading-unsupported.mp4':
+        return send(200, 'video/mp4', Buffer.alloc(1024));
+      case '/unsupported.mp4':
+        return send(200, 'video/x-flv', Buffer.alloc(1024));
+      case '/mpegts.mp4':
+        return send(200, 'video/mp2t', Buffer.alloc(1024));
       case '/hevc.mp4':
         return send(200, 'video/mp4', Buffer.alloc(1024));
       case '/multi.mp4':
@@ -122,6 +134,39 @@ test('checkStream accepts HEVC/E-AC-3, ignores attached_pic, rejects impossible 
   const mpeg4 = await checkStream(`${base}/mpeg4.mp4`, {}, { useCache: false });
   assert.equal(mpeg4.ok, false);
   assert.match(mpeg4.detail, /video codec/);
+});
+
+test('checkStream maps known content types and rejects unsupported video containers', async () => {
+  const webm = await checkStream(`${base}/movie.webm`, {}, { useCache: false });
+  assert.equal(webm.ok, true, webm.detail);
+  assert.equal(webm.kind, 'webm');
+
+  // Generic content type falls back to the final URL extension.
+  const mov = await checkStream(`${base}/generic.mov`, {}, { useCache: false });
+  assert.equal(mov.ok, true, mov.detail);
+  assert.equal(mov.kind, 'mov');
+
+  // Content-Type parameters are ignored when mapping the container.
+  const params = await checkStream(`${base}/params.mp4`, {}, { useCache: false });
+  assert.equal(params.ok, true, params.detail);
+  assert.equal(params.kind, 'mp4');
+
+  // Unknown video/* types must not be assumed to be MP4 because of the path.
+  const flv = await checkStream(`${base}/unsupported.mp4`, {}, { useCache: false });
+  assert.equal(flv.ok, false);
+  assert.match(flv.detail, /Unsupported content-type "video\/x-flv"/);
+  const mpegts = await checkStream(`${base}/mpegts.mp4`, {}, { useCache: false });
+  assert.equal(mpegts.ok, false);
+  assert.match(mpegts.detail, /Unsupported content-type "video\/mp2t"/);
+});
+
+test('checkStream reports first browser-possible tracks in the summary', async () => {
+  const mixed = await checkStream(`${base}/leading-unsupported.mp4`, {}, { useCache: false });
+  assert.equal(mixed.ok, true, mixed.detail);
+  assert.match(mixed.detail, /h264 \/ aac/);
+  assert.doesNotMatch(mixed.detail, /mpeg4|truehd/);
+  assert.deepEqual(mixed.codecs.video.map((v) => v.name), ['h264']);
+  assert.deepEqual(mixed.codecs.audio.map((a) => a.name), ['aac']);
 });
 
 test('checkStream validates DASH manifests and returns kind dash', async () => {
