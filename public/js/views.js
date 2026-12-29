@@ -2299,7 +2299,7 @@ export function watchView(el, ctx, params = {}) {
           ? 'The Stremio addons answered, but none offered a playable HLS, DASH, MP4, WebM, MKV or MOV link for this title.'
           : failed.length
             ? 'The Stremio addons were checked, but none returned a playable HLS, DASH, MP4, WebM, MKV or MOV link. Per-addon details are listed under Sources.'
-            : 'No Stremio addon returned a playable HLS, MP4, WebM or MKV link for this title.';
+            : 'No Stremio addon returned a playable HLS, DASH, MP4, WebM, MKV or MOV link for this title.';
       if (sourcesError) detail = `${sourcesError.message || 'The source resolver did not answer.'} ${detail}`;
       pendingRefs.text.textContent = detail;
       pendingRefs.mark.classList.add('is-done');

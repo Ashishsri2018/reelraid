@@ -471,7 +471,6 @@ export function createPlayer({
   let dash = null;
   let dashNetworkErrors = 0;
   let pendingDashError = '';
-  let dashPlayerElement = null;
   let stallCheckTimer = null;
   let stallLastProgressAt = 0;
   let stallLastTime = 0;
@@ -1334,7 +1333,6 @@ export function createPlayer({
         /* already dead */
       }
       dash = null;
-      dashPlayerElement = null;
     }
     try {
       video.pause();
@@ -2301,7 +2299,6 @@ export function createPlayer({
         const saver = baseSaver();
         const instance = DashJs.MediaPlayer().create();
         dash = instance;
-        dashPlayerElement = video;
         instance.updateSettings({
           streaming: {
             buffer: {
@@ -3258,7 +3255,6 @@ export function createPlayer({
           /* ignore */
         }
         dash = null;
-        dashPlayerElement = null;
       }
       try {
         video.pause();
