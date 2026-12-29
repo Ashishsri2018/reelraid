@@ -537,8 +537,8 @@ function primaryIncludes(primary, secondary) {
 
 /**
  * Converts one Stremio stream into a Reelraid source, or null when the link is neither direct
- * media nor a known resolvable page. Torrents (`infoHash`), external links, YouTube ids, MPD
- * and unsupported URLs are rejected. `behaviorHints.notWebReady` is ignored on purpose:
+ * media nor a known resolvable page. Torrents (`infoHash`), external links, YouTube ids and
+ * unsupported URLs are rejected. `behaviorHints.notWebReady` is ignored on purpose:
  * proxied HLS links are still playable. Provider request headers are kept for the proxy;
  * resolvable pages are marked `needsResolve` and only become playable after enrichment.
  */
