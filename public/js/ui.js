@@ -6,7 +6,12 @@ export function h(tag, props, ...children) {
     for (const [key, value] of Object.entries(props)) {
       if (value === null || value === undefined || value === false) continue;
       if (key === 'class') el.className = value;
-      else if ((key === 'src' || key === 'poster' || key === 'href') && value === '') continue; // '' would fetch the page URL (L22)
+      else if (key === 'src' || key === 'poster' || key === 'href') {
+        const url = String(value);
+        // '' would fetch the page URL (L22); unsafe schemes never reach DOM URL sinks.
+        if (!url || !isSafeMediaUrl(url)) continue;
+        el.setAttribute(key, url);
+      }
       else if (key === 'dataset') Object.assign(el.dataset, value);
       else if (key === 'style') {
         if (typeof value === 'string') el.style.cssText = value;

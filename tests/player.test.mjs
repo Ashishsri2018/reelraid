@@ -451,6 +451,14 @@ test('DASH scheduling follows native play/pause without a manual gate', () => {
   assert.match(src, /if \(pendingDashError\) \{[\s\S]{0,220}failCurrent\(reason\)/);
 });
 
+test('embed reload guards its iframe URL sink before assigning src', () => {
+  const src = fs.readFileSync(new URL('../public/js/player.js', import.meta.url), 'utf8');
+  const start = src.indexOf('function reloadEmbed(');
+  assert.ok(start >= 0, 'reloadEmbed exists');
+  const block = src.slice(start, src.indexOf('/* ------------------------------ source loading', start));
+  assert.match(block, /if \(!isSafeMediaUrl\(url\)\) \{\s*failCurrent\('unsafe source URL'\);\s*return;\s*\}/);
+});
+
 test('loadDashLibrary: cached namespace, shared in-flight load, null on error', async () => {
   const readyDash = { MediaPlayer: { create: () => ({}) } };
   const ready = fakeWindowWithScript(() => {});

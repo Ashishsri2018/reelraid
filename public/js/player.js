@@ -1218,6 +1218,10 @@ export function createPlayer({
     if (destroyed || mode !== 'embed' || !currentSource) return;
     const index = currentIndex;
     const url = currentSource.url;
+    if (!isSafeMediaUrl(url)) {
+      failCurrent('unsafe source URL');
+      return;
+    }
     suppressedProbes.add(currentSource.id);
     externalReturn = null;
     hideWafOverlay();
