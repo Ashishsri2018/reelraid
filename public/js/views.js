@@ -288,7 +288,8 @@ function buildBillboard(slides) {
   const dotBtns = [];
   let index = 0;
   let timer = null;
-  let paused = false;
+  let hovered = false;
+  let focused = false;
   let onScreen = true;
   let pageVisible = true;
   const reduced = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
@@ -406,31 +407,33 @@ function buildBillboard(slides) {
     if (manual) restart();
   }
 
-  function restart() {
+  function stopRotation() {
     clearInterval(timer);
     timer = null;
+  }
+
+  function restart() {
+    stopRotation();
     // No rotation work while hovered/focused, scrolled offscreen, or hidden.
-    if (reduced || paused || !onScreen || !pageVisible || slides.length < 2) return;
+    if (reduced || hovered || focused || !onScreen || !pageVisible || slides.length < 2) return;
     timer = setInterval(() => show(index + 1), 9000);
   }
 
   root.addEventListener('pointerenter', () => {
-    paused = true;
-    clearInterval(timer);
-    timer = null;
+    hovered = true;
+    stopRotation();
   });
   root.addEventListener('pointerleave', () => {
-    paused = false;
+    hovered = false;
     restart();
   });
   root.addEventListener('focusin', () => {
-    paused = true;
-    clearInterval(timer);
-    timer = null;
+    focused = true;
+    stopRotation();
   });
   root.addEventListener('focusout', (e) => {
     if (e.relatedTarget && root.contains(e.relatedTarget)) return;
-    paused = false;
+    focused = false;
     restart();
   });
 
@@ -460,8 +463,7 @@ function buildBillboard(slides) {
   return {
     el: root,
     cleanup() {
-      clearInterval(timer);
-      timer = null;
+      stopRotation();
       if (observer) observer.disconnect();
       document.removeEventListener('visibilitychange', onVisibility);
     },
