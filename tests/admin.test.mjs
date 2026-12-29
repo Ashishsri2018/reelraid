@@ -249,6 +249,28 @@ test('direct draft template test probes the URL and reports a web page as not pl
 /* Provider CRUD                                                       */
 /* ------------------------------------------------------------------ */
 
+test('creating a provider by name refuses to overwrite an existing derived id', async () => {
+  const before = await admin.get('/api/admin/providers');
+  const seeded = before.json.providers.find((p) => p.id === 'vidfast');
+  assert.ok(seeded);
+  assert.equal(seeded.kind, 'embed');
+
+  const collision = await admin.post('/api/admin/providers', {
+    name: 'VidFast',
+    kind: 'direct',
+    movieUrl: 'https://example.com/{tmdb}.mp4',
+    priority: 1,
+    note: 'should not replace seeded row',
+  });
+  assert.equal(collision.status, 409);
+  assert.equal(collision.json.error.code, 'conflict');
+  assert.match(collision.json.error.message, /vidfast/);
+
+  const after = await admin.get('/api/admin/providers');
+  assert.equal(after.json.providers.length, before.json.providers.length);
+  assert.deepEqual(after.json.providers.find((p) => p.id === 'vidfast'), seeded);
+});
+
 test('embed providers can be added, updated in place and deleted with sanitized headers and ids', async () => {
   const created = await admin.post('/api/admin/providers', {
     name: '  My Embeds!  ',

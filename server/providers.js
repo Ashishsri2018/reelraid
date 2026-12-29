@@ -409,6 +409,15 @@ export function saveProvider(input) {
   const wantedId = input.id ? slugify(input.id).slice(0, 50) : null;
   const existing = wantedId ? get('SELECT * FROM providers WHERE id = ?', wantedId) : null;
   const v = validateProviderInput(input, { existing });
+  // No explicit id means "create" with an id derived from the name. Reject a derived-id
+  // collision instead of silently overwriting the existing provider via ON CONFLICT DO UPDATE.
+  if (!wantedId && get('SELECT id FROM providers WHERE id = ?', v.id)) {
+    throw new ApiError(
+      409,
+      'conflict',
+      `A provider with id "${v.id}" already exists. Edit it or choose a different name.`,
+    );
+  }
   const now = Date.now();
   run(
     `INSERT INTO providers (id, name, kind, enabled, priority, movie_url, series_url, headers, note, language, subtitle_languages, created_at, updated_at)
