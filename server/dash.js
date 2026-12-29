@@ -40,6 +40,14 @@ export function templateIdentifiersIn(text) {
 /* XML entity decoding (attribute values / text)                       */
 /* ------------------------------------------------------------------ */
 
+function escapeXmlText(text) {
+  return String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function escapeXmlAttr(text) {
+  return escapeXmlText(text).replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+}
+
 function decodeEntities(text) {
   if (!text.includes('&')) return text;
   return text
@@ -378,13 +386,17 @@ export function rewriteDashManifest(text, tokens, manifestUrl, signRef) {
         return;
       }
       const signed = signRef(absTemplate, { template: true, parentUrl: manifestUrl });
-      if (signed) edits.push({ start: attr.valueStart, end: attr.valueEnd, replacement: signed });
+      if (signed) {
+        edits.push({ start: attr.valueStart, end: attr.valueEnd, replacement: escapeXmlAttr(signed) });
+      }
       return;
     }
     const abs = resolveAbs(raw, currentBase());
     if (!abs) return;
     const signed = signRef(abs, { template: false, parentUrl: manifestUrl });
-    if (signed) edits.push({ start: attr.valueStart, end: attr.valueEnd, replacement: signed });
+    if (signed) {
+      edits.push({ start: attr.valueStart, end: attr.valueEnd, replacement: escapeXmlAttr(signed) });
+    }
   };
 
   for (let idx = 0; idx < tokens.length; idx++) {
@@ -405,7 +417,9 @@ export function rewriteDashManifest(text, tokens, manifestUrl, signRef) {
         if (textToken && abs && baseAllowed) {
           const signed = signRef(abs, { template: false, baseUrl: true, parentUrl: manifestUrl });
           if (signed) {
-            edits.push({ start: textToken.start, end: textToken.end, replacement: signed });
+            // Escaping preserves XML well-formedness for signed query strings
+            // (`?a=1&b=2`) in both attribute values and element text.
+            edits.push({ start: textToken.start, end: textToken.end, replacement: escapeXmlText(signed) });
           } else {
             baseAllowed = false;
           }

@@ -1098,6 +1098,27 @@ test('rewriteDash signs template refs as path-proxy URLs and rewrites same-host 
   assert.equal(resolvePathProxyTarget(payload, '/other.m4s'), null);
 });
 
+test('rewriteDash XML-escapes rewritten refs with query strings', () => {
+  const mpd = [
+    "<?xml version='1.0' encoding='UTF-8'?>",
+    "<MPD type='static' mediaPresentationDuration='PT60S'>",
+    `<BaseURL>http://${PUBLIC_IP}/dash/?token=a&amp;b=2</BaseURL>`,
+    '<Period>',
+    "<AdaptationSet mimeType='video/mp4'>",
+    "<SegmentTemplate timescale='1' media='seg-$Number$.m4s?token=$Time$&amp;x=1' initialization='init.mp4?a=1&amp;b=2'/>",
+    "<Representation id='v1' bandwidth='1000000'/>",
+    '</AdaptationSet>',
+    '</Period>',
+    '</MPD>',
+  ].join('\n');
+  const out = rewriteDash(mpd, `http://${PUBLIC_IP}/dash/manifest.mpd`, {}, {});
+  // No raw ampersand may survive in rewritten attributes or BaseURL text.
+  assert.doesNotMatch(out, /&(?!amp;|lt;|gt;|quot;|apos;|#\d+;|#x[0-9a-f]+;)/i);
+  assert.match(out, /<BaseURL>[^<]*\?token=a&amp;b=2<\/BaseURL>/);
+  assert.match(out, /initialization=['"]\/api\/proxy\/p\/[^'"]*\?a=1&amp;b=2['"]/);
+  assert.match(out, /media=['"]\/api\/proxy\/p\/[^'"]*\?token=\$Time\$&amp;x=1['"]/);
+});
+
 test('rewriteDash leaves cross-host refs untouched without crossHost', () => {
   const foreign = DASH_MPD.replace(`http://${PUBLIC_IP}/dash/`, 'https://cdn.example/dash/');
   const out = rewriteDash(foreign, `http://${PUBLIC_IP}/manifest.mpd`, {}, {});
