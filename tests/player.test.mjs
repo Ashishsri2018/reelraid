@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import {
   DIRECT_CONSENT_KEY,
   PROGRESS_SAVE_MS,
@@ -432,6 +433,22 @@ test('classifyDashError maps dash.js 5.x DashJSError codes to fail-fast reasons'
   });
   assert.deepEqual(classifyDashError({ error: { code: 99 } }), { fail: false, reason: 'DASH error' });
   assert.deepEqual(classifyDashError(null), { fail: false, reason: 'DASH error' });
+});
+
+test('DASH scheduling follows native play/pause without a manual gate', () => {
+  const src = fs.readFileSync(new URL('../public/js/player.js', import.meta.url), 'utf8');
+  // dash.js stops scheduling while the video is paused when this setting is
+  // false and restarts it on PLAYBACK_STARTED (video.play()). A manual
+  // scheduleWhilePaused toggle (start/stopDashLoad) could re-enable buffering
+  // for a manually paused player when the tab becomes visible again.
+  assert.match(src, /scheduling:\s*\{\s*scheduleWhilePaused:\s*false\s*\}/);
+  assert.doesNotMatch(src, /scheduleWhilePaused:\s*true/);
+  for (const removed of ['startDashLoad', 'stopDashLoad', 'setDashScheduling', 'dashStarted']) {
+    assert.equal(src.includes(removed), false, `${removed} should stay removed`);
+  }
+  // Fatal DASH errors while hidden are remembered and applied on return.
+  assert.match(src, /if \(isPageHidden\(\)\) \{[\s\S]{0,220}pendingDashError = info\.reason/);
+  assert.match(src, /if \(pendingDashError\) \{[\s\S]{0,220}failCurrent\(reason\)/);
 });
 
 test('loadDashLibrary: cached namespace, shared in-flight load, null on error', async () => {

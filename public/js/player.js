@@ -469,7 +469,6 @@ export function createPlayer({
   let hlsMediaRetries = 0;
   let hlsNetworkErrors = 0;
   let dash = null;
-  let dashStarted = false;
   let dashNetworkErrors = 0;
   let pendingDashError = '';
   let dashPlayerElement = null;
@@ -1364,7 +1363,6 @@ export function createPlayer({
     hlsNetworkRetries = 0;
     hlsMediaRetries = 0;
     hlsNetworkErrors = 0;
-    dashStarted = false;
     dashNetworkErrors = 0;
     loadResume = resumePoint;
     loadSeekDone = false;
@@ -1602,30 +1600,6 @@ export function createPlayer({
       /* already stopped */
     }
     hlsStarted = false;
-  }
-
-  // dash.js has no start/stop (unlike hls.js): fragment scheduling is driven
-  // by the video's play state via `streaming.scheduling.scheduleWhilePaused`.
-  // "Started" = segments may flow (explicit play intent allowed the manifest
-  // load and cleared the paused-block); hidden/saver gates flip it back.
-  function setDashScheduling(allow) {
-    if (!dash) return;
-    try {
-      dash.updateSettings({ streaming: { scheduling: { scheduleWhilePaused: Boolean(allow) } } });
-    } catch {
-      /* instance gone */
-    }
-    dashStarted = Boolean(allow);
-  }
-
-  function startDashLoad() {
-    if (!dash || destroyed) return;
-    setDashScheduling(true);
-  }
-
-  function stopDashLoad() {
-    if (!dash) return;
-    setDashScheduling(false);
   }
 
   function tryAutoplay() {
@@ -2328,16 +2302,16 @@ export function createPlayer({
         const instance = DashJs.MediaPlayer().create();
         dash = instance;
         dashPlayerElement = video;
-        dashStarted = false;
         instance.updateSettings({
           streaming: {
             buffer: {
               bufferTimeAtTopQuality: saver.capHeight ? 15 : 30,
               bufferTimeAtTopQualityLongForm: saver.capHeight ? 15 : 30,
             },
-            // No segment scheduling while paused/hidden until the player
-            // explicitly allows playback (startDashLoad); mirrors hls.js
-            // `autoStartLoad: false` + explicit start/stop.
+            // dash.js clears its schedule timer whenever the video is paused
+            // and restarts it on PLAYBACK_STARTED when play resumes (false makes
+            // paused state stop fetching). This covers manual pause, hidden-tab
+            // pause and the saver big-play gate without a separate gate.
             scheduling: { scheduleWhilePaused: false },
           },
         });
@@ -2355,7 +2329,6 @@ export function createPlayer({
             syncStallWatchdog();
             return;
           }
-          if (!baseSaver().skipAutoplay) startDashLoad();
           tryAutoplay();
         });
         instance.on(DashJs.MediaPlayer.events.FRAGMENT_LOADING_COMPLETED, () => {
@@ -2444,7 +2417,6 @@ export function createPlayer({
     loadResume = 0;
     userPaused = false;
     if (hls) startHlsLoad();
-    if (dash) startDashLoad();
     try {
       video.currentTime = 0;
     } catch {
@@ -2672,7 +2644,6 @@ export function createPlayer({
     if (video.paused) {
       userPaused = false;
       if (hls) startHlsLoad();
-      if (dash) startDashLoad();
       const attemptAt = mediaAttempt;
       const attemptSource = currentSource;
       const p = video.play();
@@ -2935,10 +2906,6 @@ export function createPlayer({
           pausedForHidden = true;
           stopHlsLoad();
         }
-        if (dash && dashStarted) {
-          pausedForHidden = true;
-          stopDashLoad();
-        }
       }
       // The up-next countdown must not keep waking a hidden tab (L20).
       stopCountdown();
@@ -2962,9 +2929,6 @@ export function createPlayer({
       if (hls && !destroyed && !inPip && (wasPlayingWhenHidden || !baseSaver().skipAutoplay)) {
         startHlsLoad();
       }
-      if (dash && !destroyed && !inPip && (wasPlayingWhenHidden || !baseSaver().skipAutoplay)) {
-        startDashLoad();
-      }
     }
     const shouldResume =
       wasPlayingWhenHidden &&
@@ -2981,7 +2945,6 @@ export function createPlayer({
     resetStallClock();
     if (shouldResume) {
       if (hls) startHlsLoad();
-      if (dash) startDashLoad();
       const attemptAt = mediaAttempt;
       const attemptSource = currentSource;
       const attempt = video.play();
@@ -3007,7 +2970,6 @@ export function createPlayer({
     ) {
       // Tab opened/loaded while hidden: rerun the autoplay gate now that it is visible.
       if (hls && !baseSaver().skipAutoplay) startHlsLoad();
-      if (dash && !baseSaver().skipAutoplay) startDashLoad();
       tryAutoplay();
     }
     if (
