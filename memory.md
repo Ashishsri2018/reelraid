@@ -426,3 +426,25 @@ Running log of changes shipped each session.
 
 - DASH cross-host refs from provider tokens (no `crossHost`) now fail over instead of being fetched directly by dash.js; Stremio tokens (`x: 1`) and `PROXY_ALLOW_HOSTS` still rewrite them through the proxy.
 - No push/deploy.
+
+## 2026-12-29 — Full review fixes (Stremio, providers, URL sinks, battery)
+
+### What changed
+
+- **`1d8e9bd`** — `views.js` `startStremioFor` passes `timeoutMs: 0` to manifest/stream/catalog fetches so the configured `stremioTimeoutSec` (up to 180 s) is the single per-addon deadline instead of being capped at 15 s; static assertion in `tests/stremio.test.mjs`.
+- **`98cfb48`** — `saveProvider` rejects derived-id create collisions (no explicit `input.id`) with HTTP 409 `conflict` instead of overwriting an existing provider row; explicit-id update/upsert semantics preserved; test in `tests/admin.test.mjs`, README updated.
+- **`4aaae06`** — `/api/stremio/proxy` rate-limited 120/min (`stremio-proxy`); `/api/titles/:slug/sources?embedProbe=1` conditionally limited 30/min (`embed-probe`) while normal source requests stay probe-free/unlimited; isolated rate-limit test in `tests/api.test.mjs`, README updated.
+- **`7e233c6`** — `buildBillboard` tracks `hovered`/`focused` separately and only rotates the slide while neither holds; new `tests/views.test.mjs`, README test list updated.
+- **`b214f42`** — `reloadEmbed` guards via `isSafeMediaUrl` and fails the source with `unsafe source URL`; `h()` filters `href`/`src`/`poster` through `isSafeMediaUrl` (drops empty/unsafe values); tests in `tests/views.test.mjs` (`h()` unit) and `tests/player.test.mjs` (static `reloadEmbed` assertion), README updated.
+- **`e700ca5`** — `enrichStremioSources` caps each POST batch at 20 items **and** `STREMIO_ENRICH_BODY_LIMIT = 96 KiB` serialized `{items}` bytes (below the 128 KB JSON cap) while preserving order/identity/drop behavior; byte-split test in `tests/stremio.test.mjs`; README, architecture, known-issues, AGENTS.md updated.
+- **Docs** — `bugs.md` re-audited 2026-12-29 (170/170) with L28 residual narrowed to `h()` `html:` raw `innerHTML`; this log.
+
+### Verification
+
+- `npm test`: 170/170 pass across 15 suites (~26.5 s).
+- `node --check` on modified JS/test files; `git diff --check` clean.
+
+### Decisions / open follow-ups
+
+- Remaining accepted residuals in `bugs.md`: M1 (negative cache/eviction), L5, L6, L8, L28 (`h()` `html:` static caller only), L32, L40.
+- Commits on `main`; no push/deploy.

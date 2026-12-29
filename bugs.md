@@ -1,6 +1,6 @@
 # Reelraid — open bugs and residuals
 
-Last re-audited: 2026-12-28 (branch `battery-savings`, suite 126/126).
+Last re-audited: 2026-12-29 (branch `main`, suite 170/170).
 Fixed entries from the original review have been removed from this file;
 git history retains them. What remains below is still open (mostly partial
 fixes / accepted risks).
@@ -50,14 +50,14 @@ Summary: **0 critical**, **0 high**, **1 medium** (M1 residual),
   knowledge of a UUID alone suffices without the signature. Plain-HTTP
   cookies carry no `Secure`.
 
-- **L28 (residual). Unchecked URL sinks in `h()` and `reloadEmbed()`**
-  (`public/js/ui.js:14,21`, `public/js/player.js:966`). `isSafeMediaUrl`
-  now strips C0 controls/space (whitespace bypass fixed), `icon()` size
+- **L28 (residual). `h()` `html:` assigns raw `innerHTML`** (`public/js/ui.js`).
+  `isSafeMediaUrl` strips C0 controls/space, `h()` now filters
+  `href`/`src`/`poster` through `isSafeMediaUrl` (dropping empty/unsafe
+  values), `reloadEmbed()` fails the source with `failCurrent('unsafe
+  source URL')` instead of assigning an unsafe `iframe.src`, `icon()` size
   is coerced, and `navigate()` drops non-http(s) cross-origin targets.
-  Remaining: `h()` `html:` assigns raw `innerHTML` (one static caller) and
-  `href`/`src` via `setAttribute` have no scheme allowlist;
-  `reloadEmbed()` assigns `iframe.src = url` unchecked (the initial embed
-  load is guarded).
+  Remaining: `h()` `html:` assigns raw `innerHTML` (one static caller in
+  `app.js`).
 
 - **L32 (residual). 32-bit FNV provider ids**
   (`public/js/stremio.js:103-111,375-378,555`). Lowercasing collision is
@@ -76,7 +76,7 @@ Summary: **0 critical**, **0 high**, **1 medium** (M1 residual),
 
 ## Checked and OK
 
-Carried over from the original review; all re-verified 2026-12-28.
+Carried over from the original review; re-verified 2026-12-29.
 
 - **SQL injection:** all queries use bound parameters; `browse` ordering is
   a fixed whitelist (L1 is the only escape, and it is not injectable);
@@ -116,10 +116,20 @@ Carried over from the original review; all re-verified 2026-12-28.
   180/420 ms, `_rr_retry` cache-bust, network-only, fail-fast otherwise —
   test-covered); credentials-in-URL rejected; `credentials: 'omit'` on
   addon fetches; no torrents/`externalUrl` playable; server resolver
-  rejects credentialed URLs; `enrichStremioSources` batching (20,
-  concurrency-4, 9 s/item incl. chain, 384 KiB cap, 60 s cache) sound.
-  Admin token lives in `sessionStorage`, removed on sign-out/401, stored
+  rejects credentialed URLs; `enrichStremioSources` batching (20 items /
+  96 KiB serialized request body, concurrency-2, 9 s/item incl. chain,
+  384 KiB cap, 60 s cache) sound, and per-addon timeout is the single
+  fetch deadline (`timeoutMs: 0` lets configured timeouts exceed 15 s).
+  `/api/stremio/proxy` is rate-limited 120/min and `embedProbe=1` 30/min
+  (non-probe source requests unaffected). Admin token lives in
+  `sessionStorage`, removed on sign-out/401, stored
   only after successful auth. `index.html`: no inline scripts/handlers.
+- **Provider admin collision:** creating a provider without an explicit id
+  whose derived id already exists is rejected with HTTP 409 `conflict`
+  instead of overwriting the existing row; explicit-id update/upsert
+  semantics are unchanged.
+- **Billboard rotation:** hover and focus pause rotation independently and
+  rotation resumes only when neither is active.
 - **Intentional behaviours confirmed by tests (not bugs):** nonexistent
   season → `200 {episodes: []}`; Continue Watching picks the latest
   unfinished episode row; `stremio_enabled` default-off addons.
