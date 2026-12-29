@@ -307,13 +307,13 @@ Public (`/api`):
 | `GET /search?q=` | Local search + TMDB (when configured), deduped |
 | `GET /titles/:slug` | Detail (seasons/episodes for series, progress, watchlist flag, similar) |
 | `GET /titles/:slug/season/:season` | Lazy-load a season's episodes |
-| `GET /titles/:slug/sources?season=&episode=&embedProbe=1` | Playable sources + skipped providers; `embedProbe=1` lazily annotates each embed with its cached WAF/framing probe (`embedProbe`, never aborts listing on probe failure) |
+| `GET /titles/:slug/sources?season=&episode=&embedProbe=1` | Playable sources + skipped providers; `embedProbe=1` lazily annotates each embed with its cached WAF/framing probe (`embedProbe`, never aborts listing on probe failure) and is rate-limited 30/min per IP |
 | `POST /watchlist/:id` | Toggle watchlist |
 | `GET /list` | Watchlist + continue watching for this cookie |
 | `POST /progress`, `DELETE /progress/:id` | Save/remove progress |
 | `POST /reports` | Report a title/episode/provider |
-| `POST /stremio/resolve` | Map a Stremio catalog item's IMDb/TMDB id to a local title slug (`{ type, imdbId?, tmdbId? }` → `{ slug, title }`), importing from TMDB when configured |
-| `POST /stremio/proxy` | Prepare 1–20 browser-fetched Stremio links (`{ items: [{ url, resolve?, headers? }] }` → `{ results }`): sign direct media or resolve known pages into `/api/proxy?t=…` URLs; per-item `{ ok, url, kind }` / `{ ok: false, error }` |
+| `POST /stremio/resolve` | Map a Stremio catalog item's IMDb/TMDB id to a local title slug (`{ type, imdbId?, tmdbId? }` → `{ slug, title }`), importing from TMDB when configured; rate-limited 60/min per IP |
+| `POST /stremio/proxy` | Prepare 1–20 browser-fetched Stremio links (`{ items: [{ url, resolve?, headers? }] }` → `{ results }`): sign direct media or resolve known pages into `/api/proxy?t=…` URLs; per-item `{ ok, url, kind }` / `{ ok: false, error }`; rate-limited 120/min per IP |
 
 Admin (`/api/admin`, bearer token): `POST /auth`, `GET /overview`, `GET|POST /providers`, `DELETE /providers/:id`, `POST /providers/test`, `POST /providers/:id/test`, `GET /reports?resolved=0|1`, `POST /reports/:id/resolve`, `POST /sync`, `GET /tmdb/search?q=`, `POST /import`.
 

@@ -828,3 +828,37 @@ test('proxy route is mounted on the public API and rejects unsigned requests', a
   assert.equal(res.status, 403);
   assert.equal(res.json.error.code, 'bad_token');
 });
+
+test('Stremio proxy and embedProbe routes enforce per-IP rate limits', async () => {
+  // Fresh server process gives this test a clean per-IP limiter state.
+  const fresh = await startTestServer();
+  try {
+    const s = new Session(fresh.base);
+    const proxyBody = { items: [{ url: 'ftp://93.184.216.34/file.mp4' }] };
+    for (let i = 0; i < 120; i += 1) {
+      const res = await s.post('/api/stremio/proxy', proxyBody);
+      assert.equal(res.status, 200, `proxy request ${i + 1}`);
+    }
+    const proxyLimited = await s.post('/api/stremio/proxy', proxyBody);
+    assert.equal(proxyLimited.status, 429);
+    assert.equal(proxyLimited.json.error.code, 'too_many_requests');
+    const proxyRetry = Number(proxyLimited.headers.get('retry-after'));
+    assert.ok(Number.isInteger(proxyRetry) && proxyRetry >= 1 && proxyRetry <= 60);
+
+    // Only ?embedProbe=1 requests consume the embed-probe budget (404 avoids any outbound probe).
+    for (let i = 0; i < 30; i += 1) {
+      const res = await s.get('/api/titles/nope/sources?embedProbe=1');
+      assert.equal(res.status, 404, `embedProbe request ${i + 1}`);
+    }
+    const probeLimited = await s.get('/api/titles/nope/sources?embedProbe=1');
+    assert.equal(probeLimited.status, 429);
+    assert.equal(probeLimited.json.error.code, 'too_many_requests');
+    const probeRetry = Number(probeLimited.headers.get('retry-after'));
+    assert.ok(Number.isInteger(probeRetry) && probeRetry >= 1 && probeRetry <= 60);
+
+    const unprompted = await s.get('/api/titles/nope/sources');
+    assert.equal(unprompted.status, 404);
+  } finally {
+    await fresh.stop();
+  }
+});

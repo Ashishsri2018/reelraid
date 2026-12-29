@@ -12,10 +12,10 @@ import { posterSvg, backdropSvg } from '../art.js';
 export const api = express.Router();
 
 /* ------------------------------------------------------------------ */
-/* Abuse guard (M1): the two unauthenticated routes that trigger TMDB   */
-/* quota spend and DB writes get a per-IP sliding-window limit. Limits  */
-/* are generous for real viewers (home browse/search bursts) and only   */
-/* bite scripted enumeration. In-memory, single-process by design.     */
+/* Abuse guard (M1): unauthenticated routes that spend TMDB quota,      */
+/* trigger outbound probes/resolution or write DB rows get a per-IP     */
+/* sliding-window limit. Limits are generous for real viewers and only  */
+/* bite scripted enumeration/abuse. In-memory, single-process by design. */
 /* ------------------------------------------------------------------ */
 
 const RATE_LIMITS = new Map(); // key -> timestamps[]
@@ -88,7 +88,7 @@ api.post('/stremio/resolve', rateLimit(60, 'stremio-resolve'), async (req, res) 
 
 // Prepares browser-fetched Stremio stream links: signs direct media into /api/proxy tokens and
 // resolves known redirect/file pages server-side through the same SSRF guard as the proxy.
-api.post('/stremio/proxy', async (req, res) => {
+api.post('/stremio/proxy', rateLimit(120, 'stremio-proxy'), async (req, res) => {
   const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
   if (
     !Array.isArray(body.items) ||
@@ -209,7 +209,13 @@ api.get('/titles/:slug/season/:season', async (req, res) => {
   res.json({ titleId: row.id, season, episodes });
 });
 
-api.get('/titles/:slug/sources', async (req, res) => {
+const embedProbeLimit = rateLimit(30, 'embed-probe');
+function limitEmbedProbe(req, res, next) {
+  if (req.query.embedProbe === '1') return embedProbeLimit(req, res, next);
+  next();
+}
+
+api.get('/titles/:slug/sources', limitEmbedProbe, async (req, res) => {
   let row = catalog.getTitleRow(req.params.slug);
   if (!row) throw new ApiError(404, 'not_found', 'Title not found.');
   let season = null;
