@@ -24,6 +24,7 @@ import {
   icon,
   toast,
   openModal,
+  createMenuSelect,
   downloadFileName,
   downloadFileTarget,
   cardEl,
@@ -1153,7 +1154,7 @@ export function detailView(el, ctx, params = {}) {
     }
     if (disposed) return;
     ctx.setTitle(detail.title);
-    renderDetail(el, ctx, detail, () => disposed);
+    renderDetail(el, ctx, detail, () => disposed, ac.signal);
   })();
 
   return () => {
@@ -1162,7 +1163,7 @@ export function detailView(el, ctx, params = {}) {
   };
 }
 
-function renderDetail(el, ctx, detail, isDisposed) {
+function renderDetail(el, ctx, detail, isDisposed, signal = undefined) {
   const isSeries = detail.type === 'series';
   const target = watchTargetFor(detail);
   const primaryHref = watchHref(detail, target.season, target.episode);
@@ -1334,7 +1335,7 @@ function renderDetail(el, ctx, detail, isDisposed) {
   const body = h('div', { class: 'detail-body' });
 
   if (isSeries) {
-    body.appendChild(buildSeriesSection(detail, isDisposed));
+    body.appendChild(buildSeriesSection(detail, isDisposed, signal));
   }
 
   if (detail.similar?.length) {
@@ -1344,7 +1345,7 @@ function renderDetail(el, ctx, detail, isDisposed) {
   mountKids(el, h('div', { class: 'page-detail' }, hero, body));
 }
 
-function buildSeriesSection(detail, isDisposed) {
+function buildSeriesSection(detail, isDisposed, signal = undefined) {
   const progress = detail.progress;
   const seasons = (detail.seasons || []).filter((s) => s.episodeCount > 0 || s.season === 0);
   let currentSeason = detail.initialSeason ?? seasons[0]?.season ?? 1;
@@ -1352,15 +1353,41 @@ function buildSeriesSection(detail, isDisposed) {
   let loadSeq = 0;
 
   const listHost = h('div', { class: 'ep-list' });
-  const select =
+
+  async function loadSeason(n) {
+    if (!Number.isFinite(n)) return;
+    currentSeason = n;
+    const seq = ++loadSeq;
+    if (n === detail.initialSeason && detail.episodes?.length) {
+      episodes = detail.episodes;
+      renderEpisodes();
+      return;
+    }
+    mountKids(listHost, loadingEl('Loading episodes…'));
+    try {
+      const res = await api.season(detail.slug, n, signal);
+      if (isDisposed() || seq !== loadSeq) return;
+      episodes = res.episodes || [];
+      renderEpisodes();
+    } catch (err) {
+      if (isDisposed() || seq !== loadSeq) return;
+      mountKids(listHost, h('p', { class: 'form-error' }, err.message || 'Could not load that season.'));
+    }
+  }
+
+  const seasonSelect =
     seasons.length > 1
-      ? h(
-          'select',
-          { class: 'select', 'aria-label': 'Season' },
-          seasons.map((s) =>
-            h('option', { value: String(s.season), selected: s.season === currentSeason }, s.name || `Season ${s.season}`),
-          ),
-        )
+      ? createMenuSelect({
+          className: 'season-select',
+          ariaLabel: 'Season',
+          placeholder: 'Select season',
+          options: seasons.map((s) => ({
+            value: String(s.season),
+            label: s.name || `Season ${s.season}`,
+          })),
+          value: String(currentSeason),
+          onChange: (value) => loadSeason(Number(value)),
+        }).root
       : null;
 
   function epState(ep) {
@@ -1429,29 +1456,6 @@ function buildSeriesSection(detail, isDisposed) {
     mountKids(listHost, episodes.map(epRow));
   }
 
-  if (select) {
-    select.addEventListener('change', async () => {
-      const n = Number(select.value);
-      currentSeason = n;
-      const seq = ++loadSeq;
-      if (n === detail.initialSeason && detail.episodes?.length) {
-        episodes = detail.episodes;
-        renderEpisodes();
-        return;
-      }
-      mountKids(listHost, loadingEl('Loading episodes…'));
-      try {
-        const res = await api.season(detail.slug, n, ac.signal);
-        if (isDisposed() || seq !== loadSeq) return;
-        episodes = res.episodes || [];
-        renderEpisodes();
-      } catch (err) {
-        if (isDisposed() || seq !== loadSeq) return;
-        mountKids(listHost, h('p', { class: 'form-error' }, err.message || 'Could not load that season.'));
-      }
-    });
-  }
-
   renderEpisodes();
 
   return h(
@@ -1461,7 +1465,7 @@ function buildSeriesSection(detail, isDisposed) {
       'div',
       { class: 'section-head' },
       h('h2', { class: 'section-title' }, 'Episodes'),
-      select,
+      seasonSelect,
     ),
     listHost,
   );
@@ -1478,6 +1482,7 @@ export function watchView(el, ctx, params = {}) {
   let reportHandler = null;
   let prefsHandler = null;
   let stremioCleanup = null;
+  let prefCleanup = null;
   ctx.setSearchInput('');
   mountKids(el, loadingEl('Preparing player…'));
 
@@ -1668,10 +1673,22 @@ export function watchView(el, ctx, params = {}) {
 
     const backHref = titleHref(detail);
     const playerMount = h('div', { class: 'player-mount' });
-    // Helper buttons and the download action live under the player so they never cover embed controls.
+    // Helper buttons, Report and the download action live under the player so they never cover embed controls.
     const embedToolsHost = h('div', { class: 'embed-tools-host' });
     const downloadHost = h('div', { class: 'download-host' });
-    const underBar = h('div', { class: 'watch-underbar hidden' }, downloadHost, embedToolsHost);
+    const reportBtn = h(
+      'button',
+      {
+        class: 'embed-tool watch-report-btn',
+        type: 'button',
+        title: 'Report a problem with this source',
+        'aria-label': 'Report a problem with this source',
+        onclick: () => openReport(),
+      },
+      icon('alert', 14),
+      h('span', null, 'Report'),
+    );
+    const underBar = h('div', { class: 'watch-underbar hidden' }, downloadHost, embedToolsHost, reportBtn);
     const playerShell = h('div', { class: 'player-shell' }, playerMount, underBar);
     let activeSourceIndex = -1;
 
@@ -1780,18 +1797,9 @@ export function watchView(el, ctx, params = {}) {
           ),
         ),
       ),
-      h(
-        'div',
-        { class: 'watch-top-right' },
-        isSeries ? prevNavEl : null,
-        isSeries ? nextNavEl : null,
-        h(
-          'button',
-          { class: 'btn btn-ghost btn-sm watch-nav', type: 'button', onclick: openReport },
-          icon('alert', 18),
-          h('span', null, 'Report'),
-        ),
-      ),
+      isSeries
+        ? h('div', { class: 'watch-top-right' }, prevNavEl, nextNavEl)
+        : null,
     );
 
     /* ------------------------------ no-source panel ------------------------------ */
@@ -1860,24 +1868,98 @@ export function watchView(el, ctx, params = {}) {
     let orderedSources = sortSources(sources, prefs);
     const rawIndexOf = (sourceId) => sources.findIndex((s) => s.id === sourceId);
 
-    const sourceSelect = h('select', { class: 'select source-select', 'aria-label': 'Playback source' });
+    const sourceSelect = createMenuSelect({
+      className: 'source-select',
+      ariaLabel: 'Playback source',
+      placeholder: 'Select a source',
+      onChange: (sourceId) => pickSourceById(sourceId),
+    });
     const favoriteBtn = h(
       'button',
       { class: 'star-btn source-fav-btn', type: 'button', 'aria-label': 'Favorite provider', disabled: true },
       icon('star', 18),
     );
     const sourceMeta = h('div', { class: 'source-meta' });
-    const prefNote = h('p', { class: 'source-pref-note hidden' });
-    const localSourceRow = h('div', { class: 'source-select-row source-local-row' }, sourceSelect, favoriteBtn);
+    const prefTrigger = h(
+      'button',
+      {
+        class: 'source-pref-trigger',
+        type: 'button',
+        'aria-label': 'Source preference notices',
+        'aria-haspopup': 'true',
+        'aria-expanded': 'false',
+        'aria-controls': 'source-pref-note',
+      },
+      h('span', { 'aria-hidden': 'true' }, '!'),
+    );
+    const prefNote = h('div', { class: 'source-pref-note hidden', id: 'source-pref-note' });
+    const prefWrap = h('span', { class: 'source-pref-wrap hidden' }, prefTrigger, prefNote);
+    const localSourceRow = h('div', { class: 'source-select-row source-local-row' }, sourceSelect.root, favoriteBtn);
     const stremioStatusHost = h('div', { class: 'stremio-status hidden', role: 'status', 'aria-live': 'polite' });
+    const stremioSelects = new Map(); // providerId -> menu-select api
     const sourcePicker = h(
       'div',
       { class: 'source-picker' },
       localSourceRow,
       stremioStatusHost,
       sourceMeta,
-      prefNote,
     );
+
+    let prefOpen = false;
+    function closePrefNote() {
+      if (!prefOpen) return;
+      prefOpen = false;
+      prefNote.classList.add('hidden');
+      prefTrigger.setAttribute('aria-expanded', 'false');
+    }
+    function openPrefNote() {
+      prefOpen = true;
+      prefNote.classList.remove('hidden');
+      prefTrigger.setAttribute('aria-expanded', 'true');
+      const rect = prefTrigger.getBoundingClientRect();
+      const popRect = prefNote.getBoundingClientRect();
+      const margin = 8;
+      let left = rect.left;
+      if (left + popRect.width > window.innerWidth - margin) left = window.innerWidth - margin - popRect.width;
+      left = Math.max(margin, left);
+      let top = rect.bottom + 6;
+      if (top + popRect.height > window.innerHeight - margin && rect.top - popRect.height - 6 >= margin) {
+        top = rect.top - popRect.height - 6;
+      }
+      prefNote.style.left = `${Math.round(left)}px`;
+      prefNote.style.top = `${Math.round(top)}px`;
+    }
+    prefTrigger.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (prefOpen) closePrefNote();
+      else openPrefNote();
+    });
+    const onPrefDocPointer = (e) => {
+      if (!prefOpen) return;
+      if (prefWrap.contains(e.target)) return;
+      closePrefNote();
+    };
+    const onPrefDocKey = (e) => {
+      if (!prefOpen) return;
+      if (e.key === 'Escape') {
+        closePrefNote();
+        prefTrigger.focus();
+      }
+    };
+    const onPrefViewport = () => closePrefNote();
+    document.addEventListener('pointerdown', onPrefDocPointer, true);
+    document.addEventListener('keydown', onPrefDocKey, true);
+    window.addEventListener('resize', onPrefViewport);
+    window.addEventListener('scroll', onPrefViewport, true);
+    prefCleanup = () => {
+      closePrefNote();
+      sourceSelect.close();
+      for (const menu of stremioSelects.values()) menu.close();
+      document.removeEventListener('pointerdown', onPrefDocPointer, true);
+      document.removeEventListener('keydown', onPrefDocKey, true);
+      window.removeEventListener('resize', onPrefViewport);
+      window.removeEventListener('scroll', onPrefViewport, true);
+    };
     const sourcesHint = h('span', { class: 'form-hint hidden' });
 
     function paintSourcesHint() {
@@ -1945,20 +2027,28 @@ export function watchView(el, ctx, params = {}) {
       } else {
         downloadHost.replaceChildren();
       }
-      underBar.classList.toggle('hidden', !target && active?.mode !== 'embed');
+      underBar.classList.toggle('hidden', !active);
+    }
+
+    function pickSourceById(sourceId) {
+      const idx = rawIndexOf(sourceId);
+      if (idx < 0) return;
+      pendingRestore = null;
+      activeSourceIndex = idx;
+      if (player) player.selectSource(idx);
+      else ensurePlayer();
+      paintSourceMeta();
     }
 
     function syncSourceMenus(active) {
-      if (active && active.origin !== 'stremio') sourceSelect.value = active.id;
-      else sourceSelect.selectedIndex = -1;
-      for (const select of stremioStatusHost.querySelectorAll('.source-addon-select')) {
-        const pid = select.dataset.providerId;
-        if (active && active.origin === 'stremio' && active.providerId === pid) select.value = active.id;
-        else select.selectedIndex = -1;
+      sourceSelect.setValue(active && active.origin !== 'stremio' ? active.id : null);
+      for (const [pid, menu] of stremioSelects) {
+        menu.setValue(active && active.origin === 'stremio' && active.providerId === pid ? active.id : null);
       }
     }
 
     function paintSourceMeta() {
+      closePrefNote();
       const active = sources[activeSourceIndex] || null;
       const activeLocal = active && active.origin !== 'stremio';
       if (!activeLocal) {
@@ -2002,12 +2092,14 @@ export function watchView(el, ctx, params = {}) {
         } else if (probe?.status === 'http_error') {
           badges.push(h('span', { class: 'badge badge-warn' }, `HTTP ${probe.httpStatus ?? 'error'}`));
         }
+        const notes = preferenceNotes(sources, prefs, active);
+        prefNote.replaceChildren(...notes.map((note) => h('p', null, note)));
+        prefTrigger.title = notes.join('\n');
+        prefWrap.classList.toggle('hidden', notes.length === 0);
+        if (notes.length) badges.push(prefWrap);
         sourceMeta.replaceChildren(...badges);
       }
       syncSourceMenus(active);
-      const notes = preferenceNotes(sources, prefs, active);
-      prefNote.textContent = notes.join(' ');
-      prefNote.classList.toggle('hidden', notes.length === 0);
       syncUnderbar();
     }
 
@@ -2017,30 +2109,18 @@ export function watchView(el, ctx, params = {}) {
       const localSources = orderedSources.filter((s) => s.origin !== 'stremio');
       const active = sources[activeSourceIndex] || null;
       const activeLocal = active && active.origin !== 'stremio' ? active : null;
-      sourceSelect.replaceChildren(
-        ...localSources.map((s) =>
-          h(
-            'option',
-            { value: s.id, selected: activeLocal ? s.id === activeLocal.id : false },
-            sourceOptionText(s, prefs.favoriteProviders.includes(String(s.providerId || '').toLowerCase())),
-          ),
-        ),
+      sourceSelect.setOptions(
+        localSources.map((s) => ({
+          value: s.id,
+          label: sourceOptionText(s, prefs.favoriteProviders.includes(String(s.providerId || '').toLowerCase())),
+        })),
+        { value: activeLocal ? activeLocal.id : null },
       );
       localSourceRow.classList.toggle('hidden', localSources.length === 0);
       renderStremioStatus();
       paintSourceMeta();
       paintSourcesHint();
     }
-
-    sourceSelect.addEventListener('change', () => {
-      const idx = rawIndexOf(sourceSelect.value);
-      if (idx < 0) return;
-      pendingRestore = null;
-      activeSourceIndex = idx;
-      if (player) player.selectSource(idx);
-      else ensurePlayer();
-      paintSourceMeta();
-    });
 
     favoriteBtn.addEventListener('click', () => {
       const active = sources[activeSourceIndex];
@@ -2079,6 +2159,8 @@ export function watchView(el, ctx, params = {}) {
       }
       const active = sources[activeSourceIndex] || null;
       const favs = prefs.favoriteProviders;
+      for (const menu of stremioSelects.values()) menu.close();
+      stremioSelects.clear();
       stremioStatusHost.replaceChildren(
         h('div', { class: 'stremio-status-title' }, 'Stremio addons'),
         ...entries.map((entry) => {
@@ -2105,26 +2187,18 @@ export function watchView(el, ctx, params = {}) {
           );
           let addonSelect = null;
           if (addonSources.length) {
-            addonSelect = h(
-              'select',
-              {
-                class: 'select source-addon-select',
-                'aria-label': `Playback source from ${addonName}`,
-                'data-provider-id': pid,
-              },
-              addonSources.map((s) =>
-                h('option', { value: s.id }, sourceOptionText(s, favorite)),
-              ),
-            );
-            addonSelect.addEventListener('change', () => {
-              const idx = rawIndexOf(addonSelect.value);
-              if (idx < 0) return;
-              pendingRestore = null;
-              activeSourceIndex = idx;
-              if (player) player.selectSource(idx);
-              else ensurePlayer();
-              paintSourceMeta();
+            addonSelect = createMenuSelect({
+              className: 'source-addon-select',
+              ariaLabel: `Playback source from ${addonName}`,
+              placeholder: 'Select a source',
+              options: addonSources.map((s) => ({
+                value: s.id,
+                label: sourceOptionText(s, favorite),
+              })),
+              value: active && active.origin === 'stremio' && active.providerId === pid ? active.id : null,
+              onChange: (sourceId) => pickSourceById(sourceId),
             });
+            stremioSelects.set(pid, addonSelect);
           }
           return h(
             'div',
@@ -2137,7 +2211,7 @@ export function watchView(el, ctx, params = {}) {
               favBtn,
               h('span', { class: 'stremio-status-text' }, statusLineText(entry)),
             ),
-            addonSelect ? h('div', { class: 'source-addon-row' }, addonSelect) : null,
+            addonSelect ? h('div', { class: 'source-addon-row' }, addonSelect.root) : null,
           );
         }),
       );
@@ -2456,12 +2530,15 @@ export function watchView(el, ctx, params = {}) {
     };
 
     const aboutBits = [];
-    if (detail.year) aboutBits.push(String(detail.year));
     if (isSeries) {
-      if (currentEpisode?.airDate) aboutBits.push(fmtDate(currentEpisode.airDate));
+      if (currentEpisode?.airDate) aboutBits.push(`Aired ${fmtDate(currentEpisode.airDate)}`);
+      else if (detail.releaseDate) aboutBits.push(`Released ${fmtDate(detail.releaseDate)}`);
+      else if (detail.year) aboutBits.push(String(detail.year));
       if (currentEpisode?.runtime) aboutBits.push(fmtRuntime(currentEpisode.runtime));
-    } else if (detail.runtime) {
-      aboutBits.push(fmtRuntime(detail.runtime));
+    } else {
+      if (detail.releaseDate) aboutBits.push(`Released ${fmtDate(detail.releaseDate)}`);
+      else if (detail.year) aboutBits.push(String(detail.year));
+      if (detail.runtime) aboutBits.push(fmtRuntime(detail.runtime));
     }
     if (detail.rating) aboutBits.push(`★ ${fmtRating(detail.rating)}`);
     if (detail.genres?.length) aboutBits.push(detail.genres.join(', '));
@@ -2484,14 +2561,6 @@ export function watchView(el, ctx, params = {}) {
         h('div', { class: 'watch-sources-head' }, h('h3', null, 'Sources'), sourcesHint),
         sourcePicker,
       ),
-      isSeries && currentEpisode
-        ? h(
-            'div',
-            { class: 'watch-ep-meta' },
-            currentEpisode.airDate ? h('span', null, `Aired ${fmtDate(currentEpisode.airDate)}`) : null,
-            currentEpisode.runtime ? h('span', null, fmtRuntime(currentEpisode.runtime)) : null,
-          )
-        : null,
     );
 
     const stage = h('div', { class: 'watch-stage' });
@@ -2511,17 +2580,17 @@ export function watchView(el, ctx, params = {}) {
         .sort((a, b) => (a.season === 0 ? 1 : 0) - (b.season === 0 ? 1 : 0) || a.season - b.season);
       const seasonSelect =
         seasonOptions.length > 1
-          ? h(
-              'select',
-              {
-                class: 'select',
-                'aria-label': 'Season',
-                onchange: (e) => ctx.navigate(watchSeasonHref(detail, Number(e.target.value))),
-              },
-              seasonOptions.map((s) =>
-                h('option', { value: String(s.season), selected: s.season === season }, s.name || `Season ${s.season}`),
-              ),
-            )
+          ? createMenuSelect({
+              className: 'season-select',
+              ariaLabel: 'Season',
+              placeholder: 'Select season',
+              options: seasonOptions.map((s) => ({
+                value: String(s.season),
+                label: s.name || `Season ${s.season}`,
+              })),
+              value: String(season),
+              onChange: (value) => ctx.navigate(watchSeasonHref(detail, Number(value))),
+            }).root
           : null;
       const strip = h(
         'div',
@@ -2650,6 +2719,10 @@ export function watchView(el, ctx, params = {}) {
     if (stremioCleanup) {
       stremioCleanup();
       stremioCleanup = null;
+    }
+    if (prefCleanup) {
+      prefCleanup();
+      prefCleanup = null;
     }
     if (player) {
       try {

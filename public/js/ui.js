@@ -312,6 +312,255 @@ export function openModal({ title, body, footer, wide = false, onClose }) {
   return { close, modal, backdrop };
 }
 
+/* ------------------------------ custom select menu ------------------------------ */
+
+// Styled replacement for native <select> so season/source menus match the site.
+// Keeps ARIA listbox semantics, keyboard navigation, outside-click/Escape dismiss
+// and viewport-aware flipping.
+let openMenuSelect = null;
+
+export function createMenuSelect({
+  className = '',
+  ariaLabel = '',
+  placeholder = 'Select…',
+  options = [],
+  value = null,
+  onChange = null,
+  disabled = false,
+} = {}) {
+  let items = [];
+  let currentValue = null;
+  let selectedIndex = -1;
+  let isOpen = false;
+  let changeHandler = typeof onChange === 'function' ? onChange : null;
+
+  const labelEl = h('span', { class: 'menu-select-label' });
+  const trigger = h(
+    'button',
+    {
+      class: 'menu-select-trigger',
+      type: 'button',
+      'aria-haspopup': 'listbox',
+      'aria-expanded': 'false',
+      'aria-label': ariaLabel || placeholder,
+      disabled: Boolean(disabled),
+    },
+    labelEl,
+    icon('chevronDown', 15, 'menu-select-arrow'),
+  );
+  const menu = h('div', {
+    class: 'menu-select-menu hidden',
+    role: 'listbox',
+    'aria-label': ariaLabel || placeholder,
+  });
+  const root = h('div', { class: `menu-select ${className}`.trim() }, trigger, menu);
+
+  function normalizeOptions(list) {
+    return (Array.isArray(list) ? list : []).map((opt) => {
+      if (opt && typeof opt === 'object') {
+        return {
+          value: String(opt.value ?? ''),
+          label: String(opt.label ?? opt.value ?? ''),
+          disabled: Boolean(opt.disabled),
+        };
+      }
+      return { value: String(opt ?? ''), label: String(opt ?? ''), disabled: false };
+    });
+  }
+
+  function paintLabel() {
+    const selected = selectedIndex >= 0 ? items[selectedIndex] : null;
+    labelEl.textContent = selected ? selected.label : placeholder;
+    labelEl.classList.toggle('is-placeholder', !selected);
+    trigger.title = selected ? selected.label : placeholder;
+    root.classList.toggle('has-value', Boolean(selected));
+  }
+
+  function onDocPointerDown(e) {
+    if (root.contains(e.target)) return;
+    closeMenu();
+  }
+
+  function onDocKeyDown(e) {
+    if (!isOpen) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closeMenu({ restoreFocus: true });
+    } else if (e.key === 'Tab') {
+      closeMenu({ restoreFocus: true });
+    }
+  }
+
+  function onViewportChange(e) {
+    if (e?.target && menu.contains(e.target)) return;
+    closeMenu();
+  }
+
+  function closeMenu({ restoreFocus = false } = {}) {
+    if (!isOpen) return;
+    isOpen = false;
+    menu.classList.add('hidden');
+    menu.classList.remove('is-up');
+    root.classList.remove('is-open');
+    trigger.setAttribute('aria-expanded', 'false');
+    document.removeEventListener('pointerdown', onDocPointerDown, true);
+    document.removeEventListener('keydown', onDocKeyDown, true);
+    window.removeEventListener('resize', onViewportChange);
+    window.removeEventListener('scroll', onViewportChange, true);
+    if (openMenuSelect === api) openMenuSelect = null;
+    if (restoreFocus) trigger.focus();
+  }
+
+  function positionMenu() {
+    menu.classList.remove('is-up');
+    const rect = trigger.getBoundingClientRect();
+    const menuHeight = menu.offsetHeight;
+    const margin = 10;
+    const spaceBelow = window.innerHeight - rect.bottom;
+    if (spaceBelow < menuHeight + margin && rect.top > menuHeight + margin) {
+      menu.classList.add('is-up');
+    }
+  }
+
+  function renderOptions() {
+    if (!items.length) {
+      menu.replaceChildren(h('div', { class: 'menu-select-empty' }, 'No options available'));
+      return;
+    }
+    menu.replaceChildren(
+      ...items.map((opt, index) => {
+        const selected = index === selectedIndex;
+        return h(
+          'button',
+          {
+            class: `menu-select-option ${selected ? 'is-selected' : ''} ${opt.disabled ? 'is-disabled' : ''}`.trim(),
+            type: 'button',
+            role: 'option',
+            'aria-selected': selected ? 'true' : 'false',
+            disabled: opt.disabled,
+            tabindex: '-1',
+            title: opt.label,
+            onclick: () => chooseIndex(index),
+          },
+          h('span', { class: 'menu-select-option-text' }, opt.label),
+          h('span', { class: 'menu-select-check' }, selected ? icon('check', 14) : null),
+        );
+      }),
+    );
+  }
+
+  function chooseIndex(index) {
+    const opt = items[index];
+    if (!opt || opt.disabled) return;
+    const changed = currentValue !== opt.value;
+    currentValue = opt.value;
+    selectedIndex = index;
+    paintLabel();
+    closeMenu({ restoreFocus: true });
+    if (changed && changeHandler) changeHandler(opt.value, opt);
+  }
+
+  function openMenu() {
+    if (trigger.disabled || isOpen) return;
+    if (openMenuSelect && openMenuSelect !== api) openMenuSelect.close();
+    isOpen = true;
+    openMenuSelect = api;
+    renderOptions();
+    menu.classList.remove('hidden');
+    root.classList.add('is-open');
+    trigger.setAttribute('aria-expanded', 'true');
+    positionMenu();
+    document.addEventListener('pointerdown', onDocPointerDown, true);
+    document.addEventListener('keydown', onDocKeyDown, true);
+    window.addEventListener('resize', onViewportChange);
+    window.addEventListener('scroll', onViewportChange, true);
+    const focusTarget =
+      menu.querySelector('.menu-select-option[aria-selected="true"]:not(:disabled)') ||
+      menu.querySelector('.menu-select-option:not(:disabled)');
+    if (focusTarget) focusTarget.focus({ preventScroll: true });
+  }
+
+  trigger.addEventListener('click', () => {
+    if (isOpen) closeMenu();
+    else openMenu();
+  });
+  trigger.addEventListener('keydown', (e) => {
+    if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && !isOpen) {
+      e.preventDefault();
+      openMenu();
+    }
+  });
+  menu.addEventListener('keydown', (e) => {
+    const opts = [...menu.querySelectorAll('.menu-select-option:not(:disabled)')];
+    if (!opts.length) return;
+    const current = opts.indexOf(document.activeElement);
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      opts[(current + 1) % opts.length].focus({ preventScroll: true });
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      opts[(current - 1 + opts.length) % opts.length].focus({ preventScroll: true });
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      opts[0].focus({ preventScroll: true });
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      opts[opts.length - 1].focus({ preventScroll: true });
+    }
+  });
+
+  const api = {
+    root,
+    trigger,
+    setOptions(nextOptions, { value: nextValue = currentValue } = {}) {
+      items = normalizeOptions(nextOptions);
+      if (nextValue === null || nextValue === undefined) {
+        currentValue = null;
+        selectedIndex = -1;
+      } else {
+        const wanted = String(nextValue);
+        selectedIndex = items.findIndex((opt) => opt.value === wanted);
+        currentValue = selectedIndex >= 0 ? wanted : null;
+      }
+      paintLabel();
+      if (isOpen) renderOptions();
+    },
+    setValue(nextValue) {
+      if (nextValue === null || nextValue === undefined) {
+        currentValue = null;
+        selectedIndex = -1;
+      } else {
+        const wanted = String(nextValue);
+        selectedIndex = items.findIndex((opt) => opt.value === wanted);
+        currentValue = selectedIndex >= 0 ? wanted : null;
+      }
+      paintLabel();
+      if (isOpen) renderOptions();
+    },
+    getValue() {
+      return currentValue;
+    },
+    setOnChange(fn) {
+      changeHandler = typeof fn === 'function' ? fn : null;
+    },
+    setDisabled(flag) {
+      trigger.disabled = Boolean(flag);
+      if (trigger.disabled) closeMenu();
+    },
+    close() {
+      closeMenu();
+    },
+    destroy() {
+      closeMenu();
+      root.remove();
+    },
+  };
+
+  api.setOptions(options, { value });
+  return api;
+}
+
 /* ------------------------------- shared builders ------------------------------ */
 
 export function cardEl(

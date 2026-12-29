@@ -288,3 +288,29 @@ Running log of changes shipped each session.
 ### Decisions / open follow-ups
 
 - Commit on `main`; no push/deploy unless requested.
+
+## 2026-12-29 — Watch/title UI polish (custom menus, under-player Report, inline dates, `!` pref notes)
+
+### What changed
+
+- **`public/js/ui.js`** — added `createMenuSelect({ className, ariaLabel, placeholder, options, value, onChange, disabled })`: site-styled listbox replacement for native `<select>` with ARIA listbox/option semantics, keyboard navigation (Arrows/Home/End/Escape/Tab), outside pointerdown/scroll/resize dismiss, viewport flip above trigger, single-open-menu coordination, and `setOptions`/`setValue`/`getValue`/`setOnChange`/`setDisabled`/`close`/`destroy` APIs.
+- **`public/js/views.js`** — replaced native season/source selects with `createMenuSelect`:
+  - Title-page series season picker and watch episode-strip season picker (`.season-select`).
+  - Main local/embed source picker and per-Stremio-addon source pickers (`.source-select`, `.source-addon-select`), synced via `setValue(null)` for non-owning menus and closed on view teardown.
+  - `buildSeriesSection` now receives the detail view's `signal` (fixes latent `ac` `ReferenceError` in the old season change handler); season loading refactored into `loadSeason()`.
+- **Under-player Report**: moved Report from `.watch-top` to `.embed-tool.watch-report-btn` in `.watch-underbar` beside download + embed helper buttons; `.watch-top-right` only holds Prev/Next for series; underbar hides only when no active source exists.
+- **Dates in about meta**: watch `.watch-about-meta` now starts with `Released <date>` (movies / series fallback) or `Aired <date>` (current episode) before runtime/rating/genres; removed separate `.watch-ep-meta` block.
+- **Preference notes behind `!`**: `.source-meta` badges include an inline `.source-pref-trigger` `!` button inside `.source-pref-wrap` when `preferenceNotes()` is non-empty; clicking toggles a fixed `.source-pref-note` popover with one `<p>` per note, positioned/flipped within viewport and closed on outside pointerdown, Escape, resize/scroll, source change or popover cleanup.
+- **`public/css/app.css`** — `.menu-select*` styles (trigger, arrow rotation, popover, options, check, empty state), `.source-pref-*` trigger/popover styles, removed `.watch-ep-meta`; section-head sizing updated for `.menu-select`.
+- **Docs** — `README.md`, `architecture.md`, this file.
+
+### Verification
+
+- `npm test`: 135/135 pass.
+- Playwright smoke (`/tmp/opencode/smoke-ui.mjs`) against local server + fixture: detail season switch via custom menu, watch source selection via custom menu, Report under player + report modal opens, release/aired dates in `.watch-about-meta` with no `.watch-ep-meta`, `!` preference popover hidden/shown/Escape, watch season menu navigation. Screenshots `/tmp/opencode/watch-menu.png` and `/tmp/opencode/watch-note.png` inspected.
+- `git diff --check` clean.
+
+### Decisions / open follow-ups
+
+- Custom menu popover is constrained to the trigger width and truncates long labels with `title` tooltips.
+- Commit on `main`; no push/deploy unless requested.
