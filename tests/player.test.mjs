@@ -9,14 +9,17 @@ import {
   downloadFileName,
   downloadFileTarget,
   fallbackTransportAfter,
+  isCodecFailureReason,
   isSafeMediaUrl,
   loadDashLibrary,
   loadHlsLibrary,
   manifestPlaybackUrl,
+  mediaErrorMessage,
   needsDirectConsent,
   sourceCodecsSupported,
   resolvePendingConsent,
   safeDirectUrl,
+  saverCapLevel,
   saverProfile,
   shouldFallbackToProxy,
   sourcePlaybackUrl,
@@ -78,6 +81,69 @@ test('directPlaybackUrl accepts only safe, separate direct URLs on direct source
   assert.equal(isSafeMediaUrl('java\tscript:alert(1)'), false);
   assert.equal(isSafeMediaUrl(' data:text/html,x'), false);
   assert.equal(isSafeMediaUrl('blob:https://example.com/1'), true);
+});
+
+test('safeDirectUrl blocks private/loopback IPv4/IPv6 and NAT64/mapped ranges without false-positive hostnames', () => {
+  // Public hostnames that merely start with fc/fd/fe8 must stay allowed.
+  for (const url of [
+    'https://fcdn.example.com/movie.mp4',
+    'https://fdn.example.com/movie.mp4',
+    'https://fe8.example.com/movie.mp4',
+    'https://8.8.8.8/movie.mp4',
+    'https://[2606:4700:4700::1111]/movie.mp4',
+    'https://[2002:808:808::1]/movie.mp4',
+  ]) {
+    assert.notEqual(safeDirectUrl(url), '', url);
+  }
+  for (const url of [
+    'https://127.0.0.1/movie.mp4',
+    'https://0.0.0.0/movie.mp4',
+    'https://10.1.2.3/movie.mp4',
+    'https://172.16.0.1/movie.mp4',
+    'https://192.168.1.5/movie.mp4',
+    'https://169.254.169.254/movie.mp4',
+    'https://100.64.0.1/movie.mp4',
+    'https://224.0.0.1/movie.mp4',
+    'https://[::]/movie.mp4',
+    'https://[::1]/movie.mp4',
+    'https://[fc00::1]/movie.mp4',
+    'https://[fd12:3456::1]/movie.mp4',
+    'https://[fe80::1]/movie.mp4',
+    'https://[fec0::1]/movie.mp4',
+    'https://[ff02::1]/movie.mp4',
+    'https://[::ffff:127.0.0.1]/movie.mp4',
+    'https://[::ffff:10.0.0.1]/movie.mp4',
+    'https://[::ffff:8.8.8.8]/movie.mp4',
+    'https://[64:ff9b::808:808]/movie.mp4',
+    'https://[64:ff9b:1::1]/movie.mp4',
+    'https://[2002:7f00:0001::1]/movie.mp4',
+  ]) {
+    assert.equal(safeDirectUrl(url), '', url);
+  }
+  // Loopback http remains a literal-loopback dev-only exception.
+  assert.equal(safeDirectUrl('http://[::1]:9000/movie.mp4'), 'http://[::1]:9000/movie.mp4');
+  assert.equal(safeDirectUrl('http://localhost.:9000/movie.mp4'), 'http://localhost.:9000/movie.mp4');
+  assert.equal(safeDirectUrl('http://[::ffff:127.0.0.1]/movie.mp4'), '');
+  assert.equal(safeDirectUrl('http://192.168.1.5/movie.mp4'), '');
+});
+
+test('mediaErrorMessage and isCodecFailureReason distinguish codec failures from transport failures', () => {
+  assert.equal(mediaErrorMessage(3), 'format not supported');
+  assert.equal(mediaErrorMessage(4), 'source unreachable');
+  assert.equal(mediaErrorMessage(2), 'source unreachable');
+  assert.equal(mediaErrorMessage(undefined), 'source unreachable');
+  for (const reason of [
+    'codec not supported by this browser',
+    'format not supported',
+    'DASH format not supported',
+    'HLS is not supported in this browser',
+    'DASH is not supported in this browser',
+  ]) {
+    assert.equal(isCodecFailureReason(reason), true, reason);
+  }
+  for (const reason of ['source unreachable', 'stream stalled', 'HLS network errors', '', null]) {
+    assert.equal(isCodecFailureReason(reason), false, String(reason));
+  }
 });
 
 test('downloadFileTarget exposes only single-file direct sources and adds dl=1 to proxy URLs', () => {
@@ -366,27 +432,64 @@ test('saverProfile caps quality and skips autoplay on saver signals only', () =>
   });
 });
 
+test('saverCapLevel picks highest level <= cap or lowest available level above cap', () => {
+  assert.equal(saverCapLevel([], 720), -1);
+  assert.equal(saverCapLevel(null, 720), -1);
+  assert.equal(saverCapLevel([{ height: 1080 }, { height: 720 }, { height: 480 }], 720), 1);
+  assert.equal(saverCapLevel([{ height: 480 }, { height: 1080 }, { height: 720 }], 720), 2);
+  assert.equal(saverCapLevel([{ height: 1080 }, { height: 720 }], 480), 1);
+  assert.equal(saverCapLevel([{ height: 1080 }, { height: 720 }], 0), -1);
+  assert.equal(
+    saverCapLevel([{ height: 0, bitrate: 5000 }, { height: 0, bitrate: 2000 }], 480),
+    1,
+  );
+  assert.equal(saverCapLevel([{}], 480), 0);
+  // Unordered renditions: highest eligible is chosen by height, not index.
+  assert.equal(
+    saverCapLevel([{ height: 360 }, { height: 1080 }, { height: 720 }, { height: 480 }], 720),
+    2,
+  );
+});
+
 function fakeWindowWithScript(behavior) {
   const scripts = [];
   const win = {
     Hls: undefined,
     document: {
       createElement: (tag) => {
-        const listeners = {};
+        const listeners = new Map();
         const script = {
           tag,
           src: '',
           defer: false,
+          removed: false,
+          parentNode: null,
           addEventListener: (type, fn) => {
-            listeners[type] = fn;
+            listeners.set(type, fn);
           },
-          fire: (type) => listeners[type]?.(),
+          removeEventListener: (type, fn) => {
+            if (listeners.get(type) === fn) listeners.delete(type);
+          },
+          fire: (type) => listeners.get(type)?.(),
+          listenerCount: () => listeners.size,
+          remove: () => {
+            script.removed = true;
+            script.parentNode = null;
+          },
         };
         scripts.push(script);
         return script;
       },
       head: {
-        appendChild: (script) => behavior(script),
+        appendChild: (script) => {
+          script.parentNode = {
+            removeChild: () => {
+              script.removed = true;
+              script.parentNode = null;
+            },
+          };
+          behavior(script);
+        },
       },
       documentElement: { appendChild: () => {} },
     },
@@ -422,6 +525,70 @@ test('loadHlsLibrary: cached ctor, shared in-flight load, null on error', async 
 test('loadHlsLibrary resolves null without a DOM', async () => {
   assert.equal(await loadHlsLibrary({}), null);
   assert.equal(await loadHlsLibrary(undefined), null);
+});
+
+test('loadHlsLibrary clears failed loads, removes scripts/listeners and retries', async () => {
+  // Load event without a global resolves null, removes script/listeners and clears cache.
+  const missing = fakeWindowWithScript(() => {});
+  const pMissing = loadHlsLibrary(missing.win);
+  missing.scripts[0].fire('load');
+  assert.equal(await pMissing, null);
+  assert.equal(missing.scripts[0].removed, true);
+  assert.equal(missing.scripts[0].listenerCount(), 0);
+  const retry = loadHlsLibrary(missing.win);
+  assert.notEqual(retry, pMissing);
+  assert.equal(missing.scripts.length, 2);
+  const ctor = function RetryHls() {};
+  missing.win.Hls = ctor;
+  missing.scripts[1].fire('load');
+  assert.equal(await retry, ctor);
+  assert.equal(missing.scripts[1].removed, false);
+
+  // Script error cleans up and allows a later retry.
+  const failing = fakeWindowWithScript(() => {});
+  const pErr = loadHlsLibrary(failing.win);
+  failing.scripts[0].fire('error');
+  assert.equal(await pErr, null);
+  assert.equal(failing.scripts[0].removed, true);
+  assert.equal(failing.scripts[0].listenerCount(), 0);
+  const again = loadHlsLibrary(failing.win);
+  assert.equal(failing.scripts.length, 2);
+  failing.scripts[1].fire('error');
+  assert.equal(await again, null);
+
+  // Loader caches are per window.
+  const a = fakeWindowWithScript(() => {});
+  const b = fakeWindowWithScript(() => {});
+  const pa = loadHlsLibrary(a.win);
+  const pb = loadHlsLibrary(b.win);
+  assert.notEqual(pa, pb);
+  assert.equal(a.scripts.length, 1);
+  assert.equal(b.scripts.length, 1);
+  const ctorA = function HlsA() {};
+  const ctorB = function HlsB() {};
+  a.win.Hls = ctorA;
+  b.win.Hls = ctorB;
+  a.scripts[0].fire('load');
+  b.scripts[0].fire('load');
+  assert.equal(await pa, ctorA);
+  assert.equal(await pb, ctorB);
+});
+
+test('loadHlsLibrary times out after 15s and cleans up', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const stalled = fakeWindowWithScript(() => {});
+  const pending = loadHlsLibrary(stalled.win);
+  t.mock.timers.tick(15000);
+  assert.equal(await pending, null);
+  assert.equal(stalled.scripts[0].removed, true);
+  assert.equal(stalled.scripts[0].listenerCount(), 0);
+  // Cache was cleared so a subsequent source switch can retry.
+  const retry = loadHlsLibrary(stalled.win);
+  assert.equal(stalled.scripts.length, 2);
+  const ctor = function LateHls() {};
+  stalled.win.Hls = ctor;
+  stalled.scripts[1].fire('load');
+  assert.equal(await retry, ctor);
 });
 
 /* ------------------------------------------------------------------ */
@@ -535,6 +702,35 @@ test('sourceCodecsSupported expands bare ffprobe FourCC tags to playable codec s
   );
 });
 
+test('sourceCodecsSupported expands bare hvc1/hev1 FourCC tags to full HEVC codec strings', () => {
+  const fullOnly = (mime) => (/codecs="(hvc1|hev1)\.\d/.test(mime) ? 'probably' : '');
+  const seen = [];
+  const env = {
+    canPlayType: (mime) => {
+      seen.push(mime);
+      return fullOnly(mime);
+    },
+    mediaSource: { isTypeSupported: (mime) => fullOnly(mime) !== '' },
+  };
+  for (const tag of ['hvc1', 'hev1']) {
+    seen.length = 0;
+    const source = { codecs: { video: [{ name: 'hevc', tag }] } };
+    assert.equal(sourceCodecsSupported(source, env), true, tag);
+    assert.ok(seen.length > 0, tag);
+    assert.ok(
+      seen.every((mime) => /^video\/mp4; codecs="(hvc1|hev1)\.\d/.test(mime)),
+      `bare ${tag} expanded: ${seen.join(' | ')}`,
+    );
+  }
+  // Dotted tags are preserved (lowercased like all ffprobe codec tags).
+  seen.length = 0;
+  assert.equal(
+    sourceCodecsSupported({ codecs: { video: [{ name: 'hevc', tag: 'hev1.1.6.l120.b0' }] } }, env),
+    true,
+  );
+  assert.deepEqual(seen, ['video/mp4; codecs="hev1.1.6.l120.b0"']);
+});
+
 test('sourceCodecsSupported does not accept H.264 via a VP8/Vorbis fallback', () => {
   const onlyVp8 = fakeEnv({
     canPlay: (mime) => (mime.includes('vp8') || mime.includes('vorbis') ? 'probably' : ''),
@@ -588,6 +784,40 @@ test('classifyDashError maps dash.js 5.x DashJSError codes to fail-fast reasons'
   assert.deepEqual(classifyDashError(null), { fail: false, reason: 'DASH error' });
 });
 
+test('classifyDashError keeps structured media codes ahead of URL keyword false positives', () => {
+  // Media error code 15 with a fragment URL containing key/manifest/parse stays media.
+  const url = 'https://cdn.example/key/manifest/parse.m4s?key=1';
+  const media = classifyDashError({ error: { code: 15, message: `Failed to load ${url}` } });
+  assert.equal(media.fail, true);
+  assert.equal(media.reason, `DASH Failed to load ${url}`);
+  assert.notEqual(media.reason, 'DASH manifest not supported');
+  // Capability code wins even when the message mentions manifest.
+  assert.deepEqual(classifyDashError({ error: { code: 23, message: 'manifest key unsupported' } }), {
+    fail: true,
+    reason: 'DASH format not supported',
+  });
+  // Legacy download payloads keep their message.
+  assert.deepEqual(
+    classifyDashError({ error: 'download', event: { message: 'GET https://cdn/key/seg.m4s failed' } }),
+    { fail: true, reason: 'DASH GET https://cdn/key/seg.m4s failed' },
+  );
+  // Unknown code: URLs are stripped before keyword heuristics.
+  const transient = classifyDashError({
+    error: { code: 99, message: `request failed for ${url}` },
+  });
+  assert.equal(transient.fail, false);
+  assert.equal(transient.reason, `request failed for ${url}`);
+  // Plain keyword messages still classify without a known code.
+  assert.deepEqual(classifyDashError({ error: { code: 99, message: 'manifest fetch failed' } }), {
+    fail: true,
+    reason: 'DASH manifest not supported',
+  });
+  assert.deepEqual(classifyDashError({ error: { code: 99, message: 'DRM key system missing' } }), {
+    fail: true,
+    reason: 'DASH format not supported',
+  });
+});
+
 test('DASH scheduling follows native play/pause without a manual gate', () => {
   const src = fs.readFileSync(new URL('../public/js/player.js', import.meta.url), 'utf8');
   // dash.js stops scheduling while the video is paused when this setting is
@@ -602,6 +832,104 @@ test('DASH scheduling follows native play/pause without a manual gate', () => {
   // Fatal DASH errors while hidden are remembered and applied on return.
   assert.match(src, /if \(isPageHidden\(\)\) \{[\s\S]{0,220}pendingDashError = info\.reason/);
   assert.match(src, /if \(pendingDashError\) \{[\s\S]{0,220}failCurrent\(reason\)/);
+});
+
+test('player HLS lifecycle loads only on play, stops on pause/ended/hidden and refills retry budgets', () => {
+  const src = fs.readFileSync(new URL('../public/js/player.js', import.meta.url), 'utf8');
+  assert.match(src, /capLevelToPlayerSize: !saver\.capHeight/);
+  assert.match(src, /if \(instance\.capLevelToPlayerSize\) instance\.capLevelToPlayerSize = false/);
+  assert.match(
+    src,
+    /video\.addEventListener\(\s*'play',\s*\(\) => \{\s*if \(hls\) startHlsLoad\(\);/,
+  );
+  const starts = src.match(/if \(hls\) startHlsLoad\(\);/g) || [];
+  assert.equal(starts.length, 1, 'HLS loading starts only from the play event');
+  assert.match(
+    src,
+    /video\.addEventListener\(\s*'pause',\s*\(\) => \{\s*if \(hls\) stopHlsLoad\(\);/,
+  );
+  assert.match(
+    src,
+    /video\.addEventListener\(\s*'ended',\s*\(\) => \{\s*if \(mode !== 'video'\) return;\s*if \(hls\) stopHlsLoad\(\);/,
+  );
+  assert.match(
+    src,
+    /video\.addEventListener\(\s*'playing',\s*\(\) => \{\s*noteStallProgress\(\);\s*userPaused = false;\s*if \(hls\) hlsMediaRetries = 0;/,
+  );
+  assert.match(
+    src,
+    /instance\.on\(Hls\.Events\.FRAG_LOADED, \(\) => \{\s*if \(hls !== instance \|\| destroyed\) return;\s*hlsNetworkErrors = 0;\s*hlsNetworkRetries = 0;/,
+  );
+  assert.match(
+    src,
+    /if \(isPageHidden\(\)\) \{\s*resetStallClock\(\);\s*if \(data\.fatal && !pendingHlsError\) \{\s*pendingHlsError = \{ type: errorType, details: data\.details \|\| 'HLS error' \};/,
+  );
+  assert.match(
+    src,
+    /if \(pendingHlsError\) \{[\s\S]{0,500}recoverHlsError\(pending\.type\)[\s\S]{0,120}failCurrent\(pending\.details \|\| 'HLS error'\)/,
+  );
+  assert.ok((src.match(/pendingHlsError = null;/g) || []).length >= 3, 'pending HLS error clears on teardown and destroy');
+});
+
+test('player visibility, error, replay, countdown and consent guards stay in place', () => {
+  const src = fs.readFileSync(new URL('../public/js/player.js', import.meta.url), 'utf8');
+  assert.match(src, /failCurrent\(mediaErrorMessage\(code\)\)/);
+
+  const visStart = src.indexOf('function handleVisibilityChange()');
+  const visEnd = src.indexOf("document.addEventListener('visibilitychange'", visStart);
+  assert.ok(visStart >= 0 && visEnd > visStart);
+  const visBlock = src.slice(visStart, visEnd);
+  assert.match(visBlock, /wasPlayingWhenHidden =[\s\S]{0,260}state === 'playing'/);
+  assert.match(
+    visBlock,
+    /const shouldResume =[\s\S]{0,360}!root\.classList\.contains\('is-ended'\)/,
+  );
+  assert.match(visBlock, /if \(pendingHlsError\)/);
+  assert.doesNotMatch(visBlock, /startHlsLoad\(\)/);
+  assert.doesNotMatch(visBlock, /if \(hls\) startHlsLoad/);
+
+  const replayStart = src.indexOf('function replay()');
+  const replayEnd = src.indexOf('function goNext()', replayStart);
+  assert.ok(replayStart >= 0 && replayEnd > replayStart);
+  const replayBlock = src.slice(replayStart, replayEnd);
+  assert.match(replayBlock, /if \(destroyed\) return;/);
+  assert.match(replayBlock, /attemptPlayback\(\);/);
+  assert.doesNotMatch(replayBlock, /video\.play\(\)/);
+  assert.doesNotMatch(replayBlock, /startHlsLoad/);
+
+  const setStart = src.indexOf('setAdjacentEpisodes(episodes = {})');
+  const setEnd = src.indexOf('addSources(extra', setStart);
+  assert.ok(setStart >= 0 && setEnd > setStart);
+  const setBlock = src.slice(setStart, setEnd);
+  assert.match(
+    setBlock,
+    /if \(!next\) \{\s*stopCountdown\(\);\s*nextOverlay\.classList\.add\('hidden'\);\s*if \(root\.classList\.contains\('is-ended'\) && !navigated\) \{\s*replayOverlay\.classList\.remove\('hidden'\);/,
+  );
+
+  const tickerStart = src.indexOf('function startCountdownTicker()');
+  const tickerEnd = src.indexOf('function beginEndCountdown()', tickerStart);
+  assert.ok(tickerStart >= 0 && tickerEnd > tickerStart);
+  const tickerBlock = src.slice(tickerStart, tickerEnd);
+  assert.match(tickerBlock, /if \(!next\) \{\s*nextOverlay\.classList\.add\('hidden'\);/);
+
+  const hideStart = src.indexOf('function hideDirectConsent(');
+  const hideEnd = src.indexOf('function showDirectConsent(', hideStart);
+  assert.ok(hideStart >= 0 && hideEnd > hideStart);
+  const hideBlock = src.slice(hideStart, hideEnd);
+  assert.match(hideBlock, /const wasOpen =/);
+  assert.match(hideBlock, /target\.isConnected !== false/);
+  assert.match(hideBlock, /root\.classList\.remove\('is-idle'\)/);
+  assert.match(hideBlock, /if \(root\.dataset\.state === 'consent'\) root\.dataset\.state = 'idle';/);
+  assert.match(hideBlock, /video\.classList\.remove\('hidden'\)/);
+  assert.match(src, /consentReturnFocus =[\s\S]{0,200}!inOverlay/);
+  assert.match(src, /hideDirectConsent\(\);\s*if \(!resolved\) return;\s*loadSource\(resolved\.index/);
+
+  const toggleStart = src.indexOf('function togglePlay()');
+  const toggleEnd = src.indexOf('function seekTo(', toggleStart);
+  assert.ok(toggleStart >= 0 && toggleEnd > toggleStart);
+  const toggleBlock = src.slice(toggleStart, toggleEnd);
+  assert.match(toggleBlock, /state === 'idle' \|\| state === 'consent'/);
+  assert.match(toggleBlock, /!hls && !dash && !video\.getAttribute\('src'\)/);
 });
 
 test('embed reload guards its iframe URL sink before assigning src', () => {
@@ -631,4 +959,21 @@ test('loadDashLibrary: cached namespace, shared in-flight load, null on error', 
 
   assert.equal(await loadDashLibrary({}), null);
   assert.equal(await loadDashLibrary(undefined), null);
+});
+
+test('loadDashLibrary rejects a global missing MediaPlayer and cleans up', async () => {
+  const invalid = fakeWindowWithScript(() => {});
+  invalid.win.dashjs = { MediaPlayer: null };
+  const pending = loadDashLibrary(invalid.win);
+  assert.equal(invalid.scripts.length, 1, 'invalid global still triggers a script load');
+  invalid.scripts[0].fire('load');
+  assert.equal(await pending, null);
+  assert.equal(invalid.scripts[0].removed, true);
+  assert.equal(invalid.scripts[0].listenerCount(), 0);
+  const retry = loadDashLibrary(invalid.win);
+  assert.equal(invalid.scripts.length, 2);
+  const readyDash = { MediaPlayer: { create: () => ({}) } };
+  invalid.win.dashjs = readyDash;
+  invalid.scripts[1].fire('load');
+  assert.equal(await retry, readyDash);
 });

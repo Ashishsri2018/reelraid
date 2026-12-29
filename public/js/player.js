@@ -12,6 +12,7 @@ const HLS_NETWORK_ERROR_LIMIT = 4;
 // a whole film. 30 s lets the radio sleep between saves; pause, pagehide and
 // tab-hide still flush immediately, so resume precision is kept.
 export const PROGRESS_SAVE_MS = 30000;
+const LIBRARY_LOAD_TIMEOUT_MS = 15000;
 
 /* ------------------------- battery / data saver ------------------------- */
 
@@ -58,83 +59,182 @@ function refreshBatterySaver(onUpdate) {
     .catch(() => {});
 }
 
+/**
+ * Pure saver level picker (unit-testable): highest level at or below `cap`,
+ * else the lowest available level so a cap lower than every rendition still
+ * bounds data use (the old code silently left the stream uncapped).
+ */
+export function saverCapLevel(levels, capHeight) {
+  const cap = Number(capHeight) || 0;
+  if (!cap || !Array.isArray(levels) || !levels.length) return -1;
+  let best = -1;
+  let bestHeight = -1;
+  let lowest = -1;
+  let lowestHeight = Infinity;
+  let lowestBitrateIndex = -1;
+  let lowestBitrate = Infinity;
+  levels.forEach((level, i) => {
+    const height = Number(level?.height) || 0;
+    if (height > 0) {
+      if (height <= cap && height > bestHeight) {
+        best = i;
+        bestHeight = height;
+      }
+      if (height < lowestHeight) {
+        lowest = i;
+        lowestHeight = height;
+      }
+    }
+    const bitrate = Number(level?.bitrate);
+    if (Number.isFinite(bitrate) && bitrate > 0 && bitrate < lowestBitrate) {
+      lowestBitrate = bitrate;
+      lowestBitrateIndex = i;
+    }
+  });
+  if (best >= 0) return best;
+  if (lowest >= 0) return lowest;
+  if (lowestBitrateIndex >= 0) return lowestBitrateIndex;
+  return 0;
+}
+
 /** Cap hls.js auto-level selection at the saver's height (no-op without a cap or levels). */
 function applySaverCap(instance) {
   const cap = baseSaver().capHeight;
   if (!instance || !cap || !Array.isArray(instance.levels) || !instance.levels.length) return;
-  let best = -1;
-  instance.levels.forEach((level, i) => {
-    const height = Number(level?.height) || 0;
-    if (height > 0 && height <= cap) best = i;
-  });
-  if (best >= 0) instance.autoLevelCapping = best;
+  const level = saverCapLevel(instance.levels, cap);
+  if (level < 0) return;
+  // hls.js's capLevelToPlayerSize controller re-computes autoLevelCapping on
+  // resize/level updates and would overwrite the saver cap. Disable it before
+  // applying the explicit cap (the setter resets autoLevelCapping, so order matters).
+  try {
+    if (instance.capLevelToPlayerSize) instance.capLevelToPlayerSize = false;
+  } catch {
+    /* instance without the toggle (older hls.js) */
+  }
+  try {
+    instance.autoLevelCapping = level;
+  } catch {
+    /* stream controller not ready */
+  }
 }
 
-/* --------------------- lazy hls.js (on-demand download) --------------------- */
+/* --------------------- lazy hls.js / dash.js (on-demand download) --------------------- */
 
-let hlsScriptPromise = null;
-let dashScriptPromise = null;
+// Per-window in-flight promises so separate windows/tests never share a loader
+// cache, and a settled load never leaves a stale resolved/rejected entry behind.
+const hlsScriptPromises = new WeakMap();
+const dashScriptPromises = new WeakMap();
+
+function removeScriptElement(script) {
+  if (!script) return;
+  try {
+    if (typeof script.remove === 'function') {
+      script.remove();
+      return;
+    }
+    if (script.parentNode && typeof script.parentNode.removeChild === 'function') {
+      script.parentNode.removeChild(script);
+    }
+  } catch {
+    /* best-effort cleanup */
+  }
+}
+
+function loadVendorGlobal(win, { cache, src, read }) {
+  const existing = cache.get(win);
+  if (existing) return existing;
+  let resolveLoad;
+  const promise = new Promise((resolve) => {
+    resolveLoad = resolve;
+  });
+  cache.set(win, promise);
+  let script = null;
+  let timer = null;
+  let settled = false;
+
+  function cleanup() {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (script && typeof script.removeEventListener === 'function') {
+      try {
+        script.removeEventListener('load', onLoad);
+        script.removeEventListener('error', onError);
+      } catch {
+        /* listener already gone */
+      }
+    }
+  }
+
+  function settle(value, removeScript) {
+    if (settled) return;
+    settled = true;
+    cleanup();
+    if (removeScript) removeScriptElement(script);
+    if (cache.get(win) === promise) cache.delete(win);
+    resolveLoad(value);
+  }
+
+  function onLoad() {
+    const value = read(win);
+    settle(value || null, !value);
+  }
+
+  function onError() {
+    settle(null, true);
+  }
+
+  try {
+    script = win.document.createElement('script');
+    script.src = src;
+    script.defer = true;
+    script.addEventListener('load', onLoad, { once: true });
+    script.addEventListener('error', onError, { once: true });
+    timer = setTimeout(() => settle(null, true), LIBRARY_LOAD_TIMEOUT_MS);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    (win.document.head || win.document.documentElement).appendChild(script);
+  } catch {
+    settle(null, true);
+  }
+  return promise;
+}
+
 /**
  * Loads /vendor/hls.min.js only when an HLS source actually needs it (never on
  * browse pages, never for MP4 or native-HLS playback). Returns the Hls ctor or
- * null when unavailable. The promise is cached; a failed load clears it so a
- * later source switch can retry.
+ * null when unavailable. In-flight promises are cached per window and cleared
+ * once settled (including timeout/error) so a later source switch can retry.
  */
 export function loadHlsLibrary(win = typeof window !== 'undefined' ? window : undefined) {
   if (win && win.Hls) return Promise.resolve(win.Hls);
   if (!win || !win.document || typeof win.document.createElement !== 'function') {
     return Promise.resolve(null);
   }
-  if (!hlsScriptPromise) {
-    hlsScriptPromise = new Promise((resolve) => {
-      const script = win.document.createElement('script');
-      script.src = '/vendor/hls.min.js';
-      script.defer = true;
-      script.addEventListener('load', () => resolve(win.Hls || null), { once: true });
-      script.addEventListener(
-        'error',
-        () => {
-          hlsScriptPromise = null;
-          resolve(null);
-        },
-        { once: true },
-      );
-      (win.document.head || win.document.documentElement).appendChild(script);
-    });
-  }
-  return hlsScriptPromise;
+  return loadVendorGlobal(win, {
+    cache: hlsScriptPromises,
+    src: '/vendor/hls.min.js',
+    read: (w) => w.Hls,
+  });
 }
 
 /**
  * Loads /vendor/dashjs.min.js only when a DASH source actually needs it
  * (never on browse pages, never for HLS/native playback). Returns the
  * `dashjs` namespace (`MediaPlayer()` factory + `events`) or null when
- * unavailable.
- * The promise is cached; a failed load clears it so a later switch can retry.
+ * unavailable (including a global missing `MediaPlayer`).
+ * In-flight promises are cached per window and cleared once settled.
  */
 export function loadDashLibrary(win = typeof window !== 'undefined' ? window : undefined) {
   if (win && win.dashjs && win.dashjs.MediaPlayer) return Promise.resolve(win.dashjs);
   if (!win || !win.document || typeof win.document.createElement !== 'function') {
     return Promise.resolve(null);
   }
-  if (!dashScriptPromise) {
-    dashScriptPromise = new Promise((resolve) => {
-      const script = win.document.createElement('script');
-      script.src = '/vendor/dashjs.min.js';
-      script.defer = true;
-      script.addEventListener('load', () => resolve(win.dashjs || null), { once: true });
-      script.addEventListener(
-        'error',
-        () => {
-          dashScriptPromise = null;
-          resolve(null);
-        },
-        { once: true },
-      );
-      (win.document.head || win.document.documentElement).appendChild(script);
-    });
-  }
-  return dashScriptPromise;
+  return loadVendorGlobal(win, {
+    cache: dashScriptPromises,
+    src: '/vendor/dashjs.min.js',
+    read: (w) => (w.dashjs && w.dashjs.MediaPlayer ? w.dashjs : null),
+  });
 }
 
 /* --------------------- codec capability gate --------------------- */
@@ -164,11 +264,16 @@ function mimeCandidatesFor(track, isVideo) {
     ? [mp4(bareTag)]
     : ['avc1.42E01E', 'avc1.4D401F', 'avc1.640028'].map((c) => mp4(c));
   const aac = /^mp4a\./.test(bareTag) ? bareTag : 'mp4a.40.2';
+  // Only dotted HEVC tags are full RFC 6381 codec strings; bare FourCCs
+  // (`hvc1`/`hev1`) must expand or browsers reject the MIME.
+  const hevc = /^(hev1|hvc1)\./.test(bareTag)
+    ? [mp4(bareTag)]
+    : bareTag.startsWith('hev')
+      ? [mp4('hev1.1.6.L120.B0'), mp4('hvc1.1.6.L120.B0')]
+      : [mp4('hvc1.1.6.L120.B0'), mp4('hev1.1.6.L120.B0')];
   const map = {
     h264,
-    hevc: [
-      mp4(/^(hev|hvc)/.test(bareTag) ? bareTag : 'hvc1'),
-    ],
+    hevc,
     // Video-only WebM candidates: an audio codec in the MIME string would make
     // the video gate depend on Vorbis support too.
     vp8: [webm('vp8')],
@@ -282,6 +387,12 @@ const DASH_MEDIA_ERROR_CODES = new Set([15, 16, 17, 18, 19, 20, 21, 26, 27, 28])
  * so failover does not wait for the 3-error cutoff or the 20 s stall watchdog.
  * Other/unknown errors count toward the network-error cutoff.
  */
+function stripDashUrls(message) {
+  return String(message || '')
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi, ' ')
+    .replace(/(^|\s)\/\/[^\s"'<>]+/g, '$1 ');
+}
+
 export function classifyDashError(data) {
   const payload = data && typeof data === 'object' ? data : {};
   const rawError = payload.error;
@@ -291,19 +402,29 @@ export function classifyDashError(data) {
     (rawError && typeof rawError === 'object' ? String(rawError.message || '') : '') ||
     String(payload.event?.message || payload.message || '') ||
     '';
-  if (
-    DASH_MANIFEST_ERROR_CODES.has(code) ||
-    legacyKind === 'manifestError' ||
-    /manifest|parse|unsupported/i.test(message)
-  ) {
-    return { fail: true, reason: 'DASH manifest not supported' };
-  }
-  if (DASH_CAPABILITY_ERROR_CODES.has(code) || /codec|mediasource|drm|key/i.test(message)) {
-    return { fail: true, reason: 'DASH format not supported' };
-  }
-  if (DASH_MEDIA_ERROR_CODES.has(code) || legacyKind === 'download') {
+  const mediaReason = () => {
     const reason = message ? (/^dash\b/i.test(message) ? message : `DASH ${message}`) : 'DASH download failed';
     return { fail: true, reason };
+  };
+  // Structured DashJSError codes take precedence over message keywords: a
+  // fragment URL containing `key`/`manifest`/`parse` must stay a media error.
+  if (DASH_MANIFEST_ERROR_CODES.has(code)) {
+    return { fail: true, reason: 'DASH manifest not supported' };
+  }
+  if (DASH_CAPABILITY_ERROR_CODES.has(code)) {
+    return { fail: true, reason: 'DASH format not supported' };
+  }
+  if (DASH_MEDIA_ERROR_CODES.has(code)) return mediaReason();
+  if (legacyKind === 'manifestError') {
+    return { fail: true, reason: 'DASH manifest not supported' };
+  }
+  if (legacyKind === 'download') return mediaReason();
+  const keywords = stripDashUrls(message);
+  if (/manifest|parse|unsupported/i.test(keywords)) {
+    return { fail: true, reason: 'DASH manifest not supported' };
+  }
+  if (/codec|mediasource|drm|key/i.test(keywords)) {
+    return { fail: true, reason: 'DASH format not supported' };
   }
   return { fail: false, reason: message || 'DASH error' };
 }
@@ -316,27 +437,101 @@ export function classifyDashError(data) {
  */
 export const DIRECT_CONSENT_KEY = 'rr_direct_consent_v1';
 
+function parseIPv4(host) {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!match) return null;
+  const parts = match.slice(1).map(Number);
+  if (parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return parts;
+}
+
+function isPrivateIPv4(parts) {
+  if (!parts) return true;
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  if (a === 169 && b === 254) return true; // link-local
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking
+  if (a >= 224) return true; // multicast, reserved, broadcast
+  return false;
+}
+
+function parseIPv6Words(input) {
+  let text = String(input || '').toLowerCase();
+  if (!text.includes(':')) return null;
+  const zone = text.indexOf('%');
+  if (zone >= 0) text = text.slice(0, zone);
+  const expandToken = (token) => {
+    if (!token) return null;
+    if (token.includes('.')) {
+      const v4 = parseIPv4(token);
+      if (!v4) return null;
+      return [(v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]];
+    }
+    if (!/^[0-9a-f]{1,4}$/.test(token)) return null;
+    return [parseInt(token, 16)];
+  };
+  const double = text.indexOf('::');
+  if (double !== -1) {
+    if (text.indexOf('::', double + 2) !== -1) return null;
+    const leftRaw = text.slice(0, double);
+    const rightRaw = text.slice(double + 2);
+    const left = [];
+    for (const token of leftRaw ? leftRaw.split(':') : []) {
+      const words = expandToken(token);
+      if (!words) return null;
+      left.push(...words);
+    }
+    const right = [];
+    for (const token of rightRaw ? rightRaw.split(':') : []) {
+      const words = expandToken(token);
+      if (!words) return null;
+      right.push(...words);
+    }
+    const missing = 8 - left.length - right.length;
+    if (missing < 1) return null;
+    return [...left, ...new Array(missing).fill(0), ...right];
+  }
+  const words = [];
+  for (const token of text.split(':')) {
+    const expanded = expandToken(token);
+    if (!expanded) return null;
+    words.push(...expanded);
+  }
+  return words.length === 8 ? words : null;
+}
+
+function isPrivateIPv6(host) {
+  const words = parseIPv6Words(host);
+  if (!words) return true; // malformed or non-IPv6 value containing ':'
+  const first = words[0];
+  if ((first & 0xfe00) === 0xfc00) return true; // ULA fc00::/7
+  if ((first & 0xffc0) === 0xfe80) return true; // link-local fe80::/10
+  if ((first & 0xffc0) === 0xfec0) return true; // deprecated site-local
+  if ((first & 0xff00) === 0xff00) return true; // multicast
+  // IPv4-mapped (::ffff:0:0/96) and IPv4-compatible (::/96) addresses.
+  if (words[0] === 0 && words[1] === 0 && words[2] === 0 && words[3] === 0 && words[4] === 0) {
+    if (words[5] === 0 || words[5] === 0xffff) return true;
+  }
+  // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48) prefixes.
+  if (words[0] === 0x0064 && words[1] === 0xff9b && (words[2] === 0 || words[2] === 1)) return true;
+  // 6to4 (2002::/16) encodes an IPv4 address in the next 32 bits.
+  if (first === 0x2002) {
+    const embedded = [(words[1] >> 8) & 255, words[1] & 255, (words[2] >> 8) & 255, words[2] & 255];
+    if (isPrivateIPv4(embedded)) return true;
+  }
+  return false;
+}
+
 function isPrivateOrLocalHost(hostname) {
-  const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (!host) return true;
   if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) return true;
-  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (v4) {
-    const a = Number(v4[1]);
-    const b = Number(v4[2]);
-    const parts = v4.slice(1).map(Number);
-    if (parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
-    if (a === 10 || a === 127 || a === 0) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
-    if (a >= 224) return true;
-    return false;
-  }
-  if (host === '::1' || host.startsWith('fc') || host.startsWith('fd')) return true;
-  if (/^fe[89ab]/.test(host)) return true;
-  if (host.startsWith('::ffff:')) return isPrivateOrLocalHost(host.slice(7));
+  if (host.includes(':')) return isPrivateIPv6(host);
+  const v4 = parseIPv4(host);
+  if (v4) return isPrivateIPv4(v4);
   return false;
 }
 
@@ -360,7 +555,7 @@ export function safeDirectUrl(raw) {
     return url.href;
   }
   if (url.protocol === 'http:') {
-    const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
     if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return url.href;
     return '';
   }
@@ -396,6 +591,29 @@ export function resolvePendingConsent(pending, sources) {
 /** True when a source needs the viewer's approval before any directUrl request is made. */
 export function needsDirectConsent(source, consent = '') {
   return consent !== 'allow' && consent !== 'deny' && Boolean(directPlaybackUrl(source));
+}
+
+/**
+ * Maps HTMLMediaElement.error.code to a user-facing failure reason. Decode
+ * errors (3) are source-codec failures that proxy retries cannot fix; source
+ * not supported / network errors (4/2) still allow transport fallback.
+ */
+export function mediaErrorMessage(code) {
+  return Number(code) === 3 ? 'format not supported' : 'source unreachable';
+}
+
+/**
+ * True for decode/capability failures where retrying the same source through
+ * a manifest-only/full proxy cannot help (codec gate, unsupported HLS/DASH,
+ * native decode error). These fail over immediately without transport retries.
+ */
+export function isCodecFailureReason(reason) {
+  const text = String(reason || '');
+  return (
+    /codec/i.test(text) ||
+    /format not supported/i.test(text) ||
+    /(?:hls|dash)(?: format)? is not supported/i.test(text)
+  );
 }
 
 /**
@@ -544,6 +762,7 @@ export function createPlayer({
   let dash = null;
   let dashNetworkErrors = 0;
   let pendingDashError = '';
+  let pendingHlsError = null; // { type, details } fatal HLS error seen while hidden
   let stallCheckTimer = null;
   let stallLastProgressAt = 0;
   let stallLastTime = 0;
@@ -555,7 +774,6 @@ export function createPlayer({
   let lastSentAt = 0;
   let lastUiSecond = -1;
   let lastUiDuration = -1;
-  let pausedForHidden = false;
   let sentFinal = false;
   let idleTimer = null;
   let resumeTimer = null;
@@ -991,7 +1209,11 @@ export function createPlayer({
   // hidden tabs clear the interval and resume from `countdownLeft` on return.
   function startCountdownTicker() {
     stopCountdown();
-    if (destroyed || navigated || isPageHidden() || !next || countdownLeft <= 0) return;
+    if (!next) {
+      nextOverlay.classList.add('hidden');
+      return;
+    }
+    if (destroyed || navigated || isPageHidden() || countdownLeft <= 0) return;
     nextLabel.textContent = next.label;
     nextCount.textContent = `Playing in ${countdownLeft}s`;
     nextOverlay.classList.remove('hidden');
@@ -1386,8 +1608,8 @@ export function createPlayer({
     idleTimer = null;
     failNextIndex = -1;
     wasPlayingWhenHidden = false;
-    pausedForHidden = false;
     pendingDashError = '';
+    pendingHlsError = null;
     lastUiSecond = -1;
     lastUiDuration = -1;
     userPaused = false;
@@ -1470,22 +1692,33 @@ export function createPlayer({
   }
 
   function hideDirectConsent({ restoreFocus = true } = {}) {
+    const wasOpen =
+      Boolean(pendingConsent) ||
+      root.dataset.state === 'consent' ||
+      !consentOverlay.classList.contains('hidden');
     pendingConsent = null;
     if (consentTimer) {
       clearTimeout(consentTimer);
       consentTimer = null;
     }
     consentOverlay.classList.add('hidden');
-    if (restoreFocus && consentReturnFocus && typeof consentReturnFocus.focus === 'function') {
-      const target = consentReturnFocus;
-      consentReturnFocus = null;
+    root.classList.remove('is-idle');
+    if (root.dataset.state === 'consent') root.dataset.state = 'idle';
+    video.classList.remove('hidden');
+    const target = consentReturnFocus;
+    consentReturnFocus = null;
+    if (
+      restoreFocus &&
+      wasOpen &&
+      target &&
+      typeof target.focus === 'function' &&
+      target.isConnected !== false
+    ) {
       try {
         target.focus();
       } catch {
         /* element gone */
       }
-    } else {
-      consentReturnFocus = null;
     }
   }
 
@@ -1512,7 +1745,14 @@ export function createPlayer({
     consentText.textContent = `${source.providerName || 'This source'} offers a direct link${host ? ` from ${host}` : ''}. Direct playback loads the stream straight from the provider — the provider URL becomes visible in your browser and the provider sees your IP — and saves Reelraid server bandwidth. Choose “Use full proxy” to route all media through the Reelraid server instead; ${chain}. This choice applies to all direct-capable sources in this tab and is remembered for this tab.`;
     consentOverlay.classList.remove('hidden');
     try {
-      consentReturnFocus = document.activeElement && document.activeElement !== document.body ? document.activeElement : root;
+      const active = document.activeElement;
+      const inOverlay = Boolean(
+        active &&
+          (active === consentOverlay ||
+            (typeof consentOverlay.contains === 'function' && consentOverlay.contains(active))),
+      );
+      consentReturnFocus =
+        active && active !== document.body && !inOverlay ? active : root;
     } catch {
       consentReturnFocus = null;
     }
@@ -1528,12 +1768,9 @@ export function createPlayer({
         consentTimer = null;
         if (!pendingConsent || destroyed) return;
         const resolved = resolvePendingConsent(pendingConsent, sources);
-        const stillPending = pendingConsent;
-        pendingConsent = null;
-        consentOverlay.classList.add('hidden');
+        hideDirectConsent();
         if (!resolved) return;
         loadSource(resolved.index, { auto: true, skipConsent: true });
-        void stillPending;
       }, 15000);
       if (consentTimer && typeof consentTimer.unref === 'function') consentTimer.unref();
     }
@@ -1565,7 +1802,7 @@ export function createPlayer({
     const failedSource = currentSource;
     // Codec rejections are transport-independent: retrying through the proxy
     // cannot make this browser decode the track, so fail over immediately.
-    const codecReason = /codec|format not supported/i.test(String(reason || ''));
+    const codecReason = isCodecFailureReason(reason);
     const attemptedTransport = activeTransport;
     const fallbackState = fallbackStateFor(failedSource);
     const nextTransport = codecReason
@@ -1695,6 +1932,67 @@ export function createPlayer({
     hlsStarted = false;
   }
 
+  // Retries a fatal HLS error once per budget category (budgets refill on a
+  // loaded fragment / actual playing event). Returns false when exhausted.
+  function recoverHlsError(type) {
+    if (!hls || destroyed) return false;
+    if (type === 'network' && hlsNetworkRetries < 1) {
+      hlsNetworkRetries += 1;
+      try {
+        hls.startLoad();
+        hlsStarted = true;
+      } catch {
+        return false;
+      }
+      return true;
+    }
+    if (type === 'media' && hlsMediaRetries < 1) {
+      hlsMediaRetries += 1;
+      try {
+        hls.recoverMediaError();
+      } catch {
+        return false;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  function handlePlaybackRejection(err, attemptAt, attemptSource) {
+    if (destroyed || mediaAttempt !== attemptAt || currentSource !== attemptSource) return;
+    if (err?.name === 'NotAllowedError') {
+      // Autoplay was blocked: make sure a play-event-triggered HLS load stops
+      // before the viewer explicitly presses the big-play button.
+      if (hls) stopHlsLoad();
+      showBigPlay(true);
+      updatePlayButton();
+    } else if (err?.name === 'NotSupportedError') {
+      failCurrent('format not supported');
+    }
+    // AbortError means a newer load()/pause() superseded this attempt — ignore it.
+  }
+
+  // Shared guarded video.play() path: ignores stale attempts after a source
+  // reload, surfaces autoplay blocks as the big-play gate and fails codec
+  // rejections immediately. HLS loading is driven by the actual `play` event.
+  function attemptPlayback() {
+    if (destroyed) return;
+    const attemptAt = mediaAttempt;
+    const attemptSource = currentSource;
+    let attempt;
+    try {
+      attempt = video.play();
+    } catch (err) {
+      handlePlaybackRejection(err, attemptAt, attemptSource);
+      syncStallWatchdog();
+      return;
+    }
+    if (attempt && typeof attempt.catch === 'function') {
+      attempt.catch((err) => handlePlaybackRejection(err, attemptAt, attemptSource));
+    }
+    syncStallWatchdog();
+  }
+
   function tryAutoplay() {
     if (autoplayTried || destroyed) return;
     // A tab opened in the background should not start playing audio/video or
@@ -1716,22 +2014,7 @@ export function createPlayer({
       syncStallWatchdog();
       return;
     }
-    const attemptAt = mediaAttempt;
-    const attemptSource = currentSource;
-    const attempt = video.play();
-    if (attempt && typeof attempt.catch === 'function') {
-      attempt.catch((err) => {
-        if (destroyed || mediaAttempt !== attemptAt || currentSource !== attemptSource) return;
-        if (err?.name === 'NotAllowedError') {
-          showBigPlay(true);
-          updatePlayButton();
-        } else if (err?.name === 'NotSupportedError') {
-          failCurrent('format not supported');
-        }
-        // AbortError means a newer load()/pause() superseded this attempt — ignore it.
-      });
-    }
-    syncStallWatchdog();
+    attemptPlayback();
   }
 
   /* --------------------------- subtitles & quality --------------------------- */
@@ -2288,7 +2571,9 @@ export function createPlayer({
           // Saver mode buffers less far ahead, so pause/quit/seek wastes less data.
           backBufferLength: saver.capHeight ? 10 : 20,
           maxBufferLength: saver.capHeight ? 15 : 30,
-          capLevelToPlayerSize: true,
+          // A saver cap sets autoLevelCapping explicitly; leaving
+          // capLevelToPlayerSize on would let resizes overwrite that cap.
+          capLevelToPlayerSize: !saver.capHeight,
           startLevel: -1,
         });
         hls = instance;
@@ -2307,12 +2592,10 @@ export function createPlayer({
             loadPrefs().pauseWhenHidden !== false &&
             currentSource?.mode !== 'embed'
           ) {
-            pausedForHidden = true;
             updatePlayButton();
             syncStallWatchdog();
             return;
           }
-          if (!baseSaver().skipAutoplay) startHlsLoad();
           tryAutoplay();
         });
         instance.on(Hls.Events.LEVEL_SWITCHED, () => {
@@ -2334,18 +2617,30 @@ export function createPlayer({
         instance.on(Hls.Events.FRAG_LOADED, () => {
           if (hls !== instance || destroyed) return;
           hlsNetworkErrors = 0;
+          hlsNetworkRetries = 0;
           noteStallProgress();
         });
         instance.on(Hls.Events.ERROR, (_evt, data) => {
           if (hls !== instance || destroyed || !data) return;
+          const errorType =
+            data.type === Hls.ErrorTypes.NETWORK_ERROR
+              ? 'network'
+              : data.type === Hls.ErrorTypes.MEDIA_ERROR
+                ? 'media'
+                : 'other';
           // Hidden tabs: never count/fail over (M2) — stall clock + counters reset on return.
-          if (isPageHidden()) { resetStallClock(); return; }
+          // Fatal errors are remembered and recovered/failed on visibility return.
+          if (isPageHidden()) {
+            resetStallClock();
+            if (data.fatal && !pendingHlsError) {
+              pendingHlsError = { type: errorType, details: data.details || 'HLS error' };
+            }
+            return;
+          }
           if (!data.fatal) {
             // Non-fatal network errors can repeat forever while hls.js retries; cut over to the
             // next source once the burst outlasts a couple of retry cycles without a loaded fragment.
-            // A hidden tab may be throttled/suspended — don't count its errors toward failover.
             if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-              if (isPageHidden()) return;
               hlsNetworkErrors += 1;
               if (hlsNetworkErrors >= HLS_NETWORK_ERROR_LIMIT) {
                 failCurrent(data.details || 'HLS network errors');
@@ -2353,21 +2648,7 @@ export function createPlayer({
             }
             return;
           }
-          if (data.type === Hls.ErrorTypes.NETWORK_ERROR && hlsNetworkRetries < 1) {
-            hlsNetworkRetries += 1;
-            try {
-              instance.startLoad();
-              hlsStarted = true;
-            } catch {
-              /* instance gone */
-            }
-            return;
-          }
-          if (data.type === Hls.ErrorTypes.MEDIA_ERROR && hlsMediaRetries < 1) {
-            hlsMediaRetries += 1;
-            instance.recoverMediaError();
-            return;
-          }
+          if (recoverHlsError(errorType)) return;
           failCurrent(data.details || 'HLS error');
         });
         instance.attachMedia(video);
@@ -2418,7 +2699,6 @@ export function createPlayer({
             loadPrefs().pauseWhenHidden !== false &&
             currentSource?.mode !== 'embed'
           ) {
-            pausedForHidden = true;
             updatePlayButton();
             syncStallWatchdog();
             return;
@@ -2510,18 +2790,17 @@ export function createPlayer({
   }
 
   function replay() {
+    if (destroyed) return;
     hideEndOverlays();
     resumePoint = 0;
     loadResume = 0;
     userPaused = false;
-    if (hls) startHlsLoad();
     try {
       video.currentTime = 0;
     } catch {
       /* ignore */
     }
-    const p = video.play();
-    if (p && typeof p.catch === 'function') p.catch(() => showBigPlay(true));
+    attemptPlayback();
     showControls();
   }
 
@@ -2589,6 +2868,7 @@ export function createPlayer({
     () => {
       noteStallProgress();
       userPaused = false;
+      if (hls) hlsMediaRetries = 0;
       setLoading(false);
       showBigPlay(false);
       root.dataset.state = 'playing';
@@ -2612,6 +2892,7 @@ export function createPlayer({
   video.addEventListener(
     'play',
     () => {
+      if (hls) startHlsLoad();
       root.classList.add('is-playing');
       root.dataset.state = 'playing';
       showBigPlay(false);
@@ -2625,6 +2906,7 @@ export function createPlayer({
   video.addEventListener(
     'pause',
     () => {
+      if (hls) stopHlsLoad();
       root.classList.remove('is-playing');
       if (mode === 'video') setLoading(false); // pause during buffering must not leave the spinner up (L19)
       updatePlayButton();
@@ -2678,6 +2960,7 @@ export function createPlayer({
     'ended',
     () => {
       if (mode !== 'video') return;
+      if (hls) stopHlsLoad();
       root.classList.remove('is-playing');
       setLoading(false);
       showBigPlay(false);
@@ -2715,7 +2998,7 @@ export function createPlayer({
       // attempt token also guards a directUrl -> proxy reload of the same source.
       queueMicrotask(() => {
         if (destroyed || mediaAttempt !== attempt || currentSource !== failedSource) return;
-        failCurrent(code === 4 ? 'format not supported' : 'source unreachable');
+        failCurrent(mediaErrorMessage(code));
       });
     },
     sig,
@@ -2739,19 +3022,14 @@ export function createPlayer({
 
   function togglePlay() {
     if (mode !== 'video' || root.classList.contains('is-failed') || root.classList.contains('is-ended')) return;
+    const state = root.dataset.state;
+    if (state === 'idle' || state === 'consent' || state === 'embed') return;
+    if (!currentSource || currentSource.mode === 'embed' || pendingConsent) return;
+    // Nothing loaded yet (e.g. consent dismissed with Escape): ignore playback keys/clicks.
+    if (!hls && !dash && !video.getAttribute('src')) return;
     if (video.paused) {
       userPaused = false;
-      if (hls) startHlsLoad();
-      const attemptAt = mediaAttempt;
-      const attemptSource = currentSource;
-      const p = video.play();
-      if (p && typeof p.catch === 'function') {
-        p.catch((err) => {
-          if (destroyed || mediaAttempt !== attemptAt || currentSource !== attemptSource) return;
-          if (err?.name === 'NotAllowedError') showBigPlay(true);
-          else if (err?.name === 'NotSupportedError') failCurrent('format not supported');
-        });
-      }
+      attemptPlayback();
     } else {
       userPaused = true;
       video.pause();
@@ -2983,11 +3261,15 @@ export function createPlayer({
   function handleVisibilityChange() {
     if (isPageHidden()) {
       const videoSource = mode === 'video' && !destroyed && currentSource?.mode !== 'embed';
+      const state = root.dataset.state;
       wasPlayingWhenHidden =
         videoSource &&
         !video.paused &&
         !video.ended &&
-        !root.classList.contains('is-failed');
+        !userPaused &&
+        state === 'playing' &&
+        !root.classList.contains('is-failed') &&
+        !root.classList.contains('is-ended');
       const inPip = typeof document !== 'undefined' && Boolean(document.pictureInPictureElement);
       if (videoSource && loadPrefs().pauseWhenHidden !== false && !inPip) {
         if (wasPlayingWhenHidden) {
@@ -2999,34 +3281,40 @@ export function createPlayer({
           }
         }
         // Stop segment/manifest fetching while hidden even when playback was
-        // still loading or waiting at the big-play gate.
-        if (hls && hlsStarted) {
-          pausedForHidden = true;
-          stopHlsLoad();
-        }
+        // still loading or waiting at the big-play gate (a pause event also
+        // stops it; HLS only restarts on an actual play event).
+        if (hls) stopHlsLoad();
       }
       // The up-next countdown must not keep waking a hidden tab (L20).
       stopCountdown();
       syncStallWatchdog();
       return;
     }
+    if (pendingHlsError) {
+      const pending = pendingHlsError;
+      pendingHlsError = null;
+      resetStallClock();
+      const canRecover =
+        Boolean(hls) &&
+        !destroyed &&
+        root.dataset.state !== 'consent' &&
+        root.dataset.state !== 'idle' &&
+        !root.classList.contains('is-failed') &&
+        !root.classList.contains('is-ended') &&
+        !video.ended;
+      if (!canRecover || !recoverHlsError(pending.type)) {
+        wasPlayingWhenHidden = false;
+        failCurrent(pending.details || 'HLS error');
+        return;
+      }
+    }
     if (pendingDashError) {
       const reason = pendingDashError;
       pendingDashError = '';
-      pausedForHidden = false;
       wasPlayingWhenHidden = false;
       resetStallClock();
       failCurrent(reason);
       return;
-    }
-    if (pausedForHidden) {
-      pausedForHidden = false;
-      const inPip = typeof document !== 'undefined' && Boolean(document.pictureInPictureElement);
-      // Restart loading unless this was the saver big-play gate (autoplay was
-      // never allowed and the viewer has not pressed play yet).
-      if (hls && !destroyed && !inPip && (wasPlayingWhenHidden || !baseSaver().skipAutoplay)) {
-        startHlsLoad();
-      }
     }
     const shouldResume =
       wasPlayingWhenHidden &&
@@ -3036,38 +3324,30 @@ export function createPlayer({
       !userPaused &&
       !video.ended &&
       !root.classList.contains('is-failed') &&
+      !root.classList.contains('is-ended') &&
+      !pendingConsent &&
       video.paused;
     wasPlayingWhenHidden = false;
     hlsNetworkErrors = 0;
     dashNetworkErrors = 0;
     resetStallClock();
     if (shouldResume) {
-      if (hls) startHlsLoad();
-      const attemptAt = mediaAttempt;
-      const attemptSource = currentSource;
-      const attempt = video.play();
-      if (attempt && typeof attempt.catch === 'function') {
-        attempt.catch((err) => {
-          if (destroyed || mediaAttempt !== attemptAt || currentSource !== attemptSource) return;
-          if (err?.name === 'NotAllowedError') {
-            showBigPlay(true);
-            updatePlayButton();
-          } else if (err?.name === 'NotSupportedError') {
-            failCurrent('format not supported');
-          }
-        });
-      }
+      // HLS restarts via the video `play` event that attemptPlayback triggers.
+      attemptPlayback();
     } else if (
       mode === 'video' &&
       !destroyed &&
       currentSource?.mode !== 'embed' &&
       !autoplayTried &&
+      !pendingConsent &&
+      root.dataset.state === 'loading' &&
+      video.paused &&
       !video.ended &&
       !root.classList.contains('is-failed') &&
+      !root.classList.contains('is-ended') &&
       loading.classList.contains('hidden')
     ) {
       // Tab opened/loaded while hidden: rerun the autoplay gate now that it is visible.
-      if (hls && !baseSaver().skipAutoplay) startHlsLoad();
       tryAutoplay();
     }
     if (
@@ -3160,7 +3440,16 @@ export function createPlayer({
     /** Updates Prev/Next targets when adjacent-season metadata arrives after player creation. */
     setAdjacentEpisodes(episodes = {}) {
       if (destroyed) return;
-      if (Object.hasOwn(episodes, 'next')) next = episodes.next || null;
+      if (Object.hasOwn(episodes, 'next')) {
+        next = episodes.next || null;
+        if (!next) {
+          stopCountdown();
+          nextOverlay.classList.add('hidden');
+          if (root.classList.contains('is-ended') && !navigated) {
+            replayOverlay.classList.remove('hidden');
+          }
+        }
+      }
       if (Object.hasOwn(episodes, 'prev')) prev = episodes.prev || null;
       if (ms) setupMediaSession();
       if (next && root.classList.contains('is-ended') && !navigated) {
@@ -3332,7 +3621,8 @@ export function createPlayer({
       }
       closeMenus({ quiet: true });
       wasPlayingWhenHidden = false;
-      pausedForHidden = false;
+      pendingDashError = '';
+      pendingHlsError = null;
       clearTimeout(idleTimer);
       clearTimeout(resumeTimer);
       stopCountdown();
