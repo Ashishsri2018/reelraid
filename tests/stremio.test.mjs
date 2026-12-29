@@ -454,7 +454,7 @@ test('stream and catalog URLs keep readable colons and encode path segments', ()
 /* Playable filtering and source conversion                            */
 /* ------------------------------------------------------------------ */
 
-test('classifyMediaUrl accepts browser-playable HTTPS HLS/MP4/WebM/MKV and rejects the rest', () => {
+test('classifyMediaUrl accepts browser-playable HTTPS HLS/DASH/MP4/WebM/MKV/MOV and rejects the rest', () => {
   assert.deepEqual(classifyMediaUrl('https://cdn.example/movie.mp4?token=1'), {
     url: 'https://cdn.example/movie.mp4?token=1',
     kind: 'mp4',
@@ -466,6 +466,14 @@ test('classifyMediaUrl accepts browser-playable HTTPS HLS/MP4/WebM/MKV and rejec
     url: 'https://cdn.example/movie.MKV?sig=1',
     kind: 'mkv',
   });
+  assert.deepEqual(classifyMediaUrl('https://cdn.example/movie.mpd?token=1'), {
+    url: 'https://cdn.example/movie.mpd?token=1',
+    kind: 'dash',
+  });
+  assert.deepEqual(classifyMediaUrl('https://cdn.example/movie.mov'), {
+    url: 'https://cdn.example/movie.mov',
+    kind: 'mov',
+  });
   assert.equal(classifyMediaUrl('https://cdn.example/proxy/manifest?token=abc').kind, 'hls');
   assert.equal(classifyMediaUrl('https://cdn.example/manifest').kind, 'hls');
   assert.equal(classifyMediaUrl('https://cdn.example/master').kind, 'hls');
@@ -474,7 +482,7 @@ test('classifyMediaUrl accepts browser-playable HTTPS HLS/MP4/WebM/MKV and rejec
   assert.equal(classifyMediaUrl('http://localhost:8080/dev.mp4').kind, 'mp4');
 
   for (const bad of [
-    'https://cdn.example/movie.mpd',
+    'https://cdn.example/movie.avi',
     'https://cdn.example/file.avi',
     'https://cdn.example/stream/abc123',
     'http://cdn.example/movie.mp4',
@@ -619,7 +627,7 @@ test('sourceFromStream converts playable links, keeps proxy headers and marks pa
     { infoHash: 'abcdef', fileIdx: 0 },
     { externalUrl: 'https://other.example/watch' },
     { ytId: 'dQw4w9WgXcQ' },
-    { url: 'https://cdn.example/manifest.mpd' },
+    { url: 'https://cdn.example/file.avi' },
     { url: 'http://cdn.example/movie.mp4' },
     { url: '' },
     null,
@@ -684,7 +692,7 @@ test('extractPlayableSources filters, deduplicates across seen URLs and enforces
 
   // Rejected links keep scanning until the 300-link scan cap trips.
   const unscannable = Array.from({ length: STREMIO_MAX_STREAM_SCAN + 10 }, () => ({
-    url: 'https://cdn.example/not-playable.mpd',
+    url: 'https://cdn.example/not-playable.avi',
   }));
   const scanCapped = extractPlayableSources({ streams: unscannable }, addon, { seenUrls: new Set() });
   assert.equal(scanCapped.sources.length, 0);

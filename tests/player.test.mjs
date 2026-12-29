@@ -7,8 +7,10 @@ import {
   downloadFileName,
   downloadFileTarget,
   isSafeMediaUrl,
+  loadDashLibrary,
   loadHlsLibrary,
   needsDirectConsent,
+  sourceCodecsSupported,
   resolvePendingConsent,
   safeDirectUrl,
   saverProfile,
@@ -66,6 +68,11 @@ test('downloadFileTarget exposes only single-file direct sources and adds dl=1 t
     href: '/api/proxy?t=signed-token&dl=1',
     ext: 'mkv',
   });
+  assert.deepEqual(downloadFileTarget({ ...directSource, kind: 'mov' }), {
+    href: '/api/proxy?t=signed-token&dl=1',
+    ext: 'mov',
+  });
+  assert.equal(downloadFileTarget({ ...directSource, kind: 'dash' }), null);
   assert.equal(downloadFileTarget({ ...directSource, kind: 'hls' }), null);
   assert.equal(downloadFileTarget({ ...directSource, mode: 'embed', kind: 'embed' }), null);
   assert.equal(downloadFileTarget({ ...directSource, kind: '' }), null);
@@ -260,4 +267,95 @@ test('loadHlsLibrary: cached ctor, shared in-flight load, null on error', async 
 test('loadHlsLibrary resolves null without a DOM', async () => {
   assert.equal(await loadHlsLibrary({}), null);
   assert.equal(await loadHlsLibrary(undefined), null);
+});
+
+/* ------------------------------------------------------------------ */
+/* Codec capability gate + lazy dash.js                                 */
+/* ------------------------------------------------------------------ */
+
+function fakeEnv({ canPlay = () => '', isTypeSupported = () => false } = {}) {
+  return {
+    canPlayType: canPlay,
+    video: { canPlayType: canPlay },
+    mediaSource: { isTypeSupported },
+  };
+}
+
+test('sourceCodecsSupported passes sources without metadata (previous behaviour)', () => {
+  assert.equal(sourceCodecsSupported({ kind: 'mp4' }), true);
+  assert.equal(sourceCodecsSupported({ kind: 'mp4', codecs: null }), true);
+  assert.equal(sourceCodecsSupported(null), true);
+  assert.equal(sourceCodecsSupported({ codecs: { video: [], audio: [] } }), true);
+});
+
+test('sourceCodecsSupported accepts when any video (and audio, if present) is decodable', () => {
+  const env = fakeEnv({
+    canPlay: (mime) => (mime.includes('avc1') || mime.includes('mp4a') ? 'probably' : ''),
+    isTypeSupported: (mime) => mime.includes('avc1') || mime.includes('mp4a'),
+  });
+  const h264 = {
+    kind: 'mp4',
+    codecs: { video: [{ name: 'h264', tag: 'avc1.640028' }], audio: [{ name: 'aac', tag: 'mp4a.40.2' }] },
+  };
+  assert.equal(sourceCodecsSupported(h264, env), true);
+
+  // Multi-track: HEVC alone unsupported, but the H.264 track saves the source.
+  const multi = {
+    kind: 'mp4',
+    codecs: {
+      video: [
+        { name: 'hevc', tag: 'hev1.1.6.L120.B0' },
+        { name: 'h264', tag: 'avc1.640028' },
+      ],
+      audio: [{ name: 'eac3', tag: 'ec-3' }],
+    },
+  };
+  const envMulti = fakeEnv({
+    canPlay: (mime) => (mime.includes('avc1') ? 'probably' : ''),
+    isTypeSupported: (mime) => mime.includes('avc1') || mime.includes('ec-3'),
+  });
+  assert.equal(sourceCodecsSupported(multi, envMulti), true);
+});
+
+test('sourceCodecsSupported rejects HEVC/AC-3-only sources when the browser lacks them', () => {
+  const hevcOnly = {
+    kind: 'mp4',
+    codecs: { video: [{ name: 'hevc', tag: 'hev1.1.6.L120.B0' }], audio: [{ name: 'aac', tag: 'mp4a.40.2' }] },
+  };
+  const noHevc = fakeEnv({
+    canPlay: (mime) => (!mime.includes('hev1') && mime.includes('mp4a') ? 'probably' : ''),
+    isTypeSupported: (mime) => mime.includes('mp4a'),
+  });
+  assert.equal(sourceCodecsSupported(hevcOnly, noHevc), false);
+
+  const ac3Audio = {
+    kind: 'mp4',
+    codecs: { video: [{ name: 'h264', tag: 'avc1.640028' }], audio: [{ name: 'ac3', tag: 'ac-3' }] },
+  };
+  const noAc3 = fakeEnv({
+    canPlay: (mime) => (mime.includes('avc1') ? 'probably' : ''),
+    isTypeSupported: (mime) => mime.includes('avc1'),
+  });
+  assert.equal(sourceCodecsSupported(ac3Audio, noAc3), false);
+});
+
+test('loadDashLibrary: cached namespace, shared in-flight load, null on error', async () => {
+  const readyDash = { MediaPlayer: { create: () => ({}) } };
+  const ready = fakeWindowWithScript(() => {});
+  ready.win.dashjs = readyDash;
+  assert.equal(await loadDashLibrary(ready.win), readyDash);
+  assert.equal(ready.scripts.length, 0);
+
+  const fresh = fakeWindowWithScript(() => {});
+  const p1 = loadDashLibrary(fresh.win);
+  const p2 = loadDashLibrary(fresh.win);
+  assert.equal(p1, p2, 'concurrent callers share the in-flight promise');
+  assert.equal(fresh.scripts.length, 1);
+  assert.equal(fresh.scripts[0].src, '/vendor/dashjs.min.js');
+  fresh.win.dashjs = readyDash;
+  fresh.scripts[0].fire('load');
+  assert.equal(await p1, readyDash);
+
+  assert.equal(await loadDashLibrary({}), null);
+  assert.equal(await loadDashLibrary(undefined), null);
 });

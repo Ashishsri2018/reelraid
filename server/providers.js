@@ -534,7 +534,8 @@ export async function resolveSources(row, { season = null, episode = null } = {}
       outcomes[index] = { skipped: { providerId: p.id, reason: check.detail || 'stream not playable' } };
       continue;
     }
-    const kind = check.kind === 'hls' ? 'hls' : check.kind === 'webm' ? 'webm' : 'mp4';
+    const kind = check.kind || 'mp4';
+    const labelByKind = { hls: 'HLS', dash: 'DASH', webm: 'WebM', mp4: 'MP4', mov: 'MOV', mkv: 'MKV' };
     // Gate on the SANITIZED header set actually embedded in the token (F1):
     // legacy/hand-edited rows with only disallowed/blank headers need no proxy headers.
     const safeHeaders = sanitizeUpstreamHeaders(p.headers);
@@ -546,10 +547,11 @@ export async function resolveSources(row, { season = null, episode = null } = {}
           providerName: p.name,
           mode: 'direct',
           kind,
-          label: check.kind === 'hls' ? 'HLS' : check.kind === 'webm' ? 'WebM' : 'MP4',
+          label: labelByKind[kind] || String(kind).toUpperCase(),
           quality: 'Auto',
           language: p.language || '',
           subtitleLanguages: p.subtitleLanguages || [],
+          ...(check.codecs ? { codecs: check.codecs } : {}),
           url: `/api/proxy?t=${signProxyToken(url, safeHeaders)}`,
           ...(Object.keys(safeHeaders).length === 0 ? { directUrl: url } : {}),
           // Honest label (L14): container-only when ffprobe was unavailable.

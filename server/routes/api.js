@@ -140,6 +140,12 @@ api.get('/art/:kind/:file', (req, res) => {
 
 api.get('/proxy', proxyHandler);
 api.head('/proxy', proxyHandler);
+// DASH path-proxy: /api/proxy/p/<token><suffix> for BaseURL/template refs
+// (dash.js resolves relative refs against the rewritten manifest URL).
+api.get('/proxy/p/:token/*splat', proxyHandler);
+api.head('/proxy/p/:token/*splat', proxyHandler);
+api.get('/proxy/p/:token', proxyHandler);
+api.head('/proxy/p/:token', proxyHandler);
 
 // Everything below gets an anonymous client cookie for watchlist/progress.
 api.use(clientId);

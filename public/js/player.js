@@ -73,6 +73,7 @@ function applySaverCap(instance) {
 /* --------------------- lazy hls.js (on-demand download) --------------------- */
 
 let hlsScriptPromise = null;
+let dashScriptPromise = null;
 /**
  * Loads /vendor/hls.min.js only when an HLS source actually needs it (never on
  * browse pages, never for MP4 or native-HLS playback). Returns the Hls ctor or
@@ -105,9 +106,166 @@ export function loadHlsLibrary(win = typeof window !== 'undefined' ? window : un
 }
 
 /**
- * Custom video player: MP4/WebM/MKV through <video>, HLS through hls.js (or native HLS),
- * optional embed iframes, automatic failover across sources, resume, progress reports,
- * keyboard shortcuts, Picture-in-Picture, fullscreen and OS media controls (MediaSession).
+ * Loads /vendor/dashjs.min.js only when a DASH source actually needs it
+ * (never on browse pages, never for HLS/native playback). Returns the
+ * `dashjs` namespace (`MediaPlayer()` factory + `events`) or null when
+ * unavailable.
+ * The promise is cached; a failed load clears it so a later switch can retry.
+ */
+export function loadDashLibrary(win = typeof window !== 'undefined' ? window : undefined) {
+  if (win && win.dashjs && win.dashjs.MediaPlayer) return Promise.resolve(win.dashjs);
+  if (!win || !win.document || typeof win.document.createElement !== 'function') {
+    return Promise.resolve(null);
+  }
+  if (!dashScriptPromise) {
+    dashScriptPromise = new Promise((resolve) => {
+      const script = win.document.createElement('script');
+      script.src = '/vendor/dashjs.min.js';
+      script.defer = true;
+      script.addEventListener('load', () => resolve(win.dashjs || null), { once: true });
+      script.addEventListener(
+        'error',
+        () => {
+          dashScriptPromise = null;
+          resolve(null);
+        },
+        { once: true },
+      );
+      (win.document.head || win.document.documentElement).appendChild(script);
+    });
+  }
+  return dashScriptPromise;
+}
+
+/* --------------------- codec capability gate --------------------- */
+
+/**
+ * Builds MediaSource MIME candidates for a probed track. Uses the ffprobe
+ * codec tag when present (e.g. `avc1.640028`, `hev1.1.6.L120.B0`,
+ * `mp4a.40.2`, `ac-3`, `ec-3`) and falls back to codec-family containers
+ * (`video/mp4`, `video/webm`, `audio/mp4`) when no tag was captured.
+ */
+function mimeCandidatesFor(track, isVideo) {
+  // Candidates are FULL MIME strings (`container; codecs="..."`) — bare
+  // container types would pass canPlayType for containers the browser only
+  // partly supports (e.g. `video/mp4` for an HEVC-only file). Codec tags from
+  // ffprobe (`hev1.…`, `avc1.…`, `mp4a.40.2`, `ac-3`, `ec-3`) anchor the test;
+  // tag-less tracks fall back to the container family for that codec.
+  const name = String(track?.name || '').toLowerCase();
+  const tag = typeof track?.tag === 'string' ? track.tag.trim().toLowerCase() : '';
+  const bareTag = tag && !/^(0x)?0+$/.test(tag) ? tag : '';
+  const mp4 = (codecs) => `video/mp4; codecs="${codecs}"`;
+  const webm = (codecs) => `video/webm; codecs="${codecs}"`;
+  const audioMp4 = (codecs) => `audio/mp4; codecs="${codecs}"`;
+  const map = {
+    h264: [mp4(bareTag.startsWith('avc1') ? bareTag : 'avc1'), webm('vp8, vorbis')],
+    hevc: [
+      mp4(bareTag.startsWith('hev') || bareTag.startsWith('hvc') ? bareTag : 'hvc1'),
+    ],
+    vp8: [webm('vp8, vorbis')],
+    vp9: [webm('vp9, vorbis')],
+    av1: [webm('av01'), mp4('av01')],
+    aac: [audioMp4(bareTag.startsWith('mp4a') ? bareTag : 'mp4a.40.2')],
+    mp3: ['audio/mpeg'],
+    opus: ['audio/webm; codecs="opus"'],
+    vorbis: ['audio/webm; codecs="vorbis"', 'audio/ogg; codecs="vorbis"'],
+    flac: ['audio/webm; codecs="flac"'],
+    ac3: [audioMp4('ac-3')],
+    eac3: [audioMp4('ec-3')],
+    alac: [audioMp4('alac')],
+    pcm_s16le: ['audio/webm; codecs="pcm_s16le"'],
+    pcm_s24le: ['audio/webm; codecs="pcm_s24le"'],
+  };
+  const out = map[name] || [];
+  if (!out.length) out.push(isVideo ? 'video/mp4' : 'audio/mp4');
+  return out;
+}
+
+function mimeSupported(candidate, { videoLike, canPlay, mediaSourceLike }) {
+  // canPlayType answers yes/no for a full MIME string; MediaSource covers
+  // MSE codecs. A checker that errors is treated as "unknown" (assumed OK)
+  // so exotic-but-playable files are never blocked by a buggy probe.
+  try {
+    if (typeof canPlay === 'function' && canPlay(candidate)) return true;
+  } catch {
+    return true;
+  }
+  try {
+    if (mediaSourceLike && typeof mediaSourceLike.isTypeSupported === 'function') {
+      if (mediaSourceLike.isTypeSupported(candidate)) return true;
+    }
+  } catch {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Pure codec gate (unit-testable): decides whether a source's probed codec
+ * metadata is decodable by THIS browser. Sources without metadata (no
+ * ffprobe at check time, Stremio links, …) always pass — the previous
+ * container-only behaviour is preserved. A single decodable video track is
+ * enough; audio is optional, and if audio tracks exist at least one must be
+ * decodable for the source to be accepted (the browser then selects it).
+ *
+ * `env` injects { canPlayType, mediaSource } for tests; defaults to the real
+ * browser globals when present.
+ */
+export function sourceCodecsSupported(source, env = {}) {
+  const codecs = source && typeof source === 'object' ? source.codecs : null;
+  if (!codecs || typeof codecs !== 'object') return true;
+  const videos = Array.isArray(codecs.video) ? codecs.video : [];
+  const audios = Array.isArray(codecs.audio) ? codecs.audio : [];
+  if (!videos.length && !audios.length) return true;
+
+  const win = typeof window !== 'undefined' ? window : undefined;
+  // In the browser, capability-check via a lazily created detached probe
+  // element (created once per call site lifetime — gate runs per source load,
+  // and creating one <video> node per check is cheaper than a failed fetch).
+  let probeVideo = null;
+  const canPlay =
+    typeof env.canPlayType === 'function'
+      ? env.canPlayType
+      : typeof env.video?.canPlayType === 'function'
+        ? env.video.canPlayType.bind(env.video)
+        : win && typeof win.document?.createElement === 'function'
+          ? ((mime) => {
+              try {
+                probeVideo = probeVideo || win.document.createElement('video');
+                return typeof probeVideo.canPlayType === 'function' ? probeVideo.canPlayType(mime) : '';
+              } catch {
+                return '';
+              }
+            })
+          : null;
+  const mediaSourceLike =
+    env.mediaSource && typeof env.mediaSource.isTypeSupported === 'function'
+      ? env.mediaSource
+      : typeof MediaSource !== 'undefined'
+        ? MediaSource
+        : win?.MediaSource;
+
+  const anySupported = (tracks, isVideo) =>
+    tracks.some((track) =>
+      mimeCandidatesFor(track, isVideo).some((candidate) =>
+        mimeSupported(candidate, { videoLike: isVideo, canPlay, mediaSourceLike }),
+      ),
+    );
+
+  // When no capability probe exists at all (Node tests without injectables),
+  // metadata alone cannot disqualify a source.
+  if (!canPlay && !mediaSourceLike) return true;
+
+  if (videos.length && !anySupported(videos, true)) return false;
+  if (audios.length && !anySupported(audios, false)) return false;
+  return true;
+}
+
+/**
+ * Custom video player: MP4/WebM/MKV/MOV through <video>, HLS through hls.js
+ * (or native HLS), DASH through lazily loaded dash.js, optional embed iframes,
+ * automatic failover across sources, resume, progress reports, keyboard
+ * shortcuts, Picture-in-Picture, fullscreen and OS media controls (MediaSession).
  */
 export const DIRECT_CONSENT_KEY = 'rr_direct_consent_v1';
 
@@ -263,6 +421,10 @@ export function createPlayer({
   let hlsNetworkRetries = 0;
   let hlsMediaRetries = 0;
   let hlsNetworkErrors = 0;
+  let dash = null;
+  let dashStarted = false;
+  let dashNetworkErrors = 0;
+  let dashPlayerElement = null;
   let stallCheckTimer = null;
   let stallLastProgressAt = 0;
   let stallLastTime = 0;
@@ -1117,6 +1279,15 @@ export function createPlayer({
       }
       hls = null;
     }
+    if (dash) {
+      try {
+        dash.destroy();
+      } catch {
+        /* already dead */
+      }
+      dash = null;
+      dashPlayerElement = null;
+    }
     try {
       video.pause();
     } catch {
@@ -1144,6 +1315,8 @@ export function createPlayer({
     hlsNetworkRetries = 0;
     hlsMediaRetries = 0;
     hlsNetworkErrors = 0;
+    dashStarted = false;
+    dashNetworkErrors = 0;
     loadResume = resumePoint;
     loadSeekDone = false;
     sentFinal = false;
@@ -1261,8 +1434,12 @@ export function createPlayer({
   function failCurrent(reason) {
     if (destroyed || currentIndex < 0) return;
     const failedSource = currentSource;
-    const transportReason = !reason || /unreachable|timed out|network|format not supported|HLS|malformed|unsafe/i.test(String(reason));
+    // Codec rejections are transport-independent: retrying through the proxy
+    // cannot make this browser decode the track, so fail over immediately.
+    const codecReason = /codec|format not supported/i.test(String(reason || ''));
+    const transportReason = !reason || /unreachable|timed out|network|format not supported|HLS|DASH|malformed|unsafe/i.test(String(reason));
     if (
+      !codecReason &&
       attemptedDirect &&
       shouldFallbackToProxy(failedSource, {
         consent: directConsent,
@@ -1376,6 +1553,30 @@ export function createPlayer({
       /* already stopped */
     }
     hlsStarted = false;
+  }
+
+  // dash.js has no start/stop (unlike hls.js): fragment scheduling is driven
+  // by the video's play state via `streaming.scheduling.scheduleWhilePaused`.
+  // "Started" = segments may flow (explicit play intent allowed the manifest
+  // load and cleared the paused-block); hidden/saver gates flip it back.
+  function setDashScheduling(allow) {
+    if (!dash) return;
+    try {
+      dash.updateSettings({ streaming: { scheduling: { scheduleWhilePaused: Boolean(allow) } } });
+    } catch {
+      /* instance gone */
+    }
+    dashStarted = Boolean(allow);
+  }
+
+  function startDashLoad() {
+    if (!dash || destroyed) return;
+    setDashScheduling(true);
+  }
+
+  function stopDashLoad() {
+    if (!dash) return;
+    setDashScheduling(false);
   }
 
   function tryAutoplay() {
@@ -1900,6 +2101,13 @@ export function createPlayer({
     updateSubtitleUi();
     updateQualityUi();
 
+    // Codec gate: a source this browser cannot decode is rejected before any
+    // network fetch or consent prompt (no wasted startup data, no proxy retry).
+    if (currentSource.mode === 'direct' && !sourceCodecsSupported(currentSource)) {
+      failCurrent('codec not supported by this browser');
+      return;
+    }
+
     // Direct links are never fetched before the viewer explicitly approves them.
     if (!skipConsent && needsDirectConsent(currentSource, directConsent)) {
       showDirectConsent(index, currentSource, { auto, manual });
@@ -2063,6 +2271,84 @@ export function createPlayer({
           if (!startHls(Hls)) failCurrent('HLS is not supported in this browser');
         });
       }
+    } else if (currentSource.kind === 'dash') {
+      const startDash = (DashJs) => {
+        if (!DashJs?.MediaPlayer?.create) return false;
+        if (!isSafeMediaUrl(playbackUrl)) { failCurrent('unsafe source URL'); return true; }
+        const saver = baseSaver();
+        const instance = DashJs.MediaPlayer().create();
+        dash = instance;
+        dashPlayerElement = video;
+        dashStarted = false;
+        instance.updateSettings({
+          streaming: {
+            buffer: {
+              bufferTimeAtTopQuality: saver.capHeight ? 15 : 30,
+              bufferTimeAtTopQualityLongForm: saver.capHeight ? 15 : 30,
+            },
+            // No segment scheduling while paused/hidden until the player
+            // explicitly allows playback (startDashLoad); mirrors hls.js
+            // `autoStartLoad: false` + explicit start/stop.
+            scheduling: { scheduleWhilePaused: false },
+          },
+        });
+        instance.on(DashJs.MediaPlayer.events.STREAM_ACTIVATED, () => {
+          if (dash !== instance || destroyed) return;
+          noteStallProgress();
+          setLoading(false);
+          if (
+            isPageHidden() &&
+            loadPrefs().pauseWhenHidden !== false &&
+            currentSource?.mode !== 'embed'
+          ) {
+            pausedForHidden = true;
+            updatePlayButton();
+            syncStallWatchdog();
+            return;
+          }
+          if (!baseSaver().skipAutoplay) startDashLoad();
+          tryAutoplay();
+        });
+        instance.on(DashJs.MediaPlayer.events.FRAGMENT_LOADING_COMPLETED, () => {
+          if (dash !== instance || destroyed) return;
+          dashNetworkErrors = 0;
+          noteStallProgress();
+        });
+        // dash.js ERROR payloads: { error: 'manifestError'|'download'|{code,...},
+        // event: { message?, url? }, ... } — manifest/download failures fail
+        // fast (failover instead of retry loops); other errors count toward
+        // the network-error cutoff.
+        instance.on(DashJs.MediaPlayer.events.ERROR, (data) => {
+          if (dash !== instance || destroyed || !data) return;
+          if (isPageHidden()) { resetStallClock(); return; }
+          const kind = typeof data.error === 'string' ? data.error : '';
+          const detail = String(data.event?.message || 'DASH error');
+          if (kind === 'manifestError' || /parse|unsupported|codec/i.test(detail)) {
+            failCurrent('DASH manifest not supported');
+            return;
+          }
+          if (kind === 'download') {
+            failCurrent(detail || 'DASH download failed');
+            return;
+          }
+          dashNetworkErrors += 1;
+          if (dashNetworkErrors >= 3) failCurrent(detail || 'DASH network errors');
+        });
+        instance.initialize(video, playbackUrl, false);
+        return true;
+      };
+      if (window.dashjs && startDash(window.dashjs)) {
+        // dash.js already loaded this tab: nothing more to do.
+      } else {
+        // Lazy path: dash.js (~800 KB) downloads only when a DASH source needs
+        // it, never on browse pages and never for HLS/progressive playback.
+        const attemptAt = mediaAttempt;
+        const attemptSource = currentSource;
+        loadDashLibrary().then((DashJs) => {
+          if (destroyed || mediaAttempt !== attemptAt || currentSource !== attemptSource) return;
+          if (!startDash(DashJs)) failCurrent('DASH is not supported in this browser');
+        });
+      }
     } else {
       if (!isSafeMediaUrl(playbackUrl)) { failCurrent('unsafe source URL'); return; }
       video.src = playbackUrl;
@@ -2109,6 +2395,7 @@ export function createPlayer({
     loadResume = 0;
     userPaused = false;
     if (hls) startHlsLoad();
+    if (dash) startDashLoad();
     try {
       video.currentTime = 0;
     } catch {
@@ -2297,8 +2584,9 @@ export function createPlayer({
     'error',
     () => {
       if (mode !== 'video' || !currentSource || currentSource.mode === 'embed') return;
-      // hls.js reports its own fatal errors; native HLS players surface them here.
+      // hls.js / dash.js report their own fatal errors; native HLS players surface them here.
       if (currentSource.kind === 'hls' && hls) return;
+      if (currentSource.kind === 'dash' && dash) return;
       if (!video.getAttribute('src')) return;
       const code = video.error?.code;
       const failedSource = currentSource;
@@ -2335,6 +2623,7 @@ export function createPlayer({
     if (video.paused) {
       userPaused = false;
       if (hls) startHlsLoad();
+      if (dash) startDashLoad();
       const attemptAt = mediaAttempt;
       const attemptSource = currentSource;
       const p = video.play();
@@ -2597,6 +2886,10 @@ export function createPlayer({
           pausedForHidden = true;
           stopHlsLoad();
         }
+        if (dash && dashStarted) {
+          pausedForHidden = true;
+          stopDashLoad();
+        }
       }
       // The up-next countdown must not keep waking a hidden tab (L20).
       stopCountdown();
@@ -2611,6 +2904,9 @@ export function createPlayer({
       if (hls && !destroyed && !inPip && (wasPlayingWhenHidden || !baseSaver().skipAutoplay)) {
         startHlsLoad();
       }
+      if (dash && !destroyed && !inPip && (wasPlayingWhenHidden || !baseSaver().skipAutoplay)) {
+        startDashLoad();
+      }
     }
     const shouldResume =
       wasPlayingWhenHidden &&
@@ -2623,9 +2919,11 @@ export function createPlayer({
       video.paused;
     wasPlayingWhenHidden = false;
     hlsNetworkErrors = 0;
+    dashNetworkErrors = 0;
     resetStallClock();
     if (shouldResume) {
       if (hls) startHlsLoad();
+      if (dash) startDashLoad();
       const attemptAt = mediaAttempt;
       const attemptSource = currentSource;
       const attempt = video.play();
@@ -2651,6 +2949,7 @@ export function createPlayer({
     ) {
       // Tab opened/loaded while hidden: rerun the autoplay gate now that it is visible.
       if (hls && !baseSaver().skipAutoplay) startHlsLoad();
+      if (dash && !baseSaver().skipAutoplay) startDashLoad();
       tryAutoplay();
     }
     if (
@@ -2922,6 +3221,7 @@ export function createPlayer({
       clearInterval(stallCheckTimer);
       stallCheckTimer = null;
       hlsNetworkErrors = 0;
+      dashNetworkErrors = 0;
       ac.abort();
       if (hls) {
         try {
@@ -2930,6 +3230,15 @@ export function createPlayer({
           /* ignore */
         }
         hls = null;
+      }
+      if (dash) {
+        try {
+          dash.destroy();
+        } catch {
+          /* ignore */
+        }
+        dash = null;
+        dashPlayerElement = null;
       }
       try {
         video.pause();

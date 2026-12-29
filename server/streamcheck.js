@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import { config } from './config.js';
 import { get, run } from './db.js';
 import { detectWaf, readBodyLimited } from './waf.js';
+import { DashError, inspectDashManifest } from './dash.js';
 
 // proxy.js imports DEFAULT_UA from here, so import lazily to avoid a cycle at module init.
 let fetchPublicFn = null;
@@ -17,10 +18,23 @@ async function fetchPublicUrl(url, opts) {
 export const DEFAULT_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
-// Codecs every current desktop + mobile browser can decode inside <video>/MediaSource.
-const BROWSER_VIDEO = new Set(['h264', 'vp8', 'vp9', 'av1']);
-const BROWSER_AUDIO = new Set(['aac', 'mp3', 'opus', 'vorbis', 'flac']);
-const DIRECT_EXTENSIONS = new Set(['.mp4', '.m4v', '.mov', '.webm']);
+// "Browser-possible" codecs: decodable by at least one current browser (the
+// player applies a stricter per-browser capability gate from the probed
+// metadata). Anything outside these sets is refused server-side so a source
+// that no browser can decode never reaches the list and wastes a failover
+// cycle. Multi-track files are accepted when at least one possible video
+// track exists and every audio track is possible or absent — the browser
+// picks an audio track it can decode. Attached pictures are ignored.
+const BROWSER_VIDEO = new Set(['h264', 'hevc', 'vp8', 'vp9', 'av1']);
+const BROWSER_AUDIO = new Set(['aac', 'mp3', 'opus', 'vorbis', 'flac', 'ac3', 'eac3', 'alac', 'pcm_s16le', 'pcm_s24le']);
+const DIRECT_EXTENSIONS = new Set(['.mp4', '.m4v', '.mov', '.webm', '.mkv']);
+const KIND_BY_EXT = new Map([
+  ['.mp4', 'mp4'],
+  ['.m4v', 'mp4'],
+  ['.mov', 'mov'],
+  ['.webm', 'webm'],
+  ['.mkv', 'mkv'],
+]);
 
 const FFPROBE_PROBE_TTL_MS = 5 * 60 * 1000;
 let ffprobeProbe = null;
@@ -60,7 +74,7 @@ async function probeCodecs(url, headers) {
   const ua = headers['User-Agent'] || DEFAULT_UA;
   args.push('-user_agent', ua);
   if (headers.Referer) args.push('-referer', headers.Referer);
-  args.push('-show_entries', 'stream=codec_type,codec_name', '-of', 'json', url);
+  args.push('-show_entries', 'stream=codec_type,codec_name,codec_tag_string:stream_disposition=attached_pic', '-of', 'json', url);
   const out = await execFfprobe(args, 25000);
   if (!out) return { available: true, ok: false, detail: 'ffprobe could not read the stream' };
   let streams;
@@ -69,24 +83,35 @@ async function probeCodecs(url, headers) {
   } catch {
     return { available: true, ok: false, detail: 'ffprobe returned unreadable output' };
   }
-  const videos = streams.filter((s) => s.codec_type === 'video');
+  const isCoverArt = (s) => s.codec_type === 'video' && Number(s.disposition?.attached_pic) === 1;
+  const videos = streams.filter((s) => s.codec_type === 'video' && !isCoverArt(s));
   const audios = streams.filter((s) => s.codec_type === 'audio');
   if (!videos.length) return { available: true, ok: false, detail: 'no video stream found' };
-  for (const v of videos) {
-    if (!BROWSER_VIDEO.has(v.codec_name)) {
-      return { available: true, ok: false, detail: `video codec "${v.codec_name}" is not browser-playable` };
-    }
+  // A file must offer at least one browser-decodable video track; extra tracks
+  // in other codecs are simply not selected by the browser.
+  const possibleVideo = videos.filter((v) => BROWSER_VIDEO.has(v.codec_name));
+  if (!possibleVideo.length) {
+    return { available: true, ok: false, detail: `video codec "${videos[0].codec_name}" is not browser-playable` };
   }
-  for (const a of audios) {
-    if (!BROWSER_AUDIO.has(a.codec_name)) {
-      return { available: true, ok: false, detail: `audio codec "${a.codec_name}" is not browser-playable` };
-    }
+  const possibleAudio = audios.some((a) => BROWSER_AUDIO.has(a.codec_name));
+  if (audios.length && !possibleAudio) {
+    return { available: true, ok: false, detail: `audio codec "${audios[0].codec_name}" is not browser-playable` };
   }
+  const toTrack = (s) => ({
+    name: s.codec_name,
+    tag: typeof s.codec_tag_string === 'string' && s.codec_tag_string.trim() ? s.codec_tag_string.trim() : null,
+  });
   return {
     available: true,
     ok: true,
     video: videos[0].codec_name,
     audio: audios[0]?.codec_name || null,
+    // Metadata for the browser capability gate. Only possible tracks are
+    // listed — the browser tests these against canPlayType/MediaSource.
+    codecs: {
+      video: videos.filter((v) => BROWSER_VIDEO.has(v.codec_name)).map(toTrack),
+      audio: audios.filter((a) => BROWSER_AUDIO.has(a.codec_name)).map(toTrack),
+    },
   };
 }
 
@@ -99,17 +124,26 @@ function readCache(key) {
   const row = get('SELECT * FROM stream_checks WHERE url_hash = ?', key);
   if (!row) return null;
   if (Date.now() - row.checked_at > config.streamCheckTtlMs) return null;
-  return { ok: Boolean(row.ok), kind: row.kind, detail: row.detail, cached: true };
+  let codecs = null;
+  if (row.codecs) {
+    try {
+      codecs = JSON.parse(row.codecs);
+    } catch {
+      codecs = null;
+    }
+  }
+  return { ok: Boolean(row.ok), kind: row.kind, detail: row.detail, cached: true, ...(codecs ? { codecs } : {}) };
 }
 
 function writeCache(key, result) {
   run(
-    `INSERT INTO stream_checks (url_hash, ok, kind, detail, checked_at) VALUES (?,?,?,?,?)
-     ON CONFLICT(url_hash) DO UPDATE SET ok = excluded.ok, kind = excluded.kind, detail = excluded.detail, checked_at = excluded.checked_at`,
+    `INSERT INTO stream_checks (url_hash, ok, kind, detail, codecs, checked_at) VALUES (?,?,?,?,?,?)
+     ON CONFLICT(url_hash) DO UPDATE SET ok = excluded.ok, kind = excluded.kind, detail = excluded.detail, codecs = excluded.codecs, checked_at = excluded.checked_at`,
     key,
     result.ok ? 1 : 0,
     result.kind || null,
     result.detail || '',
+    result.codecs ? JSON.stringify(result.codecs) : null,
     Date.now(),
   );
   if (Math.random() < 0.05) {
@@ -176,9 +210,13 @@ async function performCheck(parsed, headers) {
     ...headers,
   };
   const looksManifest = /\.m3u8$/i.test(parsed.pathname);
+  const looksDash = /\.mpd$/i.test(parsed.pathname);
 
   if (looksManifest) {
     return checkManifest(parsed.href, reqHeaders);
+  }
+  if (looksDash) {
+    return checkDashManifest(parsed.href, reqHeaders);
   }
 
   let res;
@@ -210,21 +248,34 @@ async function performCheck(parsed, headers) {
     res.body?.cancel().catch(() => {});
     return checkManifest(finalUrl, reqHeaders);
   }
+  if (contentType.includes('dash+xml')) {
+    // A manifest-class content type: confirm with the bounded MPD inspection.
+    res.body?.cancel().catch(() => {});
+    return checkDashManifest(finalUrl, reqHeaders);
+  }
 
   if (contentType.startsWith('video/') || contentType === 'application/octet-stream' || contentType === '') {
     res.body?.cancel().catch(() => {});
     const ext = (parsed.pathname.match(/\.[a-z0-9]+$/i) || [''])[0].toLowerCase();
-    if (contentType === '' || contentType === 'application/octet-stream') {
-      if (!DIRECT_EXTENSIONS.has(ext)) {
-        return { ok: false, kind: null, detail: `Unexpected content-type "${contentType || 'none'}"` };
-      }
+    const finalExt = (new URL(finalUrl).pathname.match(/\.[a-z0-9]+$/i) || [''])[0].toLowerCase();
+    let kind = KIND_BY_EXT.get(ext) || KIND_BY_EXT.get(finalExt) || null;
+    if (contentType === 'video/x-matroska' || contentType === 'video/matroska') kind = 'mkv';
+    else if (contentType === 'video/quicktime') kind = kind || 'mov';
+    else if (contentType === 'video/webm') kind = kind === 'webm' ? 'webm' : 'webm';
+    if (!kind && (contentType === '' || contentType === 'application/octet-stream')) {
+      return { ok: false, kind: null, detail: `Unexpected content-type "${contentType || 'none'}"` };
     }
+    if (!kind) kind = 'mp4';
     const probe = await probeCodecs(finalUrl, reqHeaders);
     if (probe.available && !probe.ok) {
       return { ok: false, kind: null, detail: probe.detail || 'Codec check failed' };
     }
-    const kind = ext === '.webm' ? 'webm' : 'mp4';
-    return { ok: true, kind, detail: `Progressive ${kind.toUpperCase()} (${contentType || 'no content-type'}; ${prettyCodecs(probe)})` };
+    return {
+      ok: true,
+      kind,
+      detail: `Progressive ${kind.toUpperCase()} (${contentType || 'no content-type'}; ${prettyCodecs(probe)})`,
+      ...(probe.codecs ? { codecs: probe.codecs } : {}),
+    };
   }
 
   if (contentType.startsWith('text/html') || contentType.includes('json')) {
@@ -269,5 +320,52 @@ async function checkManifest(url, reqHeaders) {
   if (probe.available && !probe.ok) {
     return { ok: false, kind: 'hls', detail: probe.detail || 'Codec check failed' };
   }
-  return { ok: true, kind: 'hls', detail: `HLS manifest (${prettyCodecs(probe)})` };
+  return { ok: true, kind: 'hls', detail: `HLS manifest (${prettyCodecs(probe)})`, ...(probe.codecs ? { codecs: probe.codecs } : {}) };
+}
+
+/**
+ * Bounded DASH gate: fetches the manifest once (256 KiB cap), validates the
+ * static/single-Period/unencrypted shape, and codec-probes like HLS. The
+ * network probe cost matches checkManifest — no extra requests are made on
+ * the browse path beyond the one the existing gate already performs.
+ */
+async function checkDashManifest(url, reqHeaders) {
+  let res;
+  try {
+    res = await fetchPublicUrl(url, {
+      headers: { ...reqHeaders, Accept: '*/*' },
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch (err) {
+    return { ok: false, kind: 'dash', detail: `Unreachable: ${err?.name === 'TimeoutError' ? 'timed out' : err.message}` };
+  }
+  if (!res.ok) {
+    const raw = await readBodyLimited(res, 32768);
+    const waf = detectWaf(res.status, res.headers, raw);
+    return { ok: false, kind: 'dash', detail: waf ? `Manifest blocked by ${waf.label} (HTTP ${res.status})` : `Manifest responded ${res.status}` };
+  }
+  let text;
+  try {
+    const rawBuf = await readBodyLimited(res, 262144, { returnBuffer: true });
+    text = Buffer.isBuffer(rawBuf) ? rawBuf.toString('utf8') : String(rawBuf || '');
+  } catch (err) {
+    return { ok: false, kind: 'dash', detail: `Unreachable: ${err?.name === 'TimeoutError' ? 'timed out' : err.message || 'stream read failed'}` };
+  }
+  try {
+    inspectDashManifest(text);
+  } catch (err) {
+    if (err instanceof DashError) {
+      if (err.code === 'not_dash') {
+        const waf = detectWaf(res.status, res.headers, text.slice(0, 32768));
+        if (waf) return { ok: false, kind: 'dash', detail: `Manifest returned a ${waf.label} page, not a DASH manifest` };
+      }
+      return { ok: false, kind: 'dash', detail: err.message };
+    }
+    return { ok: false, kind: 'dash', detail: 'Not a DASH manifest' };
+  }
+  const probe = await probeCodecs(res.url || url, reqHeaders);
+  if (probe.available && !probe.ok) {
+    return { ok: false, kind: 'dash', detail: probe.detail || 'Codec check failed' };
+  }
+  return { ok: true, kind: 'dash', detail: `DASH manifest (${prettyCodecs(probe)})`, ...(probe.codecs ? { codecs: probe.codecs } : {}) };
 }

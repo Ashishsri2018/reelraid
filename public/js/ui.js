@@ -55,7 +55,7 @@ export function isSafeMediaUrl(raw) {
   return true; // relative or protocol-relative
 }
 
-const DOWNLOADABLE_KINDS = new Set(['mp4', 'webm', 'mkv']);
+const DOWNLOADABLE_KINDS = new Set(['mp4', 'webm', 'mkv', 'mov']);
 
 /**
  * Returns `{ href, ext }` when the source is a single-file direct stream that can be

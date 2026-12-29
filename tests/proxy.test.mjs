@@ -14,7 +14,7 @@ process.env.TMDB_API_KEY = '';
 process.env.TMDB_READ_TOKEN = '';
 process.env.PROXY_ALLOW_HOSTS = '';
 
-const { isBlockedAddress, assertPublicUrl, rewriteManifest, proxyHandler, proxyCacheStats, clearProxyCache } = await import('../server/proxy.js');
+const { isBlockedAddress, assertPublicUrl, rewriteManifest, rewriteDash, resolvePathProxyTarget, proxyHandler, proxyCacheStats, clearProxyCache } = await import('../server/proxy.js');
 const { signProxyToken, verifyProxyToken } = await import('../server/auth.js');
 const { config } = await import('../server/config.js');
 const { closeDb } = await import('../server/db.js');
@@ -29,6 +29,10 @@ before(async () => {
   const app = express();
   app.get('/api/proxy', proxyHandler);
   app.head('/api/proxy', proxyHandler);
+  app.get('/api/proxy/p/:token/*splat', proxyHandler);
+  app.head('/api/proxy/p/:token/*splat', proxyHandler);
+  app.get('/api/proxy/p/:token', proxyHandler);
+  app.head('/api/proxy/p/:token', proxyHandler);
   await new Promise((resolve) => {
     server = app.listen(0, '127.0.0.1', resolve);
   });
@@ -1049,5 +1053,141 @@ test('proxy backs off tail prefetch when upstream ignores Range', async () => {
   } finally {
     globalThis.fetch = realFetch;
     clearProxyCache();
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* DASH manifest rewriting + path proxy                                */
+/* ------------------------------------------------------------------ */
+
+const DASH_MPD = [
+  "<?xml version='1.0' encoding='UTF-8'?>",
+  "<MPD type='static' mediaPresentationDuration='PT60S'>",
+  `  <BaseURL>http://${PUBLIC_IP}/dash/</BaseURL>`,
+  '  <Period>',
+  "    <AdaptationSet mimeType='video/mp4' codecs='avc1.640028'>",
+  "      <SegmentTemplate timescale='1' media='seg-$Number$.m4s' initialization='init-$RepresentationID$.m4s'/>",
+  "      <Representation id='v1' bandwidth='1000000'/>",
+  '    </AdaptationSet>',
+  "    <AdaptationSet mimeType='audio/mp4' codecs='mp4a.40.2'>",
+  "      <SegmentTemplate timescale='1' media='audio-$Number$.m4s' initialization='audio-init.m4s'/>",
+  "      <Representation id='a1' bandwidth='128000'/>",
+  '    </AdaptationSet>',
+  '  </Period>',
+  '</MPD>',
+].join('\n');
+
+test('rewriteDash signs template refs as path-proxy URLs and rewrites same-host BaseURL', () => {
+  const out = rewriteDash(DASH_MPD, `http://${PUBLIC_IP}/dash/manifest.mpd`, {}, {});
+  // Templates keep $...$ tokens for dash.js; the signed token carries sentinels.
+  assert.match(out, /media=['"]\/api\/proxy\/p\/[^'"]*seg-\$Number\$\.m4s['"]/);
+  assert.match(out, /initialization=['"]\/api\/proxy\/p\/[^'"]*init-\$RepresentationID\$\.m4s['"]/);
+  // Same-host BaseURL becomes a path-wrapper around the signed base URL.
+  assert.match(out, /<BaseURL>\/api\/proxy\/p\/[^<]+\/dash\/<\/BaseURL>/);
+
+  const m = out.match(/media=['"](\/api\/proxy\/p\/[^'"]+)['"]/);
+  assert.ok(m);
+  const rest = m[1].slice('/api/proxy/p/'.length);
+  const slash = rest.indexOf('/');
+  const token = rest.slice(0, slash);
+  const payload = verifyProxyToken(token);
+  assert.ok(payload);
+  assert.match(payload.u, /\/dash\/seg-__rrp0__\.m4s$/);
+  assert.equal(resolvePathProxyTarget(payload, '/dash/seg-42.m4s'), `http://${PUBLIC_IP}/dash/seg-42.m4s`);
+  assert.equal(resolvePathProxyTarget(payload, '/dash/seg-../x.m4s'), null);
+  assert.equal(resolvePathProxyTarget(payload, '/other.m4s'), null);
+});
+
+test('rewriteDash leaves cross-host refs untouched without crossHost', () => {
+  const foreign = DASH_MPD.replace(`http://${PUBLIC_IP}/dash/`, 'https://cdn.example/dash/');
+  const out = rewriteDash(foreign, `http://${PUBLIC_IP}/manifest.mpd`, {}, {});
+  assert.match(out, /<BaseURL>https:\/\/cdn\.example\/dash\/<\/BaseURL>/);
+  assert.match(out, /media='seg-\$Number\$\.m4s'/);
+});
+
+test('rewriteDash rejects live, multi-period, DRM and DOCTYPE manifests', () => {
+  const base = `http://${PUBLIC_IP}/m.mpd`;
+  assert.throws(() => rewriteDash(DASH_MPD.replace("type='static'", "type='dynamic'"), base, {}, {}), /Live\/dynamic/);
+  assert.throws(
+    () => rewriteDash(DASH_MPD.replace('</Period>', '</Period><Period/>'), base, {}, {}),
+    /single-Period/,
+  );
+  assert.throws(
+    () => rewriteDash(DASH_MPD.replace('</AdaptationSet>', '</AdaptationSet><ContentProtection/>'), base, {}, {}),
+    /Encrypted/,
+  );
+  assert.throws(
+    () => rewriteDash('<!DOCTYPE MPD [<!ENTITY x "y">]>' + DASH_MPD, base, {}, {}),
+    /DOCTYPE/,
+  );
+  assert.throws(() => rewriteDash('<html>nope</html>', base, {}, {}), /Not a DASH manifest/);
+});
+
+test('proxy serves rewritten DASH manifests and resolves segment path requests', async () => {
+  const mpdUrl = `http://${PUBLIC_IP}/dash/manifest.mpd`;
+  const calls = stubUpstream(({ url }) => {
+    if (url.endsWith('/manifest.mpd')) {
+      return new Response(DASH_MPD, {
+        status: 200,
+        headers: { 'Content-Type': 'application/dash+xml' },
+      });
+    }
+    if (url.endsWith('/dash/seg-7.m4s')) {
+      return new Response(bytes(9, 8, 7), {
+        status: 200,
+        headers: { 'Content-Type': 'video/iso.segment', 'Content-Length': '3' },
+      });
+    }
+    return new Response('missing', { status: 404 });
+  });
+  try {
+    clearProxyCache();
+    const token = signProxyToken(mpdUrl);
+    const res = await requestProxy(token);
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('content-type'), /dash\+xml/);
+    const mediaUrl = res.text.match(/media=['"](\/api\/proxy\/p\/[^'"]+)['"]/)?.[1];
+    assert.ok(mediaUrl, res.text);
+    // dash.js substitutes $Number$ before requesting; simulate its request.
+    const segUrl = mediaUrl.replace('$Number$', '7');
+    const seg = await realFetch(`${baseUrl}${segUrl}`);
+    assert.equal(seg.status, 200);
+    assert.deepEqual([...Buffer.from(await seg.arrayBuffer())], [9, 8, 7]);
+    assert.ok(calls.some((c) => c.url.endsWith('/dash/seg-7.m4s')), JSON.stringify(calls.map((c) => c.url)));
+  } finally {
+    globalThis.fetch = realFetch;
+    clearProxyCache();
+  }
+});
+
+test('proxy rejects mislabelled DASH bodies and oversized manifests', async () => {
+  const mpdUrl = `http://${PUBLIC_IP}/dash/bad.mpd`;
+  const token = signProxyToken(mpdUrl);
+
+  let calls = stubUpstream(
+    () => new Response(bytes(1, 2, 3), { status: 200, headers: { 'Content-Type': 'video/mp4' } }),
+  );
+  try {
+    const res = await requestProxy(token);
+    assert.equal(res.status, 502);
+    assert.equal(res.json.error.code, 'not_dash');
+    assert.equal(res.json.error.message, 'Expected a DASH manifest but got video data.');
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+
+  calls = stubUpstream(
+    () =>
+      new Response(DASH_MPD, {
+        status: 200,
+        headers: { 'Content-Type': 'application/dash+xml', 'Content-Length': String(9 * 1024 * 1024) },
+      }),
+  );
+  try {
+    const res = await requestProxy(token);
+    assert.equal(res.status, 502);
+    assert.equal(res.json.error.code, 'manifest_too_large');
+  } finally {
+    globalThis.fetch = realFetch;
   }
 });

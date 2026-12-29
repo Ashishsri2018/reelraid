@@ -2287,7 +2287,7 @@ export function watchView(el, ctx, params = {}) {
         const total = stremioPlan ? stremioPlan.addons.length : pending.length;
         const wait = Math.max(...pending.map((e) => e.timeoutSec));
         pendingRefs.title.textContent = 'Searching Stremio addons…';
-        pendingRefs.text.textContent = `Checking ${total} addon${total === 1 ? '' : 's'} for playable HLS, MP4, WebM or MKV links. Waiting up to ${wait}s.`;
+        pendingRefs.text.textContent = `Checking ${total} addon${total === 1 ? '' : 's'} for playable HLS, DASH, MP4, WebM, MKV or MOV links. Waiting up to ${wait}s.`;
         pendingRefs.mark.classList.remove('is-done');
         pendingRefs.mark.replaceChildren(icon('refresh', 30));
         return;
@@ -2296,9 +2296,9 @@ export function watchView(el, ctx, params = {}) {
       const failed = entries.filter((e) => e.state === 'error' || e.state === 'timeout');
       let detail =
         entries.length && entries.every((e) => e.state === 'empty')
-          ? 'The Stremio addons answered, but none offered a playable HLS, MP4, WebM or MKV link for this title.'
+          ? 'The Stremio addons answered, but none offered a playable HLS, DASH, MP4, WebM, MKV or MOV link for this title.'
           : failed.length
-            ? 'The Stremio addons were checked, but none returned a playable HLS, MP4, WebM or MKV link. Per-addon details are listed under Sources.'
+            ? 'The Stremio addons were checked, but none returned a playable HLS, DASH, MP4, WebM, MKV or MOV link. Per-addon details are listed under Sources.'
             : 'No Stremio addon returned a playable HLS, MP4, WebM or MKV link for this title.';
       if (sourcesError) detail = `${sourcesError.message || 'The source resolver did not answer.'} ${detail}`;
       pendingRefs.text.textContent = detail;

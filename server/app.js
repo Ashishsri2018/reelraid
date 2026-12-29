@@ -189,6 +189,14 @@ export function createApp({ seed = true } = {}) {
       if (!serveStaticFile(req, res, hlsFile, { cacheControl: 'no-cache' })) return next();
     });
   }
+  // dash.js for DASH playback, lazily loaded only when a DASH source is
+  // selected (mirrors the hls.js vendor route; CSP script-src 'self').
+  const dashFile = path.join(config.root, 'node_modules', 'dashjs', 'dist', 'modern', 'umd', 'dash.all.min.js');
+  if (fs.existsSync(dashFile)) {
+    app.get('/vendor/dashjs.min.js', (req, res, next) => {
+      if (!serveStaticFile(req, res, dashFile, { cacheControl: 'no-cache' })) return next();
+    });
+  }
 
   app.use('/api/admin', adminApi);
   app.use('/api', api);

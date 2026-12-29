@@ -137,6 +137,7 @@ db.exec(`
     ok INTEGER NOT NULL,
     kind TEXT,
     detail TEXT,
+    codecs TEXT,
     checked_at INTEGER NOT NULL
   );
 
@@ -153,6 +154,8 @@ db.exec(`
   const providerCols = new Set(db.prepare('PRAGMA table_info(providers)').all().map((c) => c.name));
   if (!providerCols.has('language')) db.exec("ALTER TABLE providers ADD COLUMN language TEXT NOT NULL DEFAULT ''");
   if (!providerCols.has('subtitle_languages')) db.exec("ALTER TABLE providers ADD COLUMN subtitle_languages TEXT NOT NULL DEFAULT '[]'");
+  const checkCols = new Set(db.prepare('PRAGMA table_info(stream_checks)').all().map((c) => c.name));
+  if (!checkCols.has('codecs')) db.exec('ALTER TABLE stream_checks ADD COLUMN codecs TEXT');
 }
 
 // Legacy databases carried a builtin flag and a demo provider kind. Rebuild the table without

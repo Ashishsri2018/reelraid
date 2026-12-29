@@ -1,0 +1,481 @@
+/**
+ * Minimal, bounded MPEG-DASH (MPD) handling for the proxy and stream gate.
+ *
+ * Scope is deliberately narrow: static (VOD), single-Period, unencrypted
+ * manifests. Live/dynamic, multi-period and DRM manifests are rejected with a
+ * typed error so the player can fail over to another source instead of trying
+ * to buffer a shape we do not support.
+ *
+ * The parser is a small hand-rolled tokenizer (no XML dependency added). It
+ * records raw offsets for attribute values and text nodes so rewriting can
+ * splice replacements into the original bytes, preserving everything else
+ * (namespaces, unknown elements, whitespace) verbatim. DOCTYPE/entities are
+ * rejected outright: they are never needed in an MPD and are the classic
+ * XXE/billion-laughs vector.
+ */
+
+export class DashError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = 'DashError';
+    this.code = code; // 'not_dash' | 'dash_unsupported' | 'manifest_too_large'
+  }
+}
+
+export const TEMPLATE_IDENTIFIERS = new Set([
+  'Number',
+  'Bandwidth',
+  'Time',
+  'RepresentationID',
+  'SegmentNumber',
+]);
+const TEMPLATE_TOKEN_RE = /\$(Number|Bandwidth|Time|RepresentationID|SegmentNumber)(?:%0\d+[dx])?\$/g;
+
+/** Returns the identifier names found inside a template string, in order. */
+export function templateIdentifiersIn(text) {
+  return [...String(text || '').matchAll(TEMPLATE_TOKEN_RE)].map((m) => m[1]);
+}
+
+/* ------------------------------------------------------------------ */
+/* XML entity decoding (attribute values / text)                       */
+/* ------------------------------------------------------------------ */
+
+function decodeEntities(text) {
+  if (!text.includes('&')) return text;
+  return text
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&apos;/gi, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (whole, hex) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole;
+    })
+    .replace(/&#(\d+);/g, (whole, dec) => {
+      const code = Number(dec);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole;
+    })
+    .replace(/&amp;/gi, '&');
+}
+
+/* ------------------------------------------------------------------ */
+/* Tokenizer                                                           */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Tokenizes `text` into start/end/self-closing/text tokens with raw offsets.
+ * Throws DashError('not_dash') on malformed markup, DOCTYPE, or unbalanced
+ * tags (a cheap well-formedness gate before any rewriting happens).
+ */
+export function tokenizeDash(text) {
+  const src = String(text || '');
+  const tokens = [];
+  const stack = [];
+  let i = 0;
+  let rootSeen = false;
+
+  const pushText = (start, end) => {
+    if (end <= start) return;
+    tokens.push({ type: 'text', start, end, raw: src.slice(start, end), value: decodeEntities(src.slice(start, end)) });
+  };
+
+  while (i < src.length) {
+    const lt = src.indexOf('<', i);
+    if (lt === -1) {
+      pushText(i, src.length);
+      break;
+    }
+    if (lt > i) pushText(i, lt);
+
+    if (src.startsWith('<!--', lt)) {
+      const close = src.indexOf('-->', lt + 4);
+      if (close === -1) throw new DashError('not_dash', 'Malformed MPD (unterminated comment).');
+      tokens.push({ type: 'comment', start: lt, end: close + 3 });
+      i = close + 3;
+      continue;
+    }
+    if (src.startsWith('<![CDATA[', lt)) {
+      const close = src.indexOf(']]>', lt + 9);
+      if (close === -1) throw new DashError('not_dash', 'Malformed MPD (unterminated CDATA).');
+      const end = close + 3;
+      tokens.push({ type: 'text', start: lt, end, raw: src.slice(lt, end), value: src.slice(lt + 9, close) });
+      i = end;
+      continue;
+    }
+    if (src.startsWith('<?', lt)) {
+      const close = src.indexOf('?>', lt + 2);
+      if (close === -1) throw new DashError('not_dash', 'Malformed MPD (unterminated processing instruction).');
+      tokens.push({ type: 'pi', start: lt, end: close + 2 });
+      i = close + 2;
+      continue;
+    }
+    if (/^<!doctype/i.test(src.slice(lt, lt + 9))) {
+      throw new DashError('not_dash', 'MPD with a DOCTYPE is not supported.');
+    }
+    if (src.startsWith('<!', lt)) {
+      throw new DashError('not_dash', 'MPD declarations are not supported.');
+    }
+
+    if (src[lt + 1] === '/') {
+      const close = src.indexOf('>', lt + 2);
+      if (close === -1) throw new DashError('not_dash', 'Malformed MPD (unterminated closing tag).');
+      const rawName = src.slice(lt + 2, close).trim();
+      const name = rawName.split(/\s+/)[0];
+      const open = stack.pop();
+      if (!open || open.name !== name) {
+        throw new DashError('not_dash', `Malformed MPD (unexpected closing tag </${name}>).`);
+      }
+      tokens.push({ type: 'end', name, start: lt, end: close + 1, openIndex: open.tokenIndex });
+      i = close + 1;
+      continue;
+    }
+
+    // Start / self-closing tag: scan to '>' respecting quoted attribute values.
+    let j = lt + 1;
+    let quote = null;
+    while (j < src.length) {
+      const ch = src[j];
+      if (quote) {
+        if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === '>') {
+        break;
+      } else if (ch === '<') {
+        throw new DashError('not_dash', 'Malformed MPD (unexpected "<" inside a tag).');
+      }
+      j += 1;
+    }
+    if (j >= src.length) throw new DashError('not_dash', 'Malformed MPD (unterminated tag).');
+    const selfClosing = /\/\s*>$/.test(src.slice(lt, j + 1));
+    const inner = src.slice(lt + 1, selfClosing ? j - 1 : j);
+    const nameMatch = /^\s*([^\s/>]+)/.exec(inner);
+    if (!nameMatch) throw new DashError('not_dash', 'Malformed MPD (tag without a name).');
+    const name = nameMatch[1];
+    const localName = name.includes(':') ? name.slice(name.indexOf(':') + 1) : name;
+
+    // Attributes with value offsets (relative to the whole document).
+    const attrs = [];
+    const attrRegionStart = lt + 1 + nameMatch[0].length;
+    const attrRegion = src.slice(attrRegionStart, j);
+    const attrRe = /([^\s=/>]+)\s*=\s*("[^"]*"|'[^']*')/g;
+    let am;
+    while ((am = attrRe.exec(attrRegion))) {
+      const quoted = am[2];
+      const valueStart = attrRegionStart + am.index + am[0].indexOf(quoted) + 1;
+      const valueEnd = valueStart + quoted.length - 2;
+      attrs.push({
+        name: am[1],
+        localName: am[1].includes(':') ? am[1].slice(am[1].indexOf(':') + 1) : am[1],
+        value: decodeEntities(src.slice(valueStart, valueEnd)),
+        valueStart,
+        valueEnd,
+      });
+    }
+
+    const token = {
+      type: selfClosing ? 'selfclose' : 'start',
+      name,
+      localName,
+      start: lt,
+      end: j + 1,
+      attrs,
+      parentLocalName: stack.length ? stack[stack.length - 1].localName : null,
+      parentTokenIndex: stack.length ? stack[stack.length - 1].tokenIndex : -1,
+    };
+    if (!rootSeen && stack.length === 0) {
+      token.isRoot = true;
+      rootSeen = true;
+    }
+    const tokenIndex = tokens.length;
+    tokens.push(token);
+    if (!selfClosing) {
+      token.tokenIndex = tokenIndex;
+      stack.push(token);
+    }
+    i = j + 1;
+  }
+
+  if (stack.length) {
+    throw new DashError('not_dash', `Malformed MPD (unclosed <${stack[stack.length - 1].name}>).`);
+  }
+  return tokens;
+}
+
+function attrValue(token, localName) {
+  const attr = (token.attrs || []).find((a) => a.localName === localName);
+  return attr ? attr.value : null;
+}
+
+/* ------------------------------------------------------------------ */
+/* Validation                                                          */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Validates that a document is a static, single-Period, unencrypted MPD with
+ * at least one Representation. Returns { tokens, type, periodCount,
+ * representations } for reuse by the rewriter. Throws DashError otherwise.
+ */
+export function inspectDashManifest(text) {
+  const src = String(text || '');
+  if (!src.trim()) throw new DashError('not_dash', 'Empty MPD.');
+  const tokens = tokenizeDash(src);
+
+  const root = tokens.find((t) => t.isRoot);
+  if (!root || root.localName !== 'MPD') {
+    throw new DashError('not_dash', 'Not a DASH manifest (missing <MPD> root).');
+  }
+  const type = (attrValue(root, 'type') || 'static').trim().toLowerCase();
+  if (type !== 'static') {
+    throw new DashError('dash_unsupported', 'Live/dynamic DASH manifests are not supported.');
+  }
+  if (tokens.some((t) => t.type !== 'text' && t.type !== 'comment' && t.type !== 'pi' && t.localName === 'ContentProtection')) {
+    throw new DashError('dash_unsupported', 'Encrypted (DRM) DASH manifests are not supported.');
+  }
+  const periods = tokens.filter((t) => (t.type === 'start' || t.type === 'selfclose') && t.localName === 'Period');
+  if (periods.length !== 1) {
+    throw new DashError('dash_unsupported', 'Only single-Period DASH manifests are supported.');
+  }
+  const representations = tokens.filter(
+    (t) => (t.type === 'start' || t.type === 'selfclose') && t.localName === 'Representation',
+  );
+  if (!representations.length) {
+    throw new DashError('dash_unsupported', 'DASH manifest has no Representation.');
+  }
+  // EventStream / live-ish constructs are out of scope.
+  if (tokens.some((t) => t.localName === 'EventStream' || t.localName === 'ServerURL')) {
+    throw new DashError('dash_unsupported', 'DASH manifest uses unsupported live constructs.');
+  }
+  return { tokens, type, periodCount: periods.length, representations: representations.length };
+}
+
+/**
+ * Validates a template identifier value (as substituted by dash.js into the
+ * request path, e.g. the `42` in `seg-42.m4s`) before it is substituted into a
+ * signed upstream URL. Only URL-path-safe characters are allowed — no slashes,
+ * query/fragment delimiters, whitespace or controls — so substitution can
+ * never change the target host or path structure.
+ */
+export function isSafeTemplateValue(value) {
+  const v = String(value ?? '');
+  if (!v || v.length > 128) return false;
+  return /^[A-Za-z0-9._~%+-]+$/.test(v) && !v.includes('..');
+}
+
+/**
+ * Replaces each `$Identifier$` token in a template URL with a `__rrpN__`
+ * sentinel (N = identifier order). The signed token carries the sentinel form;
+ * the URL handed to dash.js keeps `$Identifier$` tokens (which dash.js itself
+ * substitutes at request time), and the proxy path route recovers the values
+ * by matching the requested suffix against the sentinel template.
+ */
+export function sentinelizeTemplate(text) {
+  const identifiers = [];
+  const templated = String(text || '').replace(TEMPLATE_TOKEN_RE, (_m, id) => {
+    const sentinel = `__rrp${identifiers.length}__`;
+    identifiers.push(id);
+    return sentinel;
+  });
+  return { templated, identifiers };
+}
+
+/** Restores `$Identifier$` tokens in a sentinel path for dash.js substitution. */
+export function restoreTemplateTokens(pathname, identifiers) {
+  return String(pathname || '').replace(/__rrp(\d+)__/g, (whole, n) => {
+    const id = identifiers[Number(n)];
+    return id ? `$${id}$` : whole;
+  });
+}
+
+function escapeRegExp(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Matches a decoded request path against a sentinel template path
+ * (`/seg/__rrp0__.m4s`). Returns the captured identifier values in order, or
+ * null when the path does not match the template shape or a captured value is
+ * unsafe. Comparison is against the full pathname, so a token cannot be
+ * replayed against sibling upstream paths.
+ */
+export function matchTemplatePath(templatePath, requestPath) {
+  const pattern = '^' + escapeRegExp(String(templatePath || '')).replace(/__rrp\d+__/g, '([^/]+)') + '$';
+  const m = new RegExp(pattern).exec(String(requestPath || ''));
+  if (!m) return null;
+  const values = m.slice(1);
+  return values.every(isSafeTemplateValue) ? values : null;
+}
+
+/** Substitutes sentinel placeholders with captured values; null if any is missing. */
+export function substituteSentinelValues(text, values) {
+  let ok = true;
+  const out = String(text || '').replace(/__rrp(\d+)__/g, (whole, n) => {
+    const v = Array.isArray(values) ? values[Number(n)] : undefined;
+    if (typeof v !== 'string' || !isSafeTemplateValue(v)) {
+      ok = false;
+      return whole;
+    }
+    return v;
+  });
+  return ok ? out : null;
+}
+
+/**
+ * Rewrites media references in an already-validated MPD.
+ *
+ * `signRef(ref, { template, baseUrl, parentUrl })` is supplied by the proxy
+ * (it owns the SSRF/host policy and token signing) and returns a same-origin
+ * replacement string or null to leave the reference untouched (`parentUrl`
+ * is the manifest URL, used as the host-policy parent; a rejected
+ * cross-host <BaseURL> poisons its parent frame — children then inherit the
+ * rejection instead of being re-parented to the manifest host):
+ *  - template=false: `ref` is a fully resolved absolute URL (BaseURL stack
+ *    already applied). Plain references become `/api/proxy?t=…` tokens.
+ *  - template=true: `ref` is a template string (contains `$Number$` etc.);
+ *    dash.js substitutes identifier values at request time, so the result is
+ *    the path-proxy wrapper `/api/proxy/p/<token>/<sentinel path>` — the token
+ *    signs the sentinel form (`__rrpN__` per identifier) and the URL handed to
+ *    dash.js keeps `$Identifier$` tokens for its own substitution.
+ *
+ * Effective BaseURL resolution follows DASH: each ancestor <BaseURL> (MPD →
+ * Period → AdaptationSet → Representation) resolves against the previous one,
+ * starting at the manifest URL. A <BaseURL> element's text is replaced with
+ * the path-wrapper around its resolved value so nested relative references
+ * keep working through the proxy after dash.js resolves them.
+ */
+export function rewriteDashManifest(text, tokens, manifestUrl, signRef) {
+  const edits = [];
+  // Open-element stack: { localName, tokenIndex, baseUrl, baseIsTemplate }
+  const stack = [{ localName: '#root', tokenIndex: -1, baseUrl: manifestUrl, rawBaseUrl: null, baseAllowed: true, baseIsTemplate: false }];
+  const currentBase = () => stack[stack.length - 1].baseUrl;
+  // A <BaseURL> whose own rewrite was rejected by the host policy poisons all
+  // references beneath it (inheritance is tracked via baseAllowed frames).
+  const currentBaseAllowed = () => stack[stack.length - 1].baseAllowed !== false;
+
+  const resolveAbs = (ref, base) => {
+    try {
+      return new URL(ref, base).href;
+    } catch {
+      return null;
+    }
+  };
+
+  const rewriteAttr = (token, attr) => {
+    const raw = attr.value;
+    if (!raw || /^(data|blob|skd):/i.test(raw)) return;
+    if (!currentBaseAllowed()) return;
+    const hasTemplate = templateIdentifiersIn(raw).length > 0;
+    if (hasTemplate) {
+      // Templates are only meaningful as relative refs; absolute template URLs
+      // cannot be signed safely and are left untouched.
+      if (/^[a-z][a-z0-9+.-]*:/i.test(raw) || raw.startsWith('//')) return;
+      const base = currentBase();
+      if (templateIdentifiersIn(base).length) return;
+      let absTemplate;
+      try {
+        absTemplate = new URL(raw, base).href;
+      } catch {
+        return;
+      }
+      const signed = signRef(absTemplate, { template: true, parentUrl: manifestUrl });
+      if (signed) edits.push({ start: attr.valueStart, end: attr.valueEnd, replacement: signed });
+      return;
+    }
+    const abs = resolveAbs(raw, currentBase());
+    if (!abs) return;
+    const signed = signRef(abs, { template: false, parentUrl: manifestUrl });
+    if (signed) edits.push({ start: attr.valueStart, end: attr.valueEnd, replacement: signed });
+  };
+
+  for (let idx = 0; idx < tokens.length; idx++) {
+    const token = tokens[idx];
+    if (token.type === 'start' || token.type === 'selfclose') {
+      const parentEntry = stack[stack.length - 1];
+      if (token.localName === 'BaseURL') {
+        const next = tokens[idx + 1];
+        const textToken = next && next.type === 'text' ? next : null;
+        const rawText = textToken ? textToken.value.trim() : '';
+        const abs = rawText ? resolveAbs(rawText, parentEntry.baseUrl) : parentEntry.baseUrl;
+        // DASH semantics: a <BaseURL> sets the base for its PARENT element's
+        // subtree (it is a sibling of Period/AdaptationSet, not an ancestor),
+        // so it mutates the parent frame rather than pushing its own. Frames
+        // pushed afterwards inherit the updated values; a host-policy
+        // rejection poisons the parent's refs (they resolve against this host).
+        let baseAllowed = parentEntry.baseAllowed !== false;
+        if (textToken && abs && baseAllowed) {
+          const signed = signRef(abs, { template: false, baseUrl: true, parentUrl: manifestUrl });
+          if (signed) {
+            edits.push({ start: textToken.start, end: textToken.end, replacement: signed });
+          } else {
+            baseAllowed = false;
+          }
+        } else if (!abs) {
+          baseAllowed = false;
+        }
+        parentEntry.baseUrl = abs || parentEntry.baseUrl;
+        parentEntry.rawBaseUrl = rawText || parentEntry.rawBaseUrl || null;
+        parentEntry.baseAllowed = baseAllowed;
+        continue;
+      }
+
+      // SegmentTemplate / SegmentList / single-segment references.
+      if (token.localName === 'SegmentTemplate') {
+        for (const attr of token.attrs || []) {
+          if (attr.localName === 'media' || attr.localName === 'initialization' || attr.localName === 'index') {
+            rewriteAttr(token, attr);
+          }
+        }
+      } else if (token.localName === 'SegmentURL') {
+        for (const attr of token.attrs || []) {
+          if (attr.localName === 'media' || attr.localName === 'index') rewriteAttr(token, attr);
+        }
+      } else if (token.localName === 'Initialization') {
+        for (const attr of token.attrs || []) {
+          if (attr.localName === 'sourceURL') rewriteAttr(token, attr);
+        }
+      } else if (token.localName === 'RepresentationIndex') {
+        for (const attr of token.attrs || []) {
+          if (attr.localName === 'sourceURL') rewriteAttr(token, attr);
+        }
+      }
+
+      if (token.type === 'start') {
+        stack.push({
+          localName: token.localName,
+          tokenIndex: idx,
+          // Children inherit the enclosing base-resolution state: the nearest
+          // BaseURL frame's baseUrl/baseAllowed already reflect the effective
+          // base, so copying from the parent frame is correct.
+          baseUrl: parentEntry.baseUrl,
+          rawBaseUrl: parentEntry.rawBaseUrl || null,
+          baseAllowed: parentEntry.baseAllowed !== false,
+          baseIsTemplate: false,
+        });
+      }
+    } else if (token.type === 'end') {
+      // Pop back to the matching open element (tolerates the void-treated
+      // <BaseURL> push above).
+      for (let s = stack.length - 1; s > 0; s--) {
+        if (stack[s].tokenIndex === token.openIndex) {
+          stack.length = s;
+          break;
+        }
+      }
+    }
+  }
+  return applyEdits(text, edits);
+}
+
+/** Applies offset edits (ascending) to `text`. Edits must not overlap. */
+export function applyEdits(text, edits) {
+  if (!edits.length) return text;
+  const sorted = [...edits].sort((a, b) => a.start - b.start);
+  let out = '';
+  let cursor = 0;
+  for (const edit of sorted) {
+    out += text.slice(cursor, edit.start) + edit.replacement;
+    cursor = edit.end;
+  }
+  out += text.slice(cursor);
+  return out;
+}

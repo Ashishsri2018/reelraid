@@ -374,3 +374,30 @@ Running log of changes shipped each session.
 ### Decisions / open follow-ups
 
 - Commit on `main`; no push unless requested.
+
+## 2026-12-29 — Format cleanup, codec capability gate, lazy DASH (branch `feat/dash-codec-formats`)
+
+### What changed
+
+- **`server/dash.js` (new)** — bounded MPD tokenizer/validator/rewriter (no XML dependency): raw-offset splicing of SegmentTemplate media/initialization, SegmentURL, Initialization/RepresentationIndex sourceURL and `<BaseURL>` text; static/VOD, single-Period, unencrypted only (typed `DashError` codes); DOCTYPE/entities rejected; `<BaseURL>` host-policy verdict poisons its subtree (BaseURL is a parent-subtree setter in DASH, not an ancestor — frame mutation, not stack push); template sentinels (`__rrpN__`) + safe-value matching (`isSafeTemplateValue`, `matchTemplatePath`).
+- **`server/proxy.js`** — DASH detection (`.mpd` / `application/dash+xml`, 8 MiB declared-cap / 4 MiB read-cap, `not_dash`/`dash_unsupported`/`manifest_too_large`); `signDashRef` (plain refs → `?t=` tokens, template/BaseURL refs → `/api/proxy/p/<token>/<path-with-$…$>`, HLS nested-host policy shared); `resolvePathProxyTarget` (sentinel match or directory-bounded suffix; template/base confusion and cross-host replay rejected); cache keys include the resolved target; `.mpd` content-type guess.
+- **`server/routes/api.js`** — `GET|HEAD /proxy/p/:token` + `/proxy/p/:token/*splat` → `proxyHandler`.
+- **`server/streamcheck.js`** — kinds preserved (`mp4`/`webm`/`mkv`/`mov`/`hls`/`dash`, `.m4v`→`mp4`); `.mkv` accepted; ffprobe queries codec tags + `attached_pic` (ignored); browser-possible sets widened (HEVC, AC-3/E-AC-3, ALAC, PCM); multi-track acceptance (≥1 possible video, ≥1 possible audio when audio present); `codecs` metadata returned/cached; `checkDashManifest` bounded gate.
+- **`server/db.js`** — `stream_checks.codecs TEXT` (CREATE + PRAGMA migration).
+- **`server/providers.js`** — kind no longer collapsed; labels HLS/DASH/WebM/MP4/MOV/MKV; `codecs` attached when probed.
+- **`public/js/player.js`** — `loadDashLibrary` (lazy `/vendor/dashjs.min.js`, cached promise, null on error); `sourceCodecsSupported` pure gate (metadata-less sources pass; decodable-track test via full `container; codecs="ratio"` MIME strings checked with `canPlayType`/`MediaSource.isTypeSupported`, injectable env, detached probe `<video>` in-browser); gate runs before consent/network; codec failures skip direct→proxy retry; dash lifecycle mirrors HLS (deferred `initialize(..., false)`; dash.js has no start/stop — `setDashScheduling` flips `streaming.scheduling.scheduleWhilePaused` on visibility/play/replay; settings under `streaming.buffer.*`/`streaming.scheduling.*` per the 5.3 typings; ERROR payload `{ error, event }` routed manifest/download→fail-fast else counted; hidden-tab guard for errors/stall), teardown/destroy wired.
+- **`server/app.js`** — `/vendor/dashjs.min.js` served from `node_modules/dashjs/dist/modern/umd/dash.all.min.js` (gzip/ETag like hls.js).
+- **Formats** — `server/stremio-media.js` + `public/js/stremio.js` classify `.mpd`→`dash`, `.mov`→`mov` (+ `video/quicktime`, `application/dash+xml` content types); `ui.js` downloads include `mov`; `views.js` pending-result copy updated.
+- **Dependency** — `dashjs@5.3.0` added (827 KB UMD bundle served lazily; `npm audit` reports 1 high severity — not addressed here).
+- **Tests** — new `tests/streamcheck.test.mjs` (fake ffprobe + local mock server: kinds, multi-track, HEVC+E-AC-3, cover-art, bad audio/video, DASH live/DRM/fake, codec cache); `tests/proxy.test.mjs` (+6 DASH tests incl. full segment path-request round trip); `tests/player.test.mjs` (codec gate, dash loader, mov download); updated `stremio`/`stremio-media` classification expectations from `.mpd`-rejected to `dash`.
+- **Docs** — `README.md`, `architecture.md`, `known-issues.md`, this log; `AGENTS.md` invariants updated separately.
+
+### Verification
+
+- `npm test`: 151/151 pass.
+- Targeted suites (`player`, `streamcheck`, `proxy`, `stremio`, `stremio-media`) pass individually.
+
+### Decisions / open follow-ups
+
+- DASH scope stays VOD/single-Period/unencrypted; live/multi-period/DRM need a separate design (see `known-issues.md`).
+- `npm audit` high-severity finding in the dashjs dependency tree left for a dedicated bump.

@@ -23,8 +23,10 @@ const INTERMEDIATE_LIMIT = 2;
 
 const MEDIA_EXTENSIONS = new Map([
   ['.m3u8', 'hls'],
+  ['.mpd', 'dash'],
   ['.mp4', 'mp4'],
   ['.m4v', 'mp4'],
+  ['.mov', 'mov'],
   ['.webm', 'webm'],
   ['.mkv', 'mkv'],
 ]);
@@ -124,6 +126,8 @@ function kindFromContentType(raw) {
   if (ct === 'video/mp4') return 'mp4';
   if (ct === 'video/webm') return 'webm';
   if (ct === 'video/x-matroska' || ct === 'video/matroska') return 'mkv';
+  if (ct === 'video/quicktime') return 'mov';
+  if (ct === 'application/dash+xml') return 'dash';
   return null;
 }
 

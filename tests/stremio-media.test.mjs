@@ -113,9 +113,17 @@ test('classifyStremioMedia recognizes direct media kinds and rejects non-media U
   assert.equal(classifyStremioMedia('https://cdn.example/proxy/manifest?t=abc').kind, 'hls');
   assert.equal(classifyStremioMedia('https://cdn.example/movie.mp4').kind, 'mp4');
   assert.equal(classifyStremioMedia('https://cdn.example/clip.webm').kind, 'webm');
+  assert.deepEqual(classifyStremioMedia('https://cdn.example/movie.mpd?sig=1'), {
+    url: 'https://cdn.example/movie.mpd?sig=1',
+    kind: 'dash',
+  });
+  assert.deepEqual(classifyStremioMedia('https://cdn.example/movie.mov'), {
+    url: 'https://cdn.example/movie.mov',
+    kind: 'mov',
+  });
   assert.equal(classifyStremioMedia('http://127.0.0.1:8080/dev.m3u8').kind, 'hls');
   for (const bad of [
-    'https://cdn.example/movie.mpd',
+    'https://cdn.example/movie.avi',
     'https://cdn.example/file.avi',
     'ftp://cdn.example/movie.mp4',
     'https://user:pass@cdn.example/movie.mp4',

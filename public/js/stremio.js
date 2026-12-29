@@ -26,13 +26,15 @@ export const STREMIO_FETCH_RETRY_DELAYS_MS = Object.freeze([180, 420]);
 
 const MEDIA_EXTENSIONS = new Map([
   ['.m3u8', 'hls'],
+  ['.mpd', 'dash'],
   ['.mp4', 'mp4'],
   ['.m4v', 'mp4'],
+  ['.mov', 'mov'],
   ['.webm', 'webm'],
   ['.mkv', 'mkv'],
 ]);
 
-const MEDIA_KINDS = new Set(['hls', 'mp4', 'webm', 'mkv']);
+const MEDIA_KINDS = new Set(['hls', 'dash', 'mp4', 'webm', 'mkv', 'mov']);
 const UPSTREAM_HEADER_NAMES = new Map([
   ['referer', 'Referer'],
   ['user-agent', 'User-Agent'],
@@ -455,7 +457,7 @@ export function catalogUrl(base, type, catalogId) {
 
 /* ------------------------------ playable filtering ------------------------------ */
 
-/** Classifies a direct stream URL as browser-playable HLS/MP4/WebM/MKV, or null. */
+/** Classifies a direct stream URL as browser-playable HLS/DASH/MP4/WebM/MKV/MOV, or null. */
 export function classifyMediaUrl(raw) {
   const url = parseAllowedUrl(typeof raw === 'string' ? raw : '', { allowLocalHttp: true });
   if (!url) return null;

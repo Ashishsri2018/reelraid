@@ -5,6 +5,16 @@ import { Readable } from 'node:stream';
 import { config } from './config.js';
 import { signProxyToken, verifyProxyToken } from './auth.js';
 import { DEFAULT_UA } from './streamcheck.js';
+import {
+  DashError,
+  inspectDashManifest,
+  matchTemplatePath,
+  restoreTemplateTokens,
+  rewriteDashManifest,
+  sentinelizeTemplate,
+  substituteSentinelValues,
+  templateIdentifiersIn,
+} from './dash.js';
 
 // undici is only needed to pin the validated DNS answer into the connection (H2). Its
 // pinned `lookup` receives the exact addresses `resolvePublic` validated, so a rebinding
@@ -96,7 +106,11 @@ export function clearProxyCache() {
 
 function cacheKeyFor(payload) {
   const headers = Object.entries(payload.h || {}).sort(([a], [b]) => a.localeCompare(b));
-  return crypto.createHash('sha256').update(`${payload.u}\n${JSON.stringify(headers)}`).digest('hex');
+  // Path-proxy requests target the same signed base URL with a concrete suffix;
+  // the cache key must include the resolved target (cacheTargetOf) so distinct
+  // segments never share a cached body.
+  const target = payload.cacheTarget || payload.u;
+  return crypto.createHash('sha256').update(`${target}\n${JSON.stringify(headers)}`).digest('hex');
 }
 
 function lookupSegment(key) {
@@ -616,6 +630,53 @@ function rewriteNestedUri(ref, baseUrl, providerHeaders, { crossHost = false, pa
 }
 
 /**
+ * Signs a resolved DASH reference for the proxy. Plain references become
+ * `/api/proxy?t=…` tokens; template references become the path wrapper
+ * `/api/proxy/p/<token>/<sentinel path>` where the token signs the sentinel
+ * form and `<sentinel path>` keeps `$Identifier$` tokens for dash.js.
+ * `baseUrl` references always use the path wrapper so nested relative refs
+ * resolve against the signed base. Returns null when the host policy rejects
+ * the target (same rule as HLS nested URIs).
+ */
+function signDashRef(ref, { template = false, baseUrl = false, parentUrl, providerHeaders, crossHost, parentExp }) {
+  let abs;
+  try {
+    abs = new URL(ref);
+  } catch {
+    return null;
+  }
+  if (abs.protocol !== 'http:' && abs.protocol !== 'https:') return null;
+  if (abs.username || abs.password) return null;
+  if (rejectLiteralPrivateHost(abs.hostname)) return null;
+  let parentHost = '';
+  try {
+    parentHost = new URL(parentUrl).hostname;
+  } catch {
+    return null;
+  }
+  if (!crossHost && !nestedHostAllowed(abs.hostname, parentHost)) return null;
+  const sameRegistrable = registrableDomain(abs.hostname) === registrableDomain(parentHost);
+  const scoped = sameRegistrable ? { ...(providerHeaders || {}) } : headersForHost(providerHeaders, parentHost, abs.hostname);
+  const now = Date.now();
+  let ttlMs = config.proxyTokenTtlMs;
+  if (Number.isFinite(parentExp)) ttlMs = Math.min(ttlMs, parentExp - now);
+  if (ttlMs <= 0) return null;
+
+  if (!template && !baseUrl && !templateIdentifiersIn(abs.pathname + abs.search)) {
+    const token = signProxyToken(abs.href, scoped, ttlMs, { crossHost });
+    return `/api/proxy?t=${token}`;
+  }
+  // Sentinel form (signed) and display form (with $Identifier$ tokens).
+  // Use the raw pathname/search (no URL re-parse) so `$…$` tokens survive;
+  // `abs` only contributes the host AND protocol for the signed URL.
+  const combined = abs.pathname + abs.search;
+  const { templated } = sentinelizeTemplate(combined);
+  const signedUrl = `${abs.protocol}//${abs.host}${templated}`;
+  const token = signProxyToken(signedUrl, scoped, ttlMs, { crossHost });
+  return `/api/proxy/p/${token}${combined}`;
+}
+
+/**
  * Rewrites every URI in an HLS playlist (variant streams, segments, keys, maps) to signed proxy URLs.
  * `options.crossHost` allows public off-site URIs and propagates the capability to nested tokens;
  * the SSRF guard still runs for every fetch.
@@ -753,6 +814,7 @@ function guessContentType(pathname) {
   if (ext === '.mkv') return 'video/x-matroska';
   if (ext === '.mov') return 'video/quicktime';
   if (ext === '.m3u8') return 'application/vnd.apple.mpegurl';
+  if (ext === '.mpd') return 'application/dash+xml';
   if (ext === '.ts') return 'video/mp2t';
   if (ext === '.m4s') return 'video/iso.segment';
   return 'application/octet-stream';
@@ -764,6 +826,31 @@ function looksLikeManifest(upstream, finalUrl) {
   const path = new URL(finalUrl).pathname;
   if (/\.m3u8$/i.test(path)) return true;
   return false;
+}
+
+function looksLikeDash(upstream, finalUrl) {
+  const ct = String(upstream.headers.get('content-type') || '').toLowerCase();
+  if (ct.includes('dash+xml')) return true;
+  try {
+    return /\.mpd$/i.test(new URL(finalUrl).pathname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validates and rewrites an MPD body: every media reference (SegmentTemplate
+ * media/initialization, SegmentURL, Initialization/RepresentationIndex
+ * sourceURL) and every <BaseURL> becomes a signed proxy URL under the same
+ * host policy as HLS nested URIs. Throws DashError for unsupported shapes.
+ */
+export function rewriteDash(text, baseUrl, providerHeaders = {}, options = {}) {
+  const { tokens } = inspectDashManifest(text);
+  const crossHost = options?.crossHost === true;
+  const parentExp = Number.isFinite(options?.parentExp) ? options.parentExp : null;
+  return rewriteDashManifest(text, tokens, baseUrl, (ref, { template = false, baseUrl: isBase = false, parentUrl } = {}) =>
+    signDashRef(ref, { template, baseUrl: isBase, parentUrl: parentUrl || baseUrl, providerHeaders, crossHost, parentExp }),
+  );
 }
 
 /** Strips path separators, control characters and header-injection characters from a filename. */
@@ -813,11 +900,96 @@ function attachmentDisposition(url, contentType, requested = '') {
   return `attachment; filename="${ascii}"; filename*=UTF-8''${encoded}`;
 }
 
+/**
+ * Resolves a path-proxy request (`/api/proxy/p/<token><suffix>`) to a concrete
+ * upstream URL. When the signed URL carries `__rrpN__` sentinels, the suffix
+ * (with dash.js-substituted identifier values) is matched against the sentinel
+ * template and the values substituted; otherwise the suffix is appended to
+ * the signed directory. Returns null when the request does not match the
+ * signed shape (the handler then answers bad_token).
+ */
+export function resolvePathProxyTarget(payload, suffix) {
+  const signed = new URL(payload.u);
+  const suffixText = String(suffix || '');
+  if (!suffixText || suffixText.includes('\\') || /[\u0000-\u001f\u007f]/.test(suffixText)) return null;
+  if (templateIdentifiersIn(signed.pathname).length) return null;
+
+  const signedPath = signed.pathname;
+  const sentinelIdx = signedPath.indexOf('__rrp');
+  if (sentinelIdx >= 0) {
+    const templatePath = signedPath;
+    const requestPath = suffixText.startsWith('/') ? suffixText : `/${suffixText}`;
+    const values = matchTemplatePath(templatePath, requestPath);
+    if (!values) return null;
+    const substituted = substituteSentinelValues(signedPath, values);
+    if (!substituted) return null;
+    const target = new URL(substituted, `${signed.protocol}//${signed.host}`);
+    target.host = signed.host;
+    target.protocol = signed.protocol;
+    target.search = substituteSentinelValues(signed.search, values) ?? signed.search;
+    return target.href;
+  }
+  // A path request against a plain (non-sentinel) token must target the
+  // signed URL itself (empty suffix) or a path under its directory.
+  if (suffixText === '/') return signed.href;
+
+  // BaseURL wrapper: suffix relative to the signed URL's directory.
+  let rel = suffixText;
+  try {
+    rel = decodeURIComponent(suffixText);
+  } catch {
+    /* keep raw */
+  }
+  if (rel.startsWith('//')) return null;
+  // A signed template token must never be replayed against sibling paths:
+  // the suffix must stay under the signed URL's directory.
+  const baseDir = signedPath.slice(0, signedPath.lastIndexOf('/') + 1);
+  let target;
+  try {
+    target = new URL(rel, `${signed.protocol}//${signed.host}${baseDir}`);
+  } catch {
+    return null;
+  }
+  if (!target.pathname.startsWith(baseDir)) return null;
+  return target.href;
+}
+
 export async function proxyHandler(req, res) {
-  const token = typeof req.query.t === 'string' ? req.query.t : '';
-  const payload = verifyProxyToken(token);
-  if (!payload) {
-    return res.status(403).json({ error: { code: 'bad_token', message: 'Stream link is invalid or expired. Reload the page.' } });
+  // Path-proxy route: /api/proxy/p/<token><suffix> (DASH BaseURL/template refs).
+  const pathToken = req.params && typeof req.params.token === 'string' ? req.params.token : '';
+  let payload = null;
+  if (pathToken) {
+    const verified = verifyProxyToken(pathToken);
+    if (!verified) {
+      return res.status(403).json({ error: { code: 'bad_token', message: 'Stream link is invalid or expired. Reload the page.' } });
+    }
+    const rawUrl = String(req.originalUrl || req.url || '');
+    const marker = `/api/proxy/p/${pathToken}`;
+    const markerAt = rawUrl.indexOf(marker);
+    if (markerAt === -1) {
+      return res.status(403).json({ error: { code: 'bad_token', message: 'Stream link is invalid or expired. Reload the page.' } });
+    }
+    let suffix = rawUrl.slice(markerAt + marker.length);
+    const qAt = suffix.indexOf('?');
+    if (qAt >= 0) suffix = suffix.slice(0, qAt);
+    let decoded = suffix;
+    try {
+      decoded = decodeURIComponent(suffix);
+    } catch {
+      /* keep raw segment */
+    }
+    const target = resolvePathProxyTarget(verified, decoded);
+    if (!target) {
+      return res.status(403).json({ error: { code: 'bad_token', message: 'Stream link is invalid or expired. Reload the page.' } });
+    }
+    payload = { ...verified, cacheTarget: target };
+    payload.u = target;
+  } else {
+    const token = typeof req.query.t === 'string' ? req.query.t : '';
+    payload = verifyProxyToken(token);
+    if (!payload) {
+      return res.status(403).json({ error: { code: 'bad_token', message: 'Stream link is invalid or expired. Reload the page.' } });
+    }
   }
 
   const asAttachment = req.query.dl === '1';
@@ -871,6 +1043,45 @@ export async function proxyHandler(req, res) {
       return res.status(502).json({
         error: { code: 'upstream_error', message: `Upstream responded ${upstream.status}.` },
       });
+    }
+
+    // --- DASH manifest: validate shape, rewrite every ref to a signed proxy URL ---
+    if (looksLikeDash(upstream, finalUrl)) {
+      const ct = String(upstream.headers.get('content-type') || '').toLowerCase();
+      const len = Number(upstream.headers.get('content-length') || 0);
+      if (len > 8 * 1024 * 1024) {
+        upstream.body?.cancel().catch(() => {});
+        return res.status(502).json({ error: { code: 'manifest_too_large', message: 'DASH manifest is unreasonably large.' } });
+      }
+      let buf;
+      try {
+        if (ct.startsWith('video/')) {
+          upstream.body?.cancel().catch(() => {});
+          return res.status(502).json({ error: { code: 'not_dash', message: 'Expected a DASH manifest but got video data.' } });
+        }
+        buf = await readBodyCapped(upstream, 4 * 1024 * 1024);
+      } catch (err) {
+        if (err?.code === 'too_large') {
+          return res.status(502).json({ error: { code: 'manifest_too_large', message: 'DASH manifest is unreasonably large.' } });
+        }
+        if (clientAbort.signal.aborted) return undefined;
+        return res.status(502).json({ error: { code: 'upstream_error', message: 'Failed to read DASH manifest.' } });
+      }
+      let rewritten;
+      try {
+        rewritten = rewriteDash(buf.toString('utf8'), finalUrl, payload.h, { crossHost: payload.x === true, parentExp: payload.exp });
+      } catch (err) {
+        if (err instanceof DashError) {
+          return res.status(502).json({ error: { code: err.code, message: err.message } });
+        }
+        throw err;
+      }
+      res.status(200);
+      res.set({
+        'Content-Type': 'application/dash+xml; charset=utf-8',
+        'Cache-Control': 'private, max-age=10',
+      });
+      return res.send(rewritten);
     }
 
     // --- HLS manifest: rewrite every URI to a signed proxy URL ---
