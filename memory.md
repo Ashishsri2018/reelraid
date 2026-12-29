@@ -588,3 +588,26 @@ Running log of changes shipped each session.
 ### Decisions / open follow-ups
 
 - `.srt` sidecars are dropped client-side (server conversion retained for direct-minted tokens); `.m3u8` sidecars are not attached (manifest subtitles cover them). `addon_catalog` discovery rows still not rendered. No push/deploy.
+
+## 2026-12-29 — Bugfix batch: undici proxy, Stremio Unified Streams, settings/menus, watch cards, Continue Watching
+
+### What changed
+
+- **Undici security + proxy compatibility (`package-lock.json`, `server/proxy.js`)** — `npm audit fix` bumps undici 6.21.3 → 6.29.2 (0 vulnerabilities). `fetchWithDispatcher()` pairs a pinned npm-undici dispatcher with npm-undici's own `fetch` when global fetch is native (Node 26's bundled undici 8 rejects npm undici 6's Agent with `invalid onError method`), while preserving test stubs; both `fetchPublic` and `fetchUpstream` use it; loopback regression test added.
+- **Unified Streams filtering + resolution (`public/js/stremio.js`, `server/stremio-media.js`)** — blocklist for clearly unsupported extensions/content types (`.flv`, `.avi`, `.zip`, archives, docs/images…) checked by path and S3 response metadata (recognized media path wins over conflicting metadata); unknown-extension and extensionless links are kept as `resolver: 'probe'` page candidates and resolved server-side through the bounded HTML/redirect probe chain; server re-checks unsupported types before fetching and requires `resolve !== false` for known/probe pages. Raw addon check: 47 raw → 45 supported candidates, 44 prepared OK through proxy (1 dead pixeldrain 404).
+- **Settings addon controls (`public/js/settings.js`)** — Stremio addons section moved directly below the preference grid, above auto-switch and Favorite providers; per-addon **Refresh** and **Edit URL…** (edit mode submit becomes **Save URL**) preserving enabled/favorite migration.
+- **Multiline source menus (`public/js/ui.js`, `views.js`, CSS)** — structured option parts (`primary`/`description`/`meta`), wrapping rich source/addon menus up to 460px right-aligned with 420px/68vh scroll; season pickers remain compact.
+- **Watch episode cards (`views.js`, CSS)** — thumbnail cards with 16:9 stills, Now playing/Watched badges, progress bar, hover/focus play overlay.
+- **Continue Watching correctness (`server/catalog.js`, `views.js`)** — group progress by title; latest unfinished row returned; finished series advance to the next episode (preserving newer unfinished later progress, skipping finished next rows, synthesizing 0% next-up), finales/movies drop; `episodeName` included. Client tracks pending progress writes (await up to 3 s before home/list/detail/watch fetches), clears `homeDataCache` on every save, awaits in-page/destroy saves and uses keepalive beacon for real `pagehide` unloads.
+- **Docs (`README.md`, `architecture.md`, `known-issues.md`)** — synced all above.
+
+### Verification
+
+- `npm test` **238/238 pass** (new proxy/fetchWithDispatcher, Stremio blocklist+probe, settings order/Edit URL, source option parts, episode cards, progress sync, Continue Watching next-up/finale tests).
+- `npm audit` 0 vulnerabilities.
+- `npm run build` wrote 13 files to `dist/public/` (59.4 KB inlined CSS); verified built `views.js`, `settings.js`, `stremio.js`, `index.html` contain the new code/styles.
+
+### Decisions / open follow-ups
+
+- No browser capability test for every addon link; blocklist + bounded server probes only, per user clarification.
+- No push/deploy.

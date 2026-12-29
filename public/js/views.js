@@ -77,6 +77,92 @@ function updateCachedListEntries(mutator) {
   if (mutator(list)) homeDataCache.set({ home, list }, homeCacheSig(home, list));
 }
 
+// Progress writes happen while leaving a watch page (player.destroy flushes a
+// final position) and on a throttled cadence during playback. Track them so home
+// and list wait for the latest save before fetching, and drop the cached home
+// snapshot so returning home never repaints stale Continue Watching entries.
+const PROGRESS_FLUSH_WAIT_MS = 3000;
+const pendingProgressWrites = new Set();
+
+function invalidateHomeCache() {
+  homeDataCache.clear();
+}
+
+function trackProgressWrite(promise) {
+  const tracked = Promise.resolve(promise)
+    .catch(() => {})
+    .finally(() => pendingProgressWrites.delete(tracked));
+  pendingProgressWrites.add(tracked);
+  return tracked;
+}
+
+async function waitForProgressWrites() {
+  if (!pendingProgressWrites.size) return;
+  const all = (async () => {
+    while (pendingProgressWrites.size) {
+      await Promise.allSettled([...pendingProgressWrites]);
+    }
+  })();
+  let timer = null;
+  try {
+    await Promise.race([
+      all,
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, PROGRESS_FLUSH_WAIT_MS);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  }
+}
+
+function sourceKindText(s) {
+  if (s?.mode === 'embed') return 'Embed';
+  const kind = String(s?.kind || '').trim();
+  return kind ? kind.toUpperCase() : 'Direct';
+}
+
+/**
+ * Builds the structured option shown in source menus: provider on the primary
+ * line, stream label/description on wrapping lines, and kind/quality/language/
+ * subtitle metadata beneath. `label` remains the concise trigger summary.
+ */
+export function sourceOptionParts(s, favorite = false) {
+  const provider = String(s?.providerName || 'Source');
+  const label = String(s?.label || '').trim();
+  const primary = `${favorite ? '★ ' : ''}${provider}`;
+  const description = label || 'Direct stream';
+  const meta = [];
+  meta.push(sourceKindText(s));
+  if (s?.quality && s.quality !== 'Auto' && !description.includes(s.quality)) meta.push(s.quality);
+  if (s?.language) meta.push(languageLabel(s.language));
+  const subs = Array.isArray(s?.subtitleLanguages) ? s.subtitleLanguages : [];
+  if (subs.length) meta.push(`Subs ${subs.map((code) => languageLabel(code)).join(', ')}`);
+  const metaText = meta.join(' · ');
+  const triggerLabel = sourceOptionText(s, favorite);
+  return {
+    label: triggerLabel,
+    primary,
+    description,
+    meta: metaText,
+    title: [triggerLabel, metaText].filter(Boolean).join('\n'),
+  };
+}
+
+export function sourceOptionText(s, favorite = false) {
+  const label = String(s?.label || '');
+  const extra = s?.quality && s.quality !== 'Auto' && !label.includes(s.quality) ? ` · ${s.quality}` : '';
+  let main = s?.providerName || 'Source';
+  if (label) main += ` — ${label}${extra}`;
+  const tail = [];
+  if (s?.mode === 'embed') tail.push('Embed');
+  if (s?.language) tail.push(languageLabel(s.language));
+  return `${favorite ? '★ ' : ''}${main}${tail.length ? ` · ${tail.join(' · ')}` : ''}`;
+}
+
 /* Stremio catalogs are fetched with `cache: 'no-store'`, so a fresh browser
  * cache never helps. Keep the last successful page per addon/catalog in SPA
  * memory: return to home paints cached rows and only stale rows revalidate. */
@@ -805,6 +891,8 @@ export function homeView(el, ctx) {
     const usePrefetch = Boolean(prefetch && !prefetchUsed);
     if (usePrefetch) prefetchUsed = true;
     defaultHomePromise = (async () => {
+      await waitForProgressWrites();
+      if (disposed) return;
       let home;
       let list = { continue: [] };
       try {
@@ -1426,6 +1514,8 @@ export function detailView(el, ctx, params = {}) {
   (async () => {
     let detail;
     try {
+      await waitForProgressWrites();
+      if (disposed) return;
       detail = await api.title(slug, ac.signal);
     } catch (err) {
       if (disposed || err?.name === 'AbortError') return;
@@ -1799,12 +1889,27 @@ export function watchView(el, ctx, params = {}) {
   let stremioCleanup = null;
   let prefCleanup = null;
   let seasonMenuCleanup = null;
+  // pagehide runs before the player's own listener (registered later), so a final
+  // unload flush can use the keepalive beacon while in-app saves stay awaitable.
+  let watchPageHiding = false;
+  const watchPageHideHandler = () => {
+    watchPageHiding = true;
+  };
+  const watchPageShowHandler = () => {
+    watchPageHiding = false;
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('pagehide', watchPageHideHandler);
+    window.addEventListener('pageshow', watchPageShowHandler);
+  }
   ctx.setSearchInput('');
   mountKids(el, loadingEl('Preparing player…'));
 
   (async () => {
     let detail;
     try {
+      await waitForProgressWrites();
+      if (disposed) return;
       detail = await api.title(slug, ac.signal);
     } catch (err) {
       if (disposed || err?.name === 'AbortError') return;
@@ -2333,17 +2438,6 @@ export function watchView(el, ctx, params = {}) {
       sourcesInfo.wrap.classList.remove('hidden');
     }
 
-    function sourceOptionText(s, favorite) {
-      const label = String(s.label || '');
-      const extra = s.quality && s.quality !== 'Auto' && !label.includes(s.quality) ? ` · ${s.quality}` : '';
-      let main = s.providerName || 'Source';
-      if (label) main += ` — ${label}${extra}`;
-      const tail = [];
-      if (s.mode === 'embed') tail.push('Embed');
-      if (s.language) tail.push(languageLabel(s.language));
-      return `${favorite ? '★ ' : ''}${main}${tail.length ? ` · ${tail.join(' · ')}` : ''}`;
-    }
-
     function syncUnderbar() {
       const active = sources[activeSourceIndex] || null;
       const target = downloadFileTarget(active);
@@ -2460,7 +2554,7 @@ export function watchView(el, ctx, params = {}) {
       sourceSelect.setOptions(
         localSources.map((s) => ({
           value: s.id,
-          label: sourceOptionText(s, prefs.favoriteProviders.includes(String(s.providerId || '').toLowerCase())),
+          ...sourceOptionParts(s, prefs.favoriteProviders.includes(String(s.providerId || '').toLowerCase())),
         })),
         { value: activeLocal ? activeLocal.id : null },
       );
@@ -2541,7 +2635,7 @@ export function watchView(el, ctx, params = {}) {
               placeholder: 'Select a source',
               options: addonSources.map((s) => ({
                 value: s.id,
-                label: sourceOptionText(s, favorite),
+                ...sourceOptionParts(s, favorite),
               })),
               value: active && active.origin === 'stremio' && active.providerId === pid ? active.id : null,
               onChange: (sourceId) => pickSourceById(sourceId),
@@ -2901,8 +2995,16 @@ export function watchView(el, ctx, params = {}) {
               position: Math.round(position * 100) / 100,
               duration: Math.round(duration * 100) / 100,
             };
-            if (meta?.final) sendProgressBeacon(payload);
-            else api.saveProgress(payload).catch(() => {});
+            invalidateHomeCache();
+            // Real unload: pagehide already set the flag before the player flushes.
+            // Keep using the beacon/keepalive path so the last position survives.
+            if (meta?.final && watchPageHiding) {
+              sendProgressBeacon(payload);
+              return;
+            }
+            // In-page saves (including player.destroy during SPA navigation) stay
+            // awaitable so the next home/list request sees the updated progress.
+            trackProgressWrite(api.saveProgress(payload));
           },
           onSourceChange: (idx, changedSource, meta = {}) => {
             activeSourceIndex = idx;
@@ -3007,23 +3109,59 @@ export function watchView(el, ctx, params = {}) {
         seasonSelect = seasonMenu.root;
         seasonMenuCleanup = () => seasonMenu.close();
       }
+      const watchProgress = detail.progress;
       const strip = h(
         'div',
         { class: 'ep-strip', role: 'list' },
-        episodes.map((ep) =>
-          h(
+        episodes.map((ep) => {
+          const active = ep.season === season && ep.episode === episode;
+          const matchesProgress =
+            watchProgress &&
+            watchProgress.season === ep.season &&
+            watchProgress.episode === ep.episode;
+          const watched = Boolean(
+            matchesProgress && (watchProgress.finished || watchProgress.percent >= 95),
+          );
+          const percent = matchesProgress && !watched ? Math.max(0, Math.min(100, watchProgress.percent || 0)) : 0;
+          const classes = ['ep-chip', active ? 'is-active' : '', watched && !active ? 'is-watched' : '']
+            .filter(Boolean)
+            .join(' ');
+          return h(
             'a',
             {
-              class: `ep-chip ${ep.episode === episode ? 'is-active' : ''}`,
+              class: classes,
               href: watchHref(detail, ep.season, ep.episode),
               'data-link': '',
-              'aria-current': ep.episode === episode ? 'page' : null,
+              'aria-current': active ? 'page' : null,
+              'aria-label': `${epCode(ep.season, ep.episode)} ${ep.name || ''}${active ? ' (now playing)' : watched ? ' (watched)' : ''}`,
               role: 'listitem',
             },
-            h('span', { class: 'ep-chip-code' }, epCode(ep.season, ep.episode)),
-            h('span', { class: 'ep-chip-name' }, ep.name || `Episode ${ep.episode}`),
-          ),
-        ),
+            h(
+              'span',
+              { class: 'ep-chip-thumb' },
+              h('img', { src: ep.still, alt: '', loading: 'lazy', decoding: 'async' }),
+              h('span', { class: 'ep-chip-play' }, icon('play', 20)),
+              active
+                ? h('span', { class: 'ep-chip-badge ep-chip-badge-now' }, 'Now playing')
+                : watched
+                  ? h('span', { class: 'ep-chip-badge ep-chip-badge-watched' }, icon('check', 12), 'Watched')
+                  : null,
+              percent > 0
+                ? h(
+                    'span',
+                    { class: 'ep-progress' },
+                    h('span', { style: { width: `${Math.max(3, percent)}%` } }),
+                  )
+                : null,
+            ),
+            h(
+              'span',
+              { class: 'ep-chip-body' },
+              h('span', { class: 'ep-chip-code' }, epCode(ep.season, ep.episode)),
+              h('span', { class: 'ep-chip-name' }, ep.name || `Episode ${ep.episode}`),
+            ),
+          );
+        }),
       );
       stripEl = h(
         'section',
@@ -3199,6 +3337,10 @@ export function watchView(el, ctx, params = {}) {
       seasonMenuCleanup();
       seasonMenuCleanup = null;
     }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('pagehide', watchPageHideHandler);
+      window.removeEventListener('pageshow', watchPageShowHandler);
+    }
     if (player) {
       try {
         player.destroy();
@@ -3221,6 +3363,8 @@ export function listView(el, ctx) {
   (async () => {
     let data;
     try {
+      await waitForProgressWrites();
+      if (disposed) return;
       data = await api.list(ac.signal);
     } catch (err) {
       if (disposed || err?.name === 'AbortError') return;

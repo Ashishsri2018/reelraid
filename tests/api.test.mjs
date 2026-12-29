@@ -675,6 +675,61 @@ test('progress tracks movies and series, resumes episodes and hides finished ite
   assert.equal(removedMissing.status, 404);
 });
 
+test('continue watching advances a finished series episode and drops finales and finished movies', async () => {
+  const s = new Session(srv.base);
+  await s.get('/api/list');
+
+  await s.post('/api/progress', {
+    titleId: 'caminandes-2013',
+    season: 1,
+    episode: 1,
+    position: 990,
+    duration: 1000,
+  });
+  let list = (await s.get('/api/list')).json;
+  let entry = list.continue.find((item) => item.slug === 'caminandes-2013');
+  assert.ok(entry, 'finished ep1 stays in Continue Watching as next-up ep2');
+  assert.equal(entry.progress.season, 1);
+  assert.equal(entry.progress.episode, 2);
+  assert.equal(entry.progress.position, 0);
+  assert.equal(entry.progress.duration, 0);
+  assert.equal(entry.progress.percent, 0);
+  assert.equal(entry.progress.episodeName, 'Gran Dillama');
+
+  const detail1 = (await s.get('/api/titles/caminandes-2013')).json;
+  assert.equal(detail1.progress.finished, true);
+  assert.deepEqual(detail1.progress.next, { season: 1, episode: 2 });
+
+  await s.post('/api/progress', {
+    titleId: 'caminandes-2013',
+    season: 1,
+    episode: 2,
+    position: 1000,
+    duration: 1000,
+  });
+  list = (await s.get('/api/list')).json;
+  entry = list.continue.find((item) => item.slug === 'caminandes-2013');
+  assert.ok(entry);
+  assert.equal(entry.progress.season, 1);
+  assert.equal(entry.progress.episode, 3);
+  assert.equal(entry.progress.percent, 0);
+  assert.equal(entry.progress.episodeName, 'Llamigos');
+
+  // Finishing the finale leaves no next episode, so the series drops out.
+  await s.post('/api/progress', {
+    titleId: 'caminandes-2013',
+    season: 1,
+    episode: 3,
+    position: 1000,
+    duration: 1000,
+  });
+  assert.deepEqual((await s.get('/api/list')).json.continue, []);
+
+  // A finished movie also drops out.
+  await s.post('/api/progress', { titleId: 'sintel-2010', position: 590, duration: 600 });
+  assert.deepEqual((await s.get('/api/list')).json.continue, []);
+});
+
 test('reports accept movie and series feedback and validate the payload', async () => {
   const s = new Session(srv.base);
   await s.get('/api/list');

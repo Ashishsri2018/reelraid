@@ -123,6 +123,60 @@ test('h only attaches safe href, src and poster URLs', () => {
   }
 });
 
+test('source menus expose multiline structured option parts and rich styling', async () => {
+  const { sourceOptionParts, sourceOptionText } = await import('../public/js/views.js');
+  const source = {
+    providerName: 'Unified Streams',
+    label: 'VegaMovies • 1080p • FSLv2',
+    quality: '1080p',
+    language: 'en',
+    subtitleLanguages: ['en', 'es'],
+    kind: 'mkv',
+    mode: 'direct',
+  };
+  const parts = sourceOptionParts(source, true);
+  assert.equal(parts.primary, '★ Unified Streams');
+  assert.equal(parts.description, 'VegaMovies • 1080p • FSLv2');
+  assert.equal(parts.meta, 'MKV · English · Subs English, Spanish');
+  assert.match(parts.label, /Unified Streams/);
+  assert.match(parts.title, /Unified Streams[\s\S]*MKV/);
+  assert.equal(sourceOptionText(source, true), parts.label);
+  const embed = sourceOptionParts({ providerName: 'Embed', label: 'External player', mode: 'embed', kind: 'embed' });
+  assert.equal(embed.meta, 'Embed');
+
+  const css = fs.readFileSync(new URL('../public/css/app.css', import.meta.url), 'utf8');
+  assert.match(css, /\.menu-select-option\.is-rich/);
+  assert.match(css, /\.menu-select-option-description\s*\{[^}]*white-space:\s*normal/);
+  assert.match(css, /\.source-addon-select \.menu-select-menu[\s\S]{0,180}width:\s*min\(460px/);
+  assert.match(views, /sourceOptionParts\(s/);
+  const ui = fs.readFileSync(new URL('../public/js/ui.js', import.meta.url), 'utf8');
+  assert.match(ui, /class: 'menu-select-option-description'/);
+  assert.match(ui, /title: opt\.title \|\| opt\.label/);
+});
+
+test('watch episode strip renders thumbnail cards and progress writes refresh Continue Watching', () => {
+  const watch = views.slice(views.indexOf('export function watchView'), views.indexOf('/* ----------------------------------- list'));
+  assert.match(watch, /class: 'ep-chip-thumb'/);
+  assert.match(watch, /src: ep\.still/);
+  assert.match(watch, /ep-chip-badge-now/);
+  assert.match(watch, /ep-chip-badge-watched/);
+  assert.match(watch, /class: 'ep-progress'/);
+  assert.match(watch, /is-watched/);
+  const css = fs.readFileSync(new URL('../public/css/app.css', import.meta.url), 'utf8');
+  assert.match(css, /\.ep-chip-thumb\s*\{[^}]*aspect-ratio:\s*16\s*\/\s*9/);
+  assert.match(css, /\.ep-chip\.is-active\s*\{/);
+  assert.match(css, /\.ep-chip\.is-watched\s*\{/);
+
+  assert.match(views, /pendingProgressWrites/);
+  assert.match(views, /function invalidateHomeCache\(\)\s*\{\s*homeDataCache\.clear\(\);/);
+  assert.match(watch, /meta\?\.final && watchPageHiding/);
+  assert.match(watch, /sendProgressBeacon\(payload\)/);
+  assert.match(watch, /trackProgressWrite\(api\.saveProgress\(payload\)\)/);
+  assert.match(watch, /removeEventListener\('pagehide', watchPageHideHandler\)[\s\S]{0,260}player\.destroy\(\)/);
+  assert.match(views, /await waitForProgressWrites\(\);[\s\S]{0,180}api\.list\(/);
+  assert.match(watch, /await waitForProgressWrites\(\);[\s\S]{0,180}api\.title\(/);
+});
+
 test('home Stremio rows expose genre/search controls and Load more pagination', () => {
   assert.match(views, /row-stremio-controls/);
   assert.match(views, /row-stremio-search/);

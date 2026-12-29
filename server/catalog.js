@@ -832,24 +832,91 @@ export function getContinueWatching(cid, limit = 12) {
      WHERE p.client_id = ? ORDER BY p.updated_at DESC LIMIT 60`,
     cid,
   );
+  // Group by title so a just-finished episode can fall through to an existing
+  // later-episode progress row (or the next episode at 0%) without listing the
+  // series twice. Map insertion order stays most-recent-activity first.
+  const byTitle = new Map();
+  for (const row of rows) {
+    let group = byTitle.get(row.id);
+    if (!group) {
+      group = [];
+      byTitle.set(row.id, group);
+    }
+    group.push(row);
+  }
+
+  const percentOf = (row) => (row.duration > 0 ? (row.position / row.duration) * 100 : 0);
+  const isFinished = (row) => row.duration > 0 && percentOf(row) >= 95;
+  const isLater = (row, cursor) =>
+    row.season > cursor.season || (row.season === cursor.season && row.episode > cursor.episode);
+  const episodeName = (titleId, season, episode) => {
+    const ep = get(
+      'SELECT name FROM episodes WHERE title_id = ? AND season = ? AND episode = ?',
+      titleId,
+      season,
+      episode,
+    );
+    return ep?.name || null;
+  };
+  const progressOf = (row, extra = {}) => ({
+    season: row.season,
+    episode: row.episode,
+    position: row.position,
+    duration: row.duration,
+    percent: clamp(percentOf(row), 0, 100),
+    updatedAt: row.updated_at,
+    ...extra,
+  });
+  const entryFor = (title, progress) => ({
+    ...serializeCard(title),
+    progress: title.type === 'series' ? { ...progress, episodeName: episodeName(title.id, progress.season, progress.episode) } : progress,
+  });
+
   const out = [];
-  const seen = new Set();
-  for (const r of rows) {
-    if (seen.has(r.id)) continue;
-    const percent = r.duration > 0 ? (r.position / r.duration) * 100 : 0;
-    if (r.duration > 0 && percent >= 95) continue; // finished — drop from continue row
-    seen.add(r.id);
-    out.push({
-      ...serializeCard(r),
-      progress: {
-        season: r.season,
-        episode: r.episode,
-        position: r.position,
-        duration: r.duration,
-        percent: clamp(percent, 0, 100),
-        updatedAt: r.updated_at,
-      },
-    });
+  for (const group of byTitle.values()) {
+    const latest = group[0];
+    if (!isFinished(latest)) {
+      out.push(entryFor(latest, progressOf(latest)));
+      if (out.length >= limit) break;
+      continue;
+    }
+
+    // Finished movies and finished series finales leave Continue Watching.
+    if (latest.type !== 'series') continue;
+
+    // A newer finish of an earlier episode must not overwrite progress the viewer
+    // already has part-way through a later episode.
+    const later = group.find((row) => isLater(row, latest) && !isFinished(row));
+    if (later) {
+      out.push(entryFor(latest, progressOf(later)));
+      if (out.length >= limit) break;
+      continue;
+    }
+
+    const seasons = listSeasons(latest.id);
+    let cursor = { season: latest.season, episode: latest.episode };
+    let next = nextEpisodeRef(latest, cursor.season, cursor.episode, seasons);
+    // Skip episodes already recorded as finished earlier in the season history.
+    while (next) {
+      const nextRow = group.find((row) => row.season === next.season && row.episode === next.episode);
+      if (!nextRow || !isFinished(nextRow)) break;
+      cursor = next;
+      next = nextEpisodeRef(latest, cursor.season, cursor.episode, seasons);
+    }
+    if (!next) continue;
+
+    const nextRow = group.find((row) => row.season === next.season && row.episode === next.episode);
+    const progress = nextRow
+      ? progressOf(nextRow)
+      : {
+          season: next.season,
+          episode: next.episode,
+          position: 0,
+          duration: 0,
+          percent: 0,
+          updatedAt: latest.updated_at,
+        };
+    out.push(entryFor(latest, progress));
     if (out.length >= limit) break;
   }
   return out;

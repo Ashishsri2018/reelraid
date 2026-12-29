@@ -84,7 +84,7 @@ export function openSettingsModal() {
   let favorites = new Set(saved.favoriteProviders);
   let addons = saved.stremioAddons.map((a) => ({ ...a }));
   let pendingAdd = null;
-  let pendingAddonOps = new Set(); // urls with Refresh/Replace in flight (Settings-scoped)
+  let pendingAddonOps = new Set(); // urls with Refresh/Edit in flight (Settings-scoped)
   let providers = null;
   let closed = false;
   const providersAc = new AbortController();
@@ -284,11 +284,11 @@ export function openSettingsModal() {
         {
           class: 'btn btn-ghost btn-sm settings-addon-replace',
           type: 'button',
-          'aria-label': `Replace manifest URL for ${addon.name}`,
-          title: 'Use a different configured manifest URL (keeps Enabled + Favorite when possible)',
+          'aria-label': `Edit manifest URL for ${addon.name}`,
+          title: 'Edit this addon’s manifest URL (keeps Enabled and Favorite when possible)',
           disabled: opBusy,
         },
-        'Replace URL…',
+        'Edit URL…',
       );
       replaceBtn.addEventListener('click', () => startReplace(addon));
       const removeBtn = h(
@@ -375,11 +375,11 @@ export function openSettingsModal() {
     addonUrlInput.focus();
     addonUrlInput.select?.();
     setAddonStatus(
-      `Replacing ${existing.name}: paste the new configured manifest URL and press Replace.`,
+      `Editing ${existing.name}: paste the new configured manifest URL and press Save URL.`,
       'hint',
     );
     replaceTargetUrl = existing.url;
-    addBtn.textContent = 'Replace';
+    addBtn.textContent = 'Save URL';
     replaceBtnVisible = true;
   }
 
@@ -422,8 +422,8 @@ export function openSettingsModal() {
       renderAddons();
       setAddonStatus(
         providerChanged
-          ? `Replaced with ${merged.name} — URL/config changed, Favorite moved to the new address.`
-          : `Replaced with ${merged.name}.`,
+          ? `Updated to ${merged.name} — URL/config changed, Favorite moved to the new address.`
+          : `Updated to ${merged.name}.`,
         'ok',
       );
     } catch (err) {
@@ -512,6 +512,40 @@ export function openSettingsModal() {
       hintText ? h('span', { class: 'form-hint' }, hintText) : null,
     );
 
+  const stremioSection = h(
+    'div',
+    { class: 'settings-section settings-stremio' },
+    h('h3', { class: 'settings-section-title' }, 'Stremio addons'),
+    h(
+      'p',
+      { class: 'form-hint' },
+      'Add Stremio catalog and source addons by manifest URL. Manifests and streams are fetched by this browser, never the server. Playable source links are listed with the other sources under the video.',
+    ),
+    h(
+      'label',
+      { class: 'checkbox-row settings-stremio-master' },
+      stremioMasterInput,
+      h(
+        'span',
+        null,
+        'Enable Stremio addons',
+        h(
+          'span',
+          { class: 'form-hint settings-inline-hint' },
+          'Off by default. Catalogs and source addons stay inactive until this is on and the individual addon is enabled below.',
+        ),
+      ),
+    ),
+    addonForm,
+    addonStatus,
+    addonHost,
+    field(
+      'Source timeout (seconds)',
+      timeoutInput,
+      'How long to wait for source addons before giving up. 5–180 seconds; 60 is the default.',
+    ),
+  );
+
   const body = h(
     'div',
     { class: 'form settings-form' },
@@ -527,6 +561,7 @@ export function openSettingsModal() {
       field('Subtitle language', subtitleSelect, 'Auto keeps the source default; Off disables selectable HLS subtitles.'),
       field('Preferred resolution', resolutionSelect, 'An exact match loads first; otherwise the server’s first source plays.'),
     ),
+    stremioSection,
     h(
       'label',
       { class: 'checkbox-row settings-auto-switch' },
@@ -567,39 +602,6 @@ export function openSettingsModal() {
         'Star providers to load them first. Favorites are saved with your other settings.',
       ),
       providerHost,
-    ),
-    h(
-      'div',
-      { class: 'settings-section settings-stremio' },
-      h('h3', { class: 'settings-section-title' }, 'Stremio addons'),
-      h(
-        'p',
-        { class: 'form-hint' },
-        'Add Stremio catalog and source addons by manifest URL. Manifests and streams are fetched by this browser, never the server. Playable source links are listed with the other sources under the video.',
-      ),
-      h(
-        'label',
-        { class: 'checkbox-row settings-stremio-master' },
-        stremioMasterInput,
-        h(
-          'span',
-          null,
-          'Enable Stremio addons',
-          h(
-            'span',
-            { class: 'form-hint settings-inline-hint' },
-            'Off by default. Catalogs and source addons stay inactive until this is on and the individual addon is enabled below.',
-          ),
-        ),
-      ),
-      addonForm,
-      addonStatus,
-      addonHost,
-      field(
-        'Source timeout (seconds)',
-        timeoutInput,
-        'How long to wait for source addons before giving up. 5–180 seconds; 60 is the default.',
-      ),
     ),
   );
 

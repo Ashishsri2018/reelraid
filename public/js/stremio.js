@@ -42,6 +42,89 @@ const MEDIA_EXTENSIONS = new Map([
   ['.mkv', 'mkv'],
 ]);
 
+// Clearly non-playable file types are rejected up front. Unknown extensions and
+// extensionless URLs are kept and probed server-side during enrichment, so an
+// addon using opaque download links still works.
+const UNSUPPORTED_EXTENSIONS = new Set([
+  // Legacy/unsupported video containers
+  '.flv',
+  '.avi',
+  '.wmv',
+  '.asf',
+  '.mpg',
+  '.mpeg',
+  '.m2v',
+  '.ts',
+  '.mts',
+  '.m2ts',
+  '.vob',
+  '.ogv',
+  '.rm',
+  '.rmvb',
+  '.3gp',
+  '.3g2',
+  '.divx',
+  '.f4v',
+  '.mxf',
+  '.swf',
+  // Archives, disk images and installers
+  '.zip',
+  '.rar',
+  '.7z',
+  '.tar',
+  '.gz',
+  '.bz2',
+  '.xz',
+  '.tgz',
+  '.iso',
+  '.img',
+  '.bin',
+  '.exe',
+  '.msi',
+  '.apk',
+  '.dmg',
+  '.pkg',
+  '.deb',
+  '.rpm',
+  // Other non-media files
+  '.torrent',
+  '.nfo',
+  '.txt',
+  '.srt',
+  '.vtt',
+  '.ass',
+  '.ssa',
+  '.sub',
+  '.jpg',
+  '.jpeg',
+  '.png',
+  '.gif',
+  '.webp',
+  '.bmp',
+  '.svg',
+  '.pdf',
+  '.html',
+  '.htm',
+  '.json',
+  '.xml',
+]);
+const UNSUPPORTED_CONTENT_TYPES = new Set([
+  'video/x-flv',
+  'video/x-msvideo',
+  'video/x-ms-wmv',
+  'video/mpeg',
+  'video/mp2t',
+  'application/zip',
+  'application/x-zip-compressed',
+  'application/x-rar-compressed',
+  'application/x-7z-compressed',
+  'application/x-tar',
+  'application/gzip',
+  'application/pdf',
+  'text/html',
+  'application/json',
+]);
+
 export const STREMIO_MAX_SUBTITLES_PER_SOURCE = 8;
 export const STREMIO_SUBTITLE_URL_LIMIT = 8192;
 
@@ -773,6 +856,13 @@ function kindFromExtensionName(value) {
   return dot >= 0 ? MEDIA_EXTENSIONS.get(segment.slice(dot).toLowerCase()) || null : null;
 }
 
+function fileExtension(value) {
+  const name = String(value || '').trim().replace(/^[\s"']+|[\s"']+$/g, '');
+  const segment = name.slice(Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\')) + 1);
+  const dot = segment.lastIndexOf('.');
+  return dot >= 0 ? segment.slice(dot).toLowerCase() : '';
+}
+
 function dispositionFilename(raw) {
   const value = String(raw || '').trim();
   if (!value) return '';
@@ -804,6 +894,33 @@ function queryMediaKind(url) {
     if (kind) return kind;
   }
   return null;
+}
+
+/**
+ * True when a URL explicitly names a known non-playable file type (`.flv`, `.zip`,
+ * `.avi`…), either in its path or in S3 response-content-* metadata. Unknown
+ * extensions and extensionless URLs return false so they can be probed.
+ */
+export function isUnsupportedMediaUrl(raw) {
+  const url = parseAllowedUrl(typeof raw === 'string' ? raw : '', { allowLocalHttp: true });
+  if (!url) return false;
+  const pathExt = fileExtension(url.pathname);
+  if (pathExt) {
+    if (UNSUPPORTED_EXTENSIONS.has(pathExt)) return true;
+    // A recognized media path wins over conflicting query metadata, matching classifyMediaUrl.
+    if (MEDIA_EXTENSIONS.has(pathExt)) return false;
+  }
+  for (const [key, value] of url.searchParams) {
+    const lower = key.toLowerCase();
+    if (lower === 'response-content-disposition') {
+      const ext = fileExtension(dispositionFilename(value));
+      if (ext && UNSUPPORTED_EXTENSIONS.has(ext)) return true;
+    } else if (lower === 'response-content-type') {
+      const ct = value.split(';')[0].trim().toLowerCase();
+      if (UNSUPPORTED_CONTENT_TYPES.has(ct)) return true;
+    }
+  }
+  return false;
 }
 
 /** Classifies a direct stream URL as browser-playable HLS/DASH/MP4/WebM/MKV/MOV, or null. */
@@ -897,20 +1014,25 @@ function primaryIncludes(primary, secondary) {
 }
 
 /**
- * Converts one Stremio stream into a Reelraid source, or null when the link is neither direct
- * media nor a known resolvable page. Torrents (`infoHash`), external links, YouTube ids and
- * unsupported URLs are rejected. `behaviorHints.notWebReady` is ignored on purpose:
- * proxied HLS links are still playable. Provider request headers are kept for the proxy;
- * resolvable pages are marked `needsResolve` and only become playable after enrichment.
+ * Converts one Stremio stream into a Reelraid source, or null when the link is malformed or
+ * explicitly unsupported (torrents, external links, YouTube ids, `.flv`/`.zip`/`.avi`…).
+ * Known direct media keeps its kind; known pages and unknown/extensionless URLs are marked
+ * `needsResolve` and probed/signed during enrichment. `behaviorHints.notWebReady` is ignored
+ * on purpose: proxied HLS links are still playable. Provider request headers are kept for the
+ * proxy.
  */
 export function sourceFromStream(stream, addon) {
   if (!stream || typeof stream !== 'object' || Array.isArray(stream)) return null;
   if (!addon || typeof addon !== 'object') return null;
   if (typeof stream.url !== 'string' || !stream.url.trim()) return null;
-  const page = classifyResolvableUrl(stream.url);
-  const media = classifyMediaUrl(stream.url, { pathHints: !page });
-  if (!media && !page) return null;
+  const parsed = parseAllowedUrl(stream.url, { allowLocalHttp: true });
+  if (!parsed || isUnsupportedMediaUrl(stream.url)) return null;
+  const knownPage = classifyResolvableUrl(stream.url);
+  const media = classifyMediaUrl(stream.url, { pathHints: !knownPage });
+  // Unknown extensions and extensionless links are kept for server-side probing.
+  const page = knownPage || (media ? null : { url: parsed.href, resolver: 'probe' });
   const target = media || page;
+  if (!target) return null;
   const providerId = stremioProviderId(addon);
   const providerName = cleanText(addon.name, 80) || 'Stremio addon';
   const quality = detectQuality([stream.name, stream.title, stream.description].map((v) => cleanText(v, 200)).join(' '));

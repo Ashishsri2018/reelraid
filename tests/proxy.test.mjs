@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
+import http from 'node:http';
 
 // Config is resolved on first import, so point it at a scratch dir before loading server modules.
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'reelraid-proxy-test-'));
@@ -14,7 +15,7 @@ process.env.TMDB_API_KEY = '';
 process.env.TMDB_READ_TOKEN = '';
 process.env.PROXY_ALLOW_HOSTS = '';
 
-const { HlsError, isBlockedAddress, assertPublicUrl, resolveProbeAddresses, rewriteManifest, rewriteDash, resolvePathProxyTarget, proxyHandler, proxyCacheStats, clearProxyCache } = await import('../server/proxy.js');
+const { HlsError, isBlockedAddress, assertPublicUrl, resolveProbeAddresses, rewriteManifest, rewriteDash, resolvePathProxyTarget, proxyHandler, proxyCacheStats, clearProxyCache, fetchWithDispatcher, pinnedDispatcherFor, closePinnedAgents } = await import('../server/proxy.js');
 const { signProxyToken, verifyProxyToken } = await import('../server/auth.js');
 const { config } = await import('../server/config.js');
 const { closeDb } = await import('../server/db.js');
@@ -1990,4 +1991,37 @@ test('subtitle-only tokens serve sanitized WebVTT, convert SRT, and reject media
   const srtBody = await srtRes.text();
   assert.equal(srtRes.status, 200);
   assert.match(srtBody, /WEBVTT[\s\S]*Bonjour/);
+});
+
+test('fetchWithDispatcher pairs a pinned undici dispatcher with the matching runtime fetch and keeps test stubs', async () => {
+  const local = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('pinned-ok');
+  });
+  await new Promise((resolve) => local.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${local.address().port}/ping`;
+  try {
+    globalThis.fetch = realFetch;
+    const dispatcher = await pinnedDispatcherFor(['127.0.0.1']);
+    assert.ok(dispatcher, 'undici Agent should load');
+    const res = await fetchWithDispatcher(url, { dispatcher });
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), 'pinned-ok');
+
+    // A suite-provided fetch stub (non-native function) must still win over undici's fetch.
+    let stubCalls = 0;
+    globalThis.fetch = async (target, init) => {
+      stubCalls += 1;
+      assert.equal(target, url);
+      assert.equal(init.dispatcher, dispatcher);
+      return new Response('stub-ok', { status: 200 });
+    };
+    const stubRes = await fetchWithDispatcher(url, { dispatcher });
+    assert.equal(await stubRes.text(), 'stub-ok');
+    assert.equal(stubCalls, 1);
+  } finally {
+    globalThis.fetch = realFetch;
+    closePinnedAgents();
+    await new Promise((resolve) => local.close(resolve));
+  }
 });

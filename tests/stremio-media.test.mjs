@@ -20,6 +20,7 @@ const {
   classifyResolvablePage,
   classifyStremioMedia,
   clearStremioResolveCache,
+  isUnsupportedStremioUrl,
   resolveStremioItem,
   resolveStremioItems,
 } = await import('../server/stremio-media.js');
@@ -318,6 +319,58 @@ test('resolveStremioItem signs extensionless S3 query-metadata media directly wi
   assert.equal(proxyPayload(res.url).u, url);
   assert.equal(Object.hasOwn(res, 'manifestProxyUrl'), false);
   assert.equal(calls.length, 0);
+});
+
+test('resolveStremioItem rejects known bad file types but probes unknown and extensionless links', async () => {
+  for (const bad of [
+    'https://93.184.216.34/movie.flv',
+    'https://93.184.216.34/release.zip',
+    'https://93.184.216.34/movie.avi',
+    'https://93.184.216.34/opaque?response-content-disposition=Film.zip',
+    'https://93.184.216.34/opaque?response-content-type=application%2Fzip',
+  ]) {
+    assert.equal(isUnsupportedStremioUrl(bad), true, bad);
+    assert.deepEqual(await resolveStremioItem({ url: bad }), { ok: false, error: 'Unsupported stream link.' });
+  }
+  assert.equal(isUnsupportedStremioUrl('https://93.184.216.34/video.xyz'), false);
+  assert.equal(isUnsupportedStremioUrl('https://93.184.216.34/download/abc123'), false);
+
+  const calls = installFetch((call) => {
+    if (call.url === 'https://93.184.216.34/video.xyz') return mediaResponse('video/mp4');
+    if (call.url === 'https://93.184.216.34/download/abc123') return redirectResponse('https://93.184.216.34/final.mkv', 302);
+    if (call.url === 'https://93.184.216.34/final.mkv') return mediaResponse('application/octet-stream');
+    if (call.url === 'https://93.184.216.34/login-page') return htmlResponse('<html><body>login required</body></html>');
+    return mediaResponse('video/webm');
+  });
+
+  const unknown = await resolveStremioItem({ url: 'https://93.184.216.34/video.xyz' });
+  assert.equal(unknown.ok, true);
+  assert.equal(unknown.kind, 'mp4');
+  assert.equal(proxyPayload(unknown.url).u, 'https://93.184.216.34/video.xyz');
+  assert.equal(unknown.directUrl, 'https://93.184.216.34/video.xyz');
+
+  const extensionless = await resolveStremioItem({ url: 'https://93.184.216.34/download/abc123' });
+  assert.equal(extensionless.ok, true);
+  assert.equal(extensionless.kind, 'mkv');
+  assert.equal(proxyPayload(extensionless.url).u, 'https://93.184.216.34/final.mkv');
+
+  assert.deepEqual(await resolveStremioItem({ url: 'https://93.184.216.34/login-page' }), {
+    ok: false,
+    error: 'No playable media found at that link.',
+  });
+  assert.deepEqual(await resolveStremioItem({ url: 'https://93.184.216.34/opaque', resolve: false }), {
+    ok: false,
+    error: 'Unsupported stream link.',
+  });
+  assert.deepEqual(
+    calls.map((c) => c.url),
+    [
+      'https://93.184.216.34/video.xyz',
+      'https://93.184.216.34/download/abc123',
+      'https://93.184.216.34/final.mkv',
+      'https://93.184.216.34/login-page',
+    ],
+  );
 });
 
 test('resolveStremioItem resolves FshareTV, Cno and workers.dev download gates', async () => {

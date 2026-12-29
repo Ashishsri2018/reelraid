@@ -70,6 +70,33 @@ const MEDIA_EXTENSIONS = new Map([
   ['.webm', 'webm'],
   ['.mkv', 'mkv'],
 ]);
+// Known non-playable extensions rejected before probing. Unknown extensions and
+// extensionless URLs are allowed through so the bounded probe can inspect them.
+const UNSUPPORTED_EXTENSIONS = new Set([
+  '.flv', '.avi', '.wmv', '.asf', '.mpg', '.mpeg', '.m2v', '.ts', '.mts', '.m2ts',
+  '.vob', '.ogv', '.rm', '.rmvb', '.3gp', '.3g2', '.divx', '.f4v', '.mxf', '.swf',
+  '.zip', '.rar', '.7z', '.tar', '.gz', '.bz2', '.xz', '.tgz', '.iso', '.img', '.bin',
+  '.exe', '.msi', '.apk', '.dmg', '.pkg', '.deb', '.rpm',
+  '.torrent', '.nfo', '.txt', '.srt', '.vtt', '.ass', '.ssa', '.sub',
+  '.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.svg', '.pdf',
+  '.html', '.htm', '.json', '.xml',
+]);
+const UNSUPPORTED_CONTENT_TYPES = new Set([
+  'video/x-flv',
+  'video/x-msvideo',
+  'video/x-ms-wmv',
+  'video/mpeg',
+  'video/mp2t',
+  'application/zip',
+  'application/x-zip-compressed',
+  'application/x-rar-compressed',
+  'application/x-7z-compressed',
+  'application/x-tar',
+  'application/gzip',
+  'application/pdf',
+  'text/html',
+  'application/json',
+]);
 const HLS_PATH_HINT = /\/(?:proxy\/manifest|manifest|master|playlist)$/i;
 const DIRECT_HOST_PATTERNS = [
   /\.workers\.dev$/i,
@@ -121,6 +148,42 @@ function extensionKind(pathname, { pathHints = true } = {}) {
   if (dot >= 0) return MEDIA_EXTENSIONS.get(segment.slice(dot)) || null;
   if (pathHints && HLS_PATH_HINT.test(path)) return 'hls';
   return null;
+}
+
+function extensionOfName(value) {
+  const name = String(value || '').trim().replace(/^[\s"']+|[\s"']+$/g, '');
+  const segment = name.slice(Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\')) + 1);
+  const dot = segment.lastIndexOf('.');
+  return dot >= 0 ? segment.slice(dot).toLowerCase() : '';
+}
+
+/** True for URLs explicitly naming a known non-playable file type. */
+export function isUnsupportedStremioUrl(raw) {
+  const url = raw instanceof URL ? raw : parseHttpUrl(raw);
+  if (!url) return false;
+  const pathExt = extensionOfName(url.pathname);
+  if (pathExt) {
+    if (UNSUPPORTED_EXTENSIONS.has(pathExt)) return true;
+    if (MEDIA_EXTENSIONS.has(pathExt)) return false;
+  }
+  for (const [key, value] of url.searchParams) {
+    const lower = key.toLowerCase();
+    if (lower === 'response-content-disposition') {
+      const filenameMatch = /filename\*?=(?:UTF-8''|")?([^";]+)/i.exec(value);
+      let name = filenameMatch ? filenameMatch[1] : value;
+      try {
+        name = decodeURIComponent(name);
+      } catch {
+        /* keep raw filename */
+      }
+      const ext = extensionOfName(name);
+      if (ext && UNSUPPORTED_EXTENSIONS.has(ext)) return true;
+    } else if (lower === 'response-content-type') {
+      const ct = value.split(';')[0].trim().toLowerCase();
+      if (UNSUPPORTED_CONTENT_TYPES.has(ct)) return true;
+    }
+  }
+  return false;
 }
 
 function pathExtensionKind(pathname) {
@@ -494,15 +557,21 @@ export async function resolveStremioItem(item, { signal } = {}) {
 
   const headers = sanitizeUpstreamHeaders(item.headers);
   const subtitles = sanitizeStremioSubtitles(item.subtitles);
-  const page = classifyResolvablePage(parsed.href);
-  const media = classifyStremioMedia(parsed.href, { pathHints: !page });
+  if (isUnsupportedStremioUrl(parsed)) {
+    return { ok: false, error: 'Unsupported stream link.' };
+  }
+  const knownPage = classifyResolvablePage(parsed.href);
+  const media = classifyStremioMedia(parsed.href, { pathHints: !knownPage });
   if (media) {
     return signedMediaResult(media.url, media.kind, headers, subtitles);
   }
 
-  if (!page || item.resolve === false) {
+  if (item.resolve === false) {
     return { ok: false, error: 'Unsupported stream link.' };
   }
+  // Known pages and unknown/extensionless links are probed with the same bounded
+  // resolver; the probe determines the real media type from headers/redirects.
+  const page = knownPage || { url: parsed.href, resolver: 'probe' };
 
   const timeout = new AbortController();
   const timer = setTimeout(() => timeout.abort('stremio-resolve-timeout'), STREMIO_RESOLVE_TIMEOUT_MS);

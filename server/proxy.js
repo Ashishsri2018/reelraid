@@ -21,19 +21,48 @@ import {
 // hostname cannot serve "public" to the check and "private" to the connect. Imported
 // dynamically so a missing/broken install degrades to the pre-fix behaviour (check, then
 // fetch) instead of taking the server down at startup.
-let undiciAgentCtor = null;
-let undiciAgentPromise = null;
-export function loadUndiciAgent() {
-  if (undiciAgentCtor) return Promise.resolve(undiciAgentCtor);
-  if (!undiciAgentPromise) {
-    undiciAgentPromise = import('undici')
+let undiciModule = null;
+let undiciModulePromise = null;
+function loadUndici() {
+  if (!undiciModulePromise) {
+    undiciModulePromise = import('undici')
       .then((mod) => {
-        undiciAgentCtor = mod.Agent;
-        return undiciAgentCtor;
+        undiciModule = mod;
+        return mod;
       })
       .catch(() => null);
   }
-  return undiciAgentPromise;
+  return undiciModulePromise;
+}
+export async function loadUndiciAgent() {
+  if (undiciModule?.Agent) return undiciModule.Agent;
+  const mod = await loadUndici();
+  return mod?.Agent || null;
+}
+
+// Node's global fetch and the npm `undici` package can be different majors (Node 22
+// ships undici 6, Node 26 ships undici 8). A dispatcher built by one major is rejected
+// by the other's fetch with `UND_ERR_INVALID_ARG: invalid onError method`, so whenever
+// we attach a pinned dispatcher we must call that same package's fetch. Tests replace
+// `globalThis.fetch` with stubs; keep calling those so proxy behaviour stays testable.
+const ORIGINAL_FETCH = globalThis.fetch;
+function globalFetchIsRuntime() {
+  const current = globalThis.fetch;
+  if (current === ORIGINAL_FETCH) return true;
+  // Some suites restore the original as `globalThis.fetch.bind(globalThis)`.
+  if (typeof current !== 'function') return false;
+  try {
+    return Function.prototype.toString.call(current).includes('[native code]');
+  } catch {
+    return false;
+  }
+}
+export async function fetchWithDispatcher(url, init) {
+  if (init?.dispatcher && globalFetchIsRuntime()) {
+    const mod = await loadUndici();
+    if (mod?.fetch) return mod.fetch(url, init);
+  }
+  return globalThis.fetch(url, init);
 }
 
 // One dispatcher per validated hostname set; keyed by the sorted address list so a
@@ -516,7 +545,7 @@ export async function fetchPublic(startUrl, { method = 'GET', headers = {}, sign
     // Hop-scoping (L11): Referer/Origin must not follow a redirect to a host
     // on a different registrable domain.
     if (prevHost && hop > 0) hopHeaders = headersForHost(hopHeaders, prevHost, probeHost);
-    const res = await fetch(current, {
+    const res = await fetchWithDispatcher(current, {
       method,
       headers: hopHeaders,
       redirect: 'manual',
@@ -924,7 +953,7 @@ export async function fetchUpstream(startUrl, { method, range, providerHeaders, 
     let upstream;
     try {
       const dispatcher = await pinnedDispatcherFor(validated.addresses);
-      upstream = await fetch(current, {
+      upstream = await fetchWithDispatcher(current, {
         method: method === 'HEAD' ? 'HEAD' : 'GET',
         headers: {
           'User-Agent': DEFAULT_UA,

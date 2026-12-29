@@ -40,6 +40,7 @@ import {
   fetchStreamsFromAddon,
   fnv1a,
   isGenericStremioId,
+  isUnsupportedMediaUrl,
   metaUrl,
   migrateStremioFavorite,
   normalizeManifest,
@@ -784,6 +785,75 @@ test('classifyMediaUrl accepts browser-playable HTTPS HLS/DASH/MP4/WebM/MKV/MOV 
   ]) {
     assert.equal(classifyMediaUrl(bad), null, String(bad));
   }
+});
+
+test('unsupported file types are rejected while unknown and extensionless links are kept', () => {
+  for (const bad of [
+    'https://cdn.example/movie.flv',
+    'https://cdn.example/movie.avi',
+    'https://cdn.example/release.zip',
+    'https://cdn.example/release.rar',
+    'https://cdn.example/release.7z',
+    'https://cdn.example/disk.iso',
+    'https://cdn.example/setup.exe',
+    'https://cdn.example/opaque?response-content-disposition=Film.avi',
+    'https://cdn.example/opaque?response-content-type=application%2Fzip',
+  ]) {
+    assert.equal(isUnsupportedMediaUrl(bad), true, bad);
+  }
+  for (const ok of [
+    'https://cdn.example/movie.mp4',
+    'https://cdn.example/video.xyz',
+    'https://cdn.example/download/abc123',
+    'https://cdn.example/opaque?response-content-type=video%2Fmp4',
+    'https://cdn.example/movie.mkv?response-content-disposition=film.avi',
+  ]) {
+    assert.equal(isUnsupportedMediaUrl(ok), false, ok);
+  }
+
+  const addon = streamAddon({ name: 'Filter Addon' });
+  // Known bad extensions are dropped before enrichment; a supported path wins over a bad query label.
+  assert.equal(sourceFromStream({ url: 'https://cdn.example/movie.flv' }, addon), null);
+  assert.equal(sourceFromStream({ url: 'https://cdn.example/release.zip' }, addon), null);
+  assert.equal(sourceFromStream({ url: 'https://cdn.example/movie.avi' }, addon), null);
+  assert.equal(sourceFromStream({ url: 'https://cdn.example/disk.iso?x=1' }, addon), null);
+  assert.equal(sourceFromStream({ url: 'https://cdn.example/movie.mkv?response-content-disposition=film.avi' }, addon).kind, 'mkv');
+
+  // Unknown extensions and extensionless links are kept for bounded server-side probing.
+  const unknown = sourceFromStream({ name: 'Unknown type', url: 'https://cdn.example/video.xyz' }, addon);
+  assert.equal(unknown.kind, 'page');
+  assert.equal(unknown.needsResolve, true);
+  assert.equal(unknown.resolver, 'probe');
+  assert.equal(unknown.url, 'https://cdn.example/video.xyz');
+  const extensionless = sourceFromStream(
+    { name: 'Opaque link', url: 'https://cdn.example/download/abc123?token=1' },
+    addon,
+  );
+  assert.equal(extensionless.kind, 'page');
+  assert.equal(extensionless.needsResolve, true);
+  assert.equal(extensionless.resolver, 'probe');
+
+  const extracted = extractPlayableSources(
+    {
+      streams: [
+        { url: 'https://cdn.example/movie.flv' },
+        { url: 'https://cdn.example/archive.zip' },
+        { url: 'https://cdn.example/video.xyz' },
+        { url: 'https://cdn.example/download/abc123' },
+        { url: 'https://cdn.example/movie.mp4' },
+      ],
+    },
+    addon,
+  );
+  assert.deepEqual(
+    extracted.sources.map((s) => s.url),
+    [
+      'https://cdn.example/video.xyz',
+      'https://cdn.example/download/abc123',
+      'https://cdn.example/movie.mp4',
+    ],
+  );
+  assert.equal(extracted.rejected, 2);
 });
 
 test('classifyResolvableUrl recognizes known redirect and file pages only', () => {
@@ -2190,11 +2260,20 @@ test('source subtitles are sanitized (WebVTT only) and signed during enrichment'
   assert.equal(unsigned.sources[0].subtitles, undefined);
 });
 
-test('settings exposes Refresh and Replace URL for stored addons', () => {
+test('settings places Stremio addons above favorites and exposes Refresh and Edit URL for stored addons', () => {
   const settings = fs.readFileSync(new URL('../public/js/settings.js', import.meta.url), 'utf8');
   assert.match(settings, /settings-addon-refresh/);
   assert.match(settings, /settings-addon-replace/);
+  assert.match(settings, /Edit URL…/);
+  assert.match(settings, /aria-label': `Edit manifest URL for/);
+  assert.doesNotMatch(settings, /'Replace URL…'/);
   assert.match(settings, /refreshStoredAddon/);
   assert.match(settings, /migrateStremioFavorite/);
   assert.match(settings, /fetchManifest\(url/);
+  const body = settings.slice(settings.indexOf('const body = h('));
+  const gridAt = body.indexOf("class: 'form-grid'");
+  const stremioAt = body.indexOf('stremioSection,');
+  const favoriteAt = body.indexOf("'Favorite providers'");
+  assert.ok(gridAt >= 0 && stremioAt > gridAt, 'Stremio section must follow the preference grid');
+  assert.ok(favoriteAt > stremioAt, 'Stremio section must appear before Favorite providers');
 });

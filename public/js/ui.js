@@ -416,13 +416,30 @@ export function createMenuSelect({
   function normalizeOptions(list) {
     return (Array.isArray(list) ? list : []).map((opt) => {
       if (opt && typeof opt === 'object') {
+        const primary = opt.primary === null || opt.primary === undefined ? '' : String(opt.primary);
+        const description = opt.description === null || opt.description === undefined ? '' : String(opt.description);
+        const meta = opt.meta === null || opt.meta === undefined ? '' : String(opt.meta);
+        const structured = Boolean(primary || description || meta);
+        const label = String(opt.label ?? (primary || opt.value) ?? '');
+        const title =
+          opt.title !== null && opt.title !== undefined
+            ? String(opt.title)
+            : structured
+              ? [primary || label, description, meta].filter(Boolean).join('\n')
+              : label;
         return {
           value: String(opt.value ?? ''),
-          label: String(opt.label ?? opt.value ?? ''),
+          label,
+          primary,
+          description,
+          meta,
+          title,
+          structured,
           disabled: Boolean(opt.disabled),
         };
       }
-      return { value: String(opt ?? ''), label: String(opt ?? ''), disabled: false };
+      const text = String(opt ?? '');
+      return { value: text, label: text, primary: '', description: '', meta: '', title: text, structured: false, disabled: false };
     });
   }
 
@@ -430,7 +447,7 @@ export function createMenuSelect({
     const selected = selectedIndex >= 0 ? items[selectedIndex] : null;
     labelEl.textContent = selected ? selected.label : placeholder;
     labelEl.classList.toggle('is-placeholder', !selected);
-    trigger.title = selected ? selected.label : placeholder;
+    trigger.title = selected ? selected.title || selected.label : placeholder;
     root.classList.toggle('has-value', Boolean(selected));
   }
 
@@ -489,19 +506,28 @@ export function createMenuSelect({
     menu.replaceChildren(
       ...items.map((opt, index) => {
         const selected = index === selectedIndex;
+        const body = opt.structured
+          ? h(
+              'span',
+              { class: 'menu-select-option-body' },
+              h('span', { class: 'menu-select-option-primary' }, opt.primary || opt.label),
+              opt.description ? h('span', { class: 'menu-select-option-description' }, opt.description) : null,
+              opt.meta ? h('span', { class: 'menu-select-option-meta' }, opt.meta) : null,
+            )
+          : h('span', { class: 'menu-select-option-text' }, opt.label);
         return h(
           'button',
           {
-            class: `menu-select-option ${selected ? 'is-selected' : ''} ${opt.disabled ? 'is-disabled' : ''}`.trim(),
+            class: `menu-select-option ${opt.structured ? 'is-rich' : ''} ${selected ? 'is-selected' : ''} ${opt.disabled ? 'is-disabled' : ''}`.trim(),
             type: 'button',
             role: 'option',
             'aria-selected': selected ? 'true' : 'false',
             disabled: opt.disabled,
             tabindex: '-1',
-            title: opt.label,
+            title: opt.title || opt.label,
             onclick: () => chooseIndex(index),
           },
-          h('span', { class: 'menu-select-option-text' }, opt.label),
+          body,
           h('span', { class: 'menu-select-check' }, selected ? icon('check', 14) : null),
         );
       }),
