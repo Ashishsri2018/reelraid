@@ -20,6 +20,8 @@ export const STREMIO_MANIFEST_BODY_LIMIT = 512 * 1024;
 export const STREMIO_CATALOG_TIMEOUT_MS = 15000;
 export const STREMIO_MANIFEST_TIMEOUT_MS = 15000;
 export const STREMIO_ENRICH_BATCH_SIZE = 20;
+// Stays safely under the server's 128 KB JSON body cap even with long URLs + headers.
+export const STREMIO_ENRICH_BODY_LIMIT = 96 * 1024;
 export const STREMIO_ENRICH_CONCURRENCY = 2;
 export const STREMIO_FETCH_ATTEMPTS = 3;
 export const STREMIO_FETCH_RETRY_DELAYS_MS = Object.freeze([180, 420]);
@@ -958,21 +960,34 @@ export async function enrichStremioSources(
   const invalidCount = rawList.length - list.length;
   if (!list.length) return { ok: true, sources: [], dropped: invalidCount };
 
+  const encoder = new TextEncoder();
   const batches = [];
-  for (let i = 0; i < list.length; i += STREMIO_ENRICH_BATCH_SIZE) {
-    batches.push(list.slice(i, i + STREMIO_ENRICH_BATCH_SIZE));
+  const bodies = [];
+  let batchSources = [];
+  let batchItems = [];
+  const flushBatch = () => {
+    if (!batchItems.length) return;
+    batches.push(batchSources);
+    bodies.push(batchItems);
+    batchSources = [];
+    batchItems = [];
+  };
+  for (const src of list) {
+    const headers = sanitizeStreamHeaders(src.headers);
+    const item = {
+      url: src.url,
+      resolve: src.needsResolve === true,
+    };
+    if (Object.keys(headers).length) item.headers = headers;
+    if (batchItems.length >= STREMIO_ENRICH_BATCH_SIZE) flushBatch();
+    if (batchItems.length) {
+      const candidateBytes = encoder.encode(JSON.stringify({ items: [...batchItems, item] })).length;
+      if (candidateBytes > STREMIO_ENRICH_BODY_LIMIT) flushBatch();
+    }
+    batchSources.push(src);
+    batchItems.push(item);
   }
-  const bodies = batches.map((batch) =>
-    batch.map((src) => {
-      const headers = sanitizeStreamHeaders(src.headers);
-      const item = {
-        url: src.url,
-        resolve: src.needsResolve === true,
-      };
-      if (Object.keys(headers).length) item.headers = headers;
-      return item;
-    }),
-  );
+  flushBatch();
 
   try {
     const responses = await postStremioBatches(bodies, { signal, fetchImpl, endpoint });

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import {
   STREMIO_CATALOG_FETCH_CONCURRENCY,
   STREMIO_ENRICH_BATCH_SIZE,
+  STREMIO_ENRICH_BODY_LIMIT,
   STREMIO_ENRICH_CONCURRENCY,
   STREMIO_MAX_ADDONS,
   STREMIO_MAX_CATALOG_ITEMS,
@@ -1146,6 +1147,47 @@ test('enrichStremioSources batches at 20 with bounded concurrency and keeps orde
     sources: [],
     dropped: 0,
   });
+});
+
+test('enrichStremioSources splits batches by serialized body bytes below the server JSON cap', async () => {
+  const count = 20; // At the item cap, so only the byte budget can force multiple batches.
+  const sources = Array.from({ length: count }, (_, i) => ({
+    id: `src-${i}`,
+    url: `https://cdn.example/${String(i).padStart(2, '0')}-${'a'.repeat(6500)}.mp4`,
+    kind: 'mp4',
+    needsResolve: false,
+    headers: {
+      Referer: `https://ref.example/${'r'.repeat(580)}`,
+      'User-Agent': 'u'.repeat(600),
+      Origin: `https://origin.example/${'o'.repeat(570)}`,
+      'Accept-Language': 'l'.repeat(600),
+    },
+  }));
+  const calls = [];
+  const out = await enrichStremioSources(sources, {
+    fetchImpl: async (_url, init) => {
+      const { items } = JSON.parse(init.body);
+      calls.push({ bytes: Buffer.byteLength(init.body), count: items.length });
+      return jsonResponse({
+        results: items.map(() => ({ ok: true, url: '/api/proxy?t=dG9r.sig', kind: 'mp4' })),
+      });
+    },
+  });
+  assert.equal(out.ok, true);
+  assert.equal(out.dropped, 0);
+  assert.equal(out.sources.length, count);
+  assert.deepEqual(out.sources.map((s) => s.id), sources.map((s) => s.id));
+  assert.ok(STREMIO_ENRICH_BODY_LIMIT < 128 * 1024);
+  assert.ok(calls.length > 1, 'byte budget forces multiple requests');
+  let totalItems = 0;
+  for (const call of calls) {
+    assert.ok(call.bytes <= STREMIO_ENRICH_BODY_LIMIT, `body ${call.bytes} stays under limit`);
+    assert.ok(call.bytes < 128 * 1024, 'body stays under the server 128 KB JSON cap');
+    assert.ok(call.count >= 1 && call.count <= STREMIO_ENRICH_BATCH_SIZE);
+    totalItems += call.count;
+  }
+  assert.equal(totalItems, count);
+  assert.ok(calls.some((call) => call.count < STREMIO_ENRICH_BATCH_SIZE), 'large items split below 20');
 });
 
 test('enrichStremioSources stops scheduling batches and aborts siblings after a batch fails', async () => {
