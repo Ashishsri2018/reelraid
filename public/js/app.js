@@ -293,10 +293,11 @@ function buildShell() {
           {
             class: 'nav-link nav-admin',
             href: '/admin',
-            'data-link': '',
+            target: '_blank',
+            rel: 'noopener',
             'data-nav': '/admin',
-            title: 'Admin',
-            'aria-label': 'Admin',
+            title: 'Admin (opens in a new tab)',
+            'aria-label': 'Admin (opens in a new tab)',
           },
           icon('shield', 18),
           h('span', { class: 'nav-admin-label' }, 'Admin'),
@@ -327,7 +328,11 @@ function buildShell() {
         h('a', { href: '/series', 'data-link': '' }, 'Series'),
         h('a', { href: '/anime', 'data-link': '' }, 'Anime'),
         h('a', { href: '/list', 'data-link': '' }, 'My List'),
-        h('a', { href: '/admin', 'data-link': '' }, 'Admin'),
+        h(
+          'a',
+          { href: '/admin', target: '_blank', rel: 'noopener', title: 'Admin (opens in a new tab)' },
+          'Admin',
+        ),
       ),
     ),
   );

@@ -20,7 +20,7 @@ npm install
 npm start
 ```
 
-Open `http://localhost:8080`. The first start creates `data/reelraid.db`, a signing key at `data/secret.key`, and an admin token at `data/admin-token.txt` (also printed in the console). The admin panel lives at `/admin`.
+Open `http://localhost:8080`. The first start creates `data/reelraid.db`, a signing key at `data/secret.key`, and an admin token at `data/admin-token.txt` (also printed in the console). The admin panel lives at `/admin`; the Admin links in the header and footer open it in a new tab so opening admin from a watch page leaves playback untouched.
 
 Put `TMDB_API_KEY=...` (or `TMDB_READ_TOKEN=...`) in `.env` to turn on live metadata, TMDB collections for Movies, Series and Anime, search against TMDB, and admin import. Home triggers a TMDB collection refresh when stale (TTL + in-flight dedupe) and renders the cached rows; each section also refreshes its own scope on browse. With no TMDB key the catalog stays empty until titles are imported or a Stremio catalog addon is enabled in Settings.
 

@@ -357,3 +357,20 @@ Running log of changes shipped each session.
 ### Decisions / open follow-ups
 
 - Commit on `main`; no push unless requested.
+
+## 2026-12-29 — Open Admin links in a new tab
+
+### What changed
+
+- **`public/js/app.js`** — both header/nav Admin and footer Admin links now use `target="_blank" rel="noopener"` (and updated title/aria-label/title text noting the new tab), bypassing SPA navigation so opening admin from a watch page keeps the mounted player and selected source intact. Direct `/admin` URLs and internal admin links behave as before.
+- **`README.md` / `architecture.md` / `AGENTS.md`** — documented the new-tab admin links and why.
+
+### Verification
+
+- `node --check public/js/app.js`.
+- Playwright check: header and footer admin links have `_blank`/`noopener`/`/admin`; clicking header Admin opens `/admin` in a popup while the original watch tab keeps its URL, mounted player shell marker and selected source; footer Admin also opens a popup. `ADMIN NEW TAB CHECK OK`.
+- `git diff --check`; `npm test`: 138/138 pass.
+
+### Decisions / open follow-ups
+
+- Commit on `main`; no push unless requested.
