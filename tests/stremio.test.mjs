@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import {
   STREMIO_CATALOG_FETCH_CONCURRENCY,
   STREMIO_ENRICH_BATCH_SIZE,
@@ -1349,4 +1350,13 @@ test('cleanText strips zero-width and control characters and trims length', () =
   assert.equal(cleanText('  A\u200B\u0007  B  '), 'A B');
   assert.equal(cleanText('abcdef', 3), 'abc');
   assert.equal(cleanText(null), '');
+});
+
+test('watch view delegates the Stremio source deadline to its per-addon abort timer', () => {
+  const views = fs.readFileSync(new URL('../public/js/views.js', import.meta.url), 'utf8');
+  const start = views.indexOf('function startStremioFor(plan)');
+  assert.ok(start >= 0, 'startStremioFor exists');
+  const block = views.slice(start, views.indexOf('function syncStremioPlan()', start));
+  assert.match(block, /normalizeStremioTimeout\(prefs\.stremioTimeoutSec\)/);
+  assert.match(block, /fetchStreamsFromAddon\(addon,\s*\{[\s\S]*?timeoutMs:\s*0[\s\S]*?\}\)/);
 });

@@ -2365,6 +2365,9 @@ export function watchView(el, ctx, params = {}) {
               type: plan.type,
               id: plan.id,
               signal: controller.signal,
+              // The per-addon controller timer is the single deadline for fetch + enrichment;
+              // disable the default 15 s fetch timer so it cannot cut a 5–180 s pref short.
+              timeoutMs: 0,
               // Copy so the addon's own dedupe doesn't consume entries before the shared set sees them.
               seenUrls: new Set(stremioSeenUrls),
             });
