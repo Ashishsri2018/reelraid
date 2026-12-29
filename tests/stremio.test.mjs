@@ -557,6 +557,10 @@ test('sanitizeStreamHeaders keeps only allowed proxy headers and strips control 
   assert.deepEqual(sanitizeStreamHeaders({ Referer: '  \n ', 'User-Agent': 42 }), {});
   assert.deepEqual(sanitizeStreamHeaders(null), {});
   assert.deepEqual(sanitizeStreamHeaders(['Referer']), {});
+  // All C0 controls (not just CR/LF) are neutralized so signed tokens stay bounded/header-safe.
+  assert.deepEqual(sanitizeStreamHeaders({ Referer: 'https://ref.example/\u0000\u0007\u001f\u007fok' }), {
+    Referer: 'https://ref.example/    ok',
+  });
 });
 
 test('detectQuality maps resolutions and 4k/uhd labels, defaulting to Auto', () => {
@@ -619,6 +623,25 @@ test('sourceFromStream converts playable links, keeps proxy headers and marks pa
   assert.equal(page.url, 'https://hubcloud.mov/drive/abc123');
   assert.deepEqual(page.headers, { Referer: 'https://hubcloud.mov/' });
   assert.equal(page.id, `stremio:${page.providerId.slice('stremio-'.length)}:${fnv1a(page.url)}`);
+
+  // Known-page precedence over manifest-like path hints: a page whose path ends
+  // in /manifest stays a resolvable page instead of becoming direct HLS.
+  const hintedPage = sourceFromStream(
+    { name: 'Pengu page', url: 'https://pengu.uk/play/abc123/manifest' },
+    addon,
+  );
+  assert.equal(hintedPage.kind, 'page');
+  assert.equal(hintedPage.needsResolve, true);
+  assert.equal(hintedPage.resolver, 'pengu');
+  // Explicit media extensions still win on a known-page host.
+  const explicitMedia = sourceFromStream(
+    { name: 'Direct master', url: 'https://hubcloud.mov/drive/master.m3u8' },
+    addon,
+  );
+  assert.equal(explicitMedia.kind, 'hls');
+  assert.equal(explicitMedia.needsResolve, false);
+  assert.equal(classifyMediaUrl('https://cdn.example/manifest', { pathHints: false }), null);
+  assert.equal(classifyMediaUrl('https://cdn.example/master.m3u8', { pathHints: false }).kind, 'hls');
 
   // Same URL yields a stable id; a different URL changes it.
   assert.equal(sourceFromStream(stream, addon).id, source.id);
@@ -1083,6 +1106,31 @@ test('enrichStremioSources validates proxy results and preserves source identity
   assert.equal(second.needsResolve, false);
   assert.equal(second.resolvedFrom, 'https://pengu.uk/play/abc');
   assert.equal(sources[0].url, 'https://cdn.example/movie.mkv', 'input sources are not mutated');
+});
+
+test('enrichStremioSources accepts long signed proxy URLs up to the proxy URL cap', async () => {
+  const accepted = `/api/proxy?t=${'a'.repeat(9000)}.sig`;
+  const rejected = `/api/proxy?t=${'a'.repeat(32768)}.sig`;
+  const out = await enrichStremioSources(
+    [
+      { id: 'long', url: 'https://cdn.example/long.mp4', kind: 'mp4' },
+      { id: 'too-long', url: 'https://cdn.example/huge.mp4', kind: 'mp4' },
+    ],
+    {
+      fetchImpl: async () =>
+        jsonResponse({
+          results: [
+            { ok: true, url: accepted, kind: 'mp4' },
+            { ok: true, url: rejected, kind: 'mp4' },
+          ],
+        }),
+    },
+  );
+  assert.equal(out.ok, true);
+  assert.equal(out.sources.length, 1);
+  assert.equal(out.sources[0].id, 'long');
+  assert.equal(out.sources[0].url, accepted);
+  assert.equal(out.dropped, 1);
 });
 
 test('enrichStremioSources keeps only validated directUrl values', async () => {

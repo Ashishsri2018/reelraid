@@ -14,7 +14,7 @@ process.env.TMDB_API_KEY = '';
 process.env.TMDB_READ_TOKEN = '';
 process.env.PROXY_ALLOW_HOSTS = '';
 
-const { HlsError, isBlockedAddress, assertPublicUrl, rewriteManifest, rewriteDash, resolvePathProxyTarget, proxyHandler, proxyCacheStats, clearProxyCache } = await import('../server/proxy.js');
+const { HlsError, isBlockedAddress, assertPublicUrl, resolveProbeAddresses, rewriteManifest, rewriteDash, resolvePathProxyTarget, proxyHandler, proxyCacheStats, clearProxyCache } = await import('../server/proxy.js');
 const { signProxyToken, verifyProxyToken } = await import('../server/auth.js');
 const { config } = await import('../server/config.js');
 const { closeDb } = await import('../server/db.js');
@@ -171,6 +171,18 @@ test('assertPublicUrl rejects bad schemes, credentials, private IPs and local na
   assert.equal(ok.hostname, PUBLIC_IP);
 });
 
+test('resolveProbeAddresses blocks private hosts without the test carve-out', async () => {
+  for (const host of ['127.0.0.1', 'localhost', '::1', '10.0.0.1', 'printer.local', 'metadata.google.internal', '']) {
+    await assert.rejects(
+      () => resolveProbeAddresses(host),
+      (err) => err.status === 403,
+      `${host} should be blocked`,
+    );
+  }
+  assert.deepEqual(await resolveProbeAddresses(PUBLIC_IP), [PUBLIC_IP]);
+  assert.deepEqual(await resolveProbeAddresses(`[${PUBLIC_IP}]`), [PUBLIC_IP]);
+});
+
 /* ------------------------------------------------------------------ */
 /* Proxy tokens                                                        */
 /* ------------------------------------------------------------------ */
@@ -196,6 +208,22 @@ test('signed proxy tokens round-trip, sanitize headers and reject tampering or e
   assert.equal(verifyProxyToken('a.b.c'), null);
   assert.equal(verifyProxyToken(''), null);
   assert.equal(verifyProxyToken('x'.repeat(9000)), null);
+  // Verification work is capped at 24576 chars; tokens longer than that are rejected.
+  assert.equal(verifyProxyToken('x'.repeat(24577)), null);
+  const longHeaders = { Referer: `https://ref.example/${'\u0000\u0007\u001f'.repeat(100)}` };
+  const longUrl = `https://${PUBLIC_IP}/${'a'.repeat(8192 - 32)}`;
+  const longToken = signProxyToken(longUrl, longHeaders, 60_000);
+  assert.ok(longToken.length > 9000 && longToken.length <= 24576, `long token length ${longToken.length}`);
+  const longPayload = verifyProxyToken(longToken);
+  assert.ok(longPayload);
+  assert.equal(longPayload.h.Referer, 'https://ref.example/');
+  assert.equal(verifyProxyToken(`${'a'.repeat(24570)}.sig`), null);
+
+  // C0 control characters are stripped from every sanitized header value, not just CR/LF.
+  const controls = verifyProxyToken(
+    signProxyToken(`https://${PUBLIC_IP}/movie.mp4`, { Referer: 'https://ref.example/\u0000\u0001\u001f\u007fok' }),
+  );
+  assert.equal(controls.h.Referer, 'https://ref.example/    ok');
 
   // A token signed with a different secret is rejected.
   const forgedBody = Buffer.from(

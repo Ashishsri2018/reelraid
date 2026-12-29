@@ -1,18 +1,23 @@
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
+import http from 'node:http';
+import net from 'node:net';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { config } from './config.js';
 import { get, run } from './db.js';
 import { detectWaf, readBodyLimited } from './waf.js';
 import { DashError, inspectDashManifest } from './dash.js';
 
 // proxy.js imports DEFAULT_UA from here, so import lazily to avoid a cycle at module init.
-let fetchPublicFn = null;
+let proxyModulePromise = null;
+function loadProxyModule() {
+  if (!proxyModulePromise) proxyModulePromise = import('./proxy.js');
+  return proxyModulePromise;
+}
 async function fetchPublicUrl(url, opts) {
-  if (!fetchPublicFn) {
-    const mod = await import('./proxy.js');
-    fetchPublicFn = mod.fetchPublic;
-  }
-  return fetchPublicFn(url, opts);
+  const mod = await loadProxyModule();
+  return mod.fetchPublic(url, opts);
 }
 
 export const DEFAULT_UA =
@@ -70,6 +75,261 @@ function execFfprobe(args, timeoutMs) {
   });
 }
 
+/* ------------------------------------------------------------------ */
+/* Local authenticated proxy for ffprobe (SSRF guard)                   */
+/* ------------------------------------------------------------------ */
+
+// ffprobe resolves redirects and HLS child playlists/segments on its own, which
+// would bypass the proxy module's SSRF guard. Each probe therefore runs behind
+// a short-lived loopback HTTP proxy that authenticates with a random
+// credential and forwards every request/tunnel through the guarded resolution
+// paths (`fetchPublic` for HTTP, pinned public addresses for CONNECT).
+const PROXY_REQUEST_SKIP_HEADERS = new Set([
+  'proxy-authorization',
+  'proxy-connection',
+  'connection',
+  'keep-alive',
+  'transfer-encoding',
+  'te',
+  'trailer',
+  'upgrade',
+  'host',
+  'content-length',
+]);
+const PROXY_RESPONSE_SKIP_HEADERS = new Set([
+  'proxy-authenticate',
+  'proxy-authorization',
+  'connection',
+  'keep-alive',
+  'transfer-encoding',
+  'te',
+  'trailer',
+  'upgrade',
+  'content-encoding',
+  'content-length',
+]);
+
+function proxyCredentialsValid(header, expected) {
+  const m = /^Basic\s+([A-Za-z0-9+/=]+)$/i.exec(String(header || '').trim());
+  if (!m) return false;
+  const got = crypto.createHash('sha256').update(m[1]).digest();
+  const want = crypto.createHash('sha256').update(expected).digest();
+  return crypto.timingSafeEqual(got, want);
+}
+
+function parseConnectAuthority(raw) {
+  const text = String(raw || '');
+  const m = /^\[([^\]]+)\]:(\d+)$/.exec(text) || /^([^:]+):(\d+)$/.exec(text);
+  if (!m) return null;
+  const port = Number(m[2]);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return { hostname: m[1], port };
+}
+
+function connectProbeUpstream(addresses, port, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let index = 0;
+    let lastError = new Error('Could not connect to upstream.');
+    const tryNext = () => {
+      if (index >= addresses.length) {
+        reject(lastError);
+        return;
+      }
+      const address = addresses[index];
+      index += 1;
+      const socket = net.connect({
+        host: address,
+        port,
+        family: net.isIPv6(address) ? 6 : 4,
+      });
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        lastError = new Error('Upstream connection timed out.');
+        socket.destroy();
+        tryNext();
+      }, timeoutMs);
+      socket.once('error', (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        lastError = err;
+        socket.destroy();
+        tryNext();
+      });
+      socket.once('connect', () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(socket);
+      });
+    };
+    tryNext();
+  });
+}
+
+async function handleProbeHttp(req, res, mod, expected, abortControllers) {
+  if (!proxyCredentialsValid(req.headers['proxy-authorization'], expected)) {
+    res.writeHead(407, {
+      'Proxy-Authenticate': 'Basic realm="reelraid-probe"',
+      'Content-Type': 'text/plain',
+    });
+    res.end('Proxy authentication required');
+    return;
+  }
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.writeHead(405, { 'Content-Type': 'text/plain' });
+    res.end('Method not allowed');
+    return;
+  }
+  let target;
+  try {
+    target = new URL(req.url || '');
+  } catch {
+    res.writeHead(400, { 'Content-Type': 'text/plain' });
+    res.end('Bad proxy request');
+    return;
+  }
+  if (target.protocol !== 'http:' && target.protocol !== 'https:') {
+    res.writeHead(403, { 'Content-Type': 'text/plain' });
+    res.end('Only http(s) requests are allowed');
+    return;
+  }
+  const headers = {};
+  for (const [key, value] of Object.entries(req.headers)) {
+    if (PROXY_REQUEST_SKIP_HEADERS.has(key)) continue;
+    if (typeof value === 'string') headers[key] = value;
+    else if (Array.isArray(value)) headers[key] = value.join(', ');
+  }
+  const controller = new AbortController();
+  abortControllers.add(controller);
+  const abort = () => {
+    if (!res.writableEnded) controller.abort(new Error('probe request closed'));
+  };
+  res.on('close', abort);
+  try {
+    const upstream = await mod.fetchPublic(target.href, {
+      method: req.method,
+      headers,
+      signal: controller.signal,
+    });
+    const outHeaders = {};
+    for (const [key, value] of upstream.headers) {
+      if (!PROXY_RESPONSE_SKIP_HEADERS.has(key.toLowerCase())) outHeaders[key] = value;
+    }
+    res.writeHead(upstream.status, outHeaders);
+    if (req.method === 'HEAD' || !upstream.body) {
+      res.end();
+      if (upstream.body) await upstream.body.cancel().catch(() => {});
+      return;
+    }
+    await pipeline(Readable.fromWeb(upstream.body), res);
+  } catch (err) {
+    if (!res.headersSent && !res.destroyed) {
+      const status = err?.status === 403 ? 403 : err?.status === 400 ? 400 : 502;
+      res.writeHead(status, { 'Content-Type': 'text/plain' });
+      res.end(status === 403 ? 'Forbidden' : status === 400 ? 'Bad request' : 'Bad gateway');
+    } else if (!res.destroyed) {
+      res.destroy();
+    }
+  } finally {
+    res.off('close', abort);
+    abortControllers.delete(controller);
+  }
+}
+
+function handleProbeConnect(req, clientSocket, head, mod, expected, sockets) {
+  clientSocket.on('error', () => clientSocket.destroy());
+  if (!proxyCredentialsValid(req.headers['proxy-authorization'], expected)) {
+    clientSocket.end(
+      'HTTP/1.1 407 Proxy Authentication Required\r\n' +
+        'Proxy-Authenticate: Basic realm="reelraid-probe"\r\nConnection: close\r\n\r\n',
+    );
+    return;
+  }
+  const target = parseConnectAuthority(req.url);
+  if (!target) {
+    clientSocket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+    return;
+  }
+  const connectTimeoutMs = Math.min(
+    Math.max(1000, Number(config.proxyConnectTimeoutMs) || 15000),
+    15000,
+  );
+  (async () => {
+    try {
+      const addresses = await mod.resolveProbeAddresses(target.hostname);
+      const upstream = await connectProbeUpstream(addresses, target.port, connectTimeoutMs);
+      if (clientSocket.destroyed) {
+        upstream.destroy();
+        return;
+      }
+      sockets.add(upstream);
+      upstream.on('close', () => sockets.delete(upstream));
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head && head.length) upstream.write(head);
+      const teardown = () => {
+        clientSocket.destroy();
+        upstream.destroy();
+      };
+      clientSocket.on('error', teardown);
+      upstream.on('error', teardown);
+      clientSocket.on('close', () => upstream.destroy());
+      upstream.on('close', () => clientSocket.destroy());
+      clientSocket.pipe(upstream);
+      upstream.pipe(clientSocket);
+    } catch (err) {
+      const status =
+        err?.status === 403
+          ? '403 Forbidden'
+          : err?.status === 400
+            ? '400 Bad Request'
+            : '502 Bad Gateway';
+      if (!clientSocket.destroyed) {
+        clientSocket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`);
+      }
+    }
+  })();
+}
+
+async function startProbeProxy() {
+  const mod = await loadProxyModule();
+  const secret = crypto.randomBytes(24).toString('hex');
+  const expected = Buffer.from(`rr:${secret}`).toString('base64');
+  const sockets = new Set();
+  const abortControllers = new Set();
+  const server = http.createServer((req, res) => {
+    handleProbeHttp(req, res, mod, expected, abortControllers).catch((err) => {
+      console.error(`[streamcheck] probe proxy request failed: ${err?.message || err}`);
+      if (!res.headersSent && !res.destroyed) res.writeHead(500, { 'Content-Type': 'text/plain' });
+      if (!res.destroyed) res.end();
+    });
+  });
+  server.on('connection', (socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+  });
+  server.on('connect', (req, clientSocket, head) => {
+    handleProbeConnect(req, clientSocket, head, mod, expected, sockets);
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  return {
+    port: server.address().port,
+    secret,
+    close() {
+      for (const controller of abortControllers) controller.abort(new Error('probe finished'));
+      abortControllers.clear();
+      for (const socket of sockets) socket.destroy();
+      sockets.clear();
+      server.close();
+    },
+  };
+}
+
 async function probeCodecs(url, headers) {
   if (!(await ffprobeAvailable())) return { available: false, ok: false };
   // Cap analysis effort: stream codec checks must not pull/parse megabytes of
@@ -83,8 +343,21 @@ async function probeCodecs(url, headers) {
   const ua = headers['User-Agent'] || DEFAULT_UA;
   args.push('-user_agent', ua);
   if (headers.Referer) args.push('-referer', headers.Referer);
+  let proxy;
+  try {
+    proxy = await startProbeProxy();
+  } catch (err) {
+    console.error(`[streamcheck] probe proxy failed to start: ${err?.message || err}`);
+    return { available: true, ok: false, detail: 'could not start local probe guard' };
+  }
+  args.push('-http_proxy', `http://rr:${proxy.secret}@127.0.0.1:${proxy.port}`);
   args.push('-show_entries', 'stream=codec_type,codec_name,codec_tag_string:stream_disposition=attached_pic', '-of', 'json', url);
-  const out = await execFfprobe(args, 25000);
+  let out;
+  try {
+    out = await execFfprobe(args, 25000);
+  } finally {
+    proxy.close();
+  }
   if (!out) return { available: true, ok: false, detail: 'ffprobe could not read the stream' };
   let streams;
   try {
@@ -193,7 +466,7 @@ export async function checkStream(url, headers = {}, { useCache = true } = {}) {
     if ((isIpLiteral || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal'))
       && !(process.env.REELRAID_ALLOW_PRIVATE_FETCH === '1' && isLoopback)) {
       try {
-        const { isBlockedAddress } = await import('./proxy.js');
+        const { isBlockedAddress } = await loadProxyModule();
         if (isIpLiteral ? isBlockedAddress(host) : true) {
           return { ok: false, kind: null, detail: 'Refusing to probe a private or loopback address.' };
         }

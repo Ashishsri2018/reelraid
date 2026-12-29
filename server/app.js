@@ -265,7 +265,12 @@ export function createApp({ seed = true } = {}) {
 
   // eslint-disable-next-line no-unused-vars
   app.use((err, req, res, _next) => {
-    if (res.headersSent) return;
+    if (res.headersSent) {
+      // Headers already went out, so an error response cannot replace them;
+      // destroy the connection instead of leaving the client hanging.
+      if (!res.writableEnded && !res.destroyed) res.destroy();
+      return;
+    }
     if (err instanceof ApiError) {
       return res.status(err.status).json({ error: { code: err.code, message: err.message, ...(err.extra || {}) } });
     }

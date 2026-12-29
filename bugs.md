@@ -1,6 +1,6 @@
 # Reelraid — open bugs and residuals
 
-Last re-audited: 2026-12-29 (branch `main`, suite 170/170).
+Last re-audited: 2026-12-29 (branch `main`, suite 196/196).
 Fixed entries from the original review have been removed from this file;
 git history retains them. What remains below is still open (mostly partial
 fixes / accepted risks).
@@ -20,13 +20,13 @@ Summary: **0 critical**, **0 high**, **1 medium** (M1 residual),
 
 - `server/routes/api.js`, `server/catalog.js` (`searchTitles`, `resolveStremioTitle`)
 - Per-IP rate limits now exist on both routes and the duplicate detail
-  fetch in `importTmdb` is gone (fixed in the 2026-12-28 pass). Still open:
-  `GET /api/search` upserts up to 24 TMDB results per query with no
-  eviction anywhere; failed `POST /api/stremio/resolve` calls get no
-  negative-cache entry (meta is set only on success), so repeated misses
-  keep hitting TMDB up to the rate limit. A remote client can grow the DB
-  without bound and burn quota at the limited rate.
-- Remaining fix: negative-cache misses; bound/evict imported rows.
+  fetch in `importTmdb` is gone (fixed in the 2026-12-28 pass); failed
+  `POST /api/stremio/resolve` calls now negative-cache definitive 404
+  misses in memory for 5 minutes (bounded to 512 keys, transient errors
+  stay retryable). Still open: `GET /api/search` upserts up to 24 TMDB
+  results per query with no eviction anywhere, so a remote client can grow
+  the DB without bound and burn quota at the limited rate.
+- Remaining fix: bound/evict imported rows.
 
 ---
 
@@ -84,8 +84,8 @@ Carried over from the original review; re-verified 2026-12-29.
   **Path traversal:** `/api/art` id is used only for a DB lookup;
   static/`sendFile` paths are fixed constants.
 - **Proxy core:** HMAC verify is sound (`timingSafeEqual` with
-  unequal-length burn, 8192-char cap, expiry enforced, headers re-sanitized
-  — CRLF rejected). Encoded/obfuscated hosts (`0x7f000001`, `2130706433`,
+  unequal-length burn, 24576-char cap, expiry enforced, headers re-sanitized
+  — C0 controls stripped). Encoded/obfuscated hosts (`0x7f000001`, `2130706433`,
   `127.1`, trailing-dot, mapped IPv6…) all normalize via WHATWG `URL` and
   are blocked. Redirects: manual mode, per-hop re-validation, 6-request
   cap verified by tests. Header injection: none found. HLS rewriting
@@ -97,7 +97,9 @@ Carried over from the original review; re-verified 2026-12-29.
   timing-safe incl. empty-buffer edge; unknown errors return generic 500
   with stack server-side only.
 - **FFprobe invocation:** `execFile` arg array (no shell), dash-leading
-  option injection unreachable; `maxBuffer`/timeout/`SIGKILL` set.
+  option injection unreachable; `maxBuffer`/timeout/`SIGKILL` set; the
+  target URL is last and ffprobe now runs behind a per-probe authenticated
+  loopback proxy so its own redirects/HLS child fetches stay SSRF-guarded.
 - **WAF classification** (`waf.js`): pure functions; frame-header logic
   matches tests; adversarial bodies bounded (worst observed 194 ms,
   no catastrophic backtracking).

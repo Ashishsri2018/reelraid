@@ -1,6 +1,6 @@
 import { config, tmdbConfigured } from './config.js';
 import { all, get, run, transaction, getMeta, setMeta } from './db.js';
-import { ApiError, slugify, parseJson, clamp, toInt } from './util.js';
+import { ApiError, slugify, parseJson, clamp, toInt, MAX_SEASON, MAX_EPISODE } from './util.js';
 import { tmdb, mapTmdb, mapTmdbSeason, TmdbError } from './tmdb.js';
 
 const COLLECTIONS = [
@@ -51,6 +51,23 @@ const detailInFlight = new Map(); // titleId -> Promise<row>
 const seasonMisses = new Map(); // `${titleId}:${season}` -> last failed fetch ts
 const seasonInFlight = new Map(); // `${titleId}:${season}` -> Promise<episodes>
 const detailMisses = new Map(); // titleId -> last failed fetch ts (L3 negative cache)
+const NEGATIVE_CACHE_MAX = 512;
+const COLLECTION_RETRY_BACKOFF_MS = 5 * 60 * 1000;
+
+// Negative caches are bounded and expire in insertion order (oldest first), so
+// arbitrary title ids cannot grow process memory without limit.
+function rememberMiss(map, key, ttlMs) {
+  const now = Date.now();
+  if (map.size >= NEGATIVE_CACHE_MAX) {
+    for (const [entryKey, at] of map) {
+      if (now - at >= ttlMs) map.delete(entryKey);
+      else break;
+    }
+  }
+  map.delete(key);
+  while (map.size >= NEGATIVE_CACHE_MAX) map.delete(map.keys().next().value);
+  map.set(key, now);
+}
 
 /* ------------------------------------------------------------------ */
 /* Rows, slugs, serialization                                          */
@@ -201,6 +218,10 @@ function typeSyncKey(type) {
   return `collections_synced_at:${type}`;
 }
 
+function typeRetryKey(type) {
+  return `collections_retry_after:${type}`;
+}
+
 // Databases synced before per-type timestamps existed have one shared marker covering
 // movies and series only (anime joined later and always needs its own marker).
 function lastSyncedFor(type) {
@@ -210,8 +231,11 @@ function lastSyncedFor(type) {
 }
 
 function typeIsFresh(type) {
+  const now = Date.now();
+  const retryAfter = Number(getMeta(typeRetryKey(type))?.value || 0);
+  if (Number.isFinite(retryAfter) && retryAfter > now) return true;
   const meta = lastSyncedFor(type);
-  return Boolean(meta && Date.now() - meta.updatedAt < config.collectionsTtlMs);
+  return Boolean(meta && now - meta.updatedAt < config.collectionsTtlMs);
 }
 
 export function collectionsSyncedAt() {
@@ -258,7 +282,15 @@ function syncCollectionType(type) {
       if (outcome.ok) succeeded += 1;
       else errors.push({ collection: outcome.def.key, error: outcome.error });
     }
-    if (errors.length === 0 && succeeded > 0) setMeta(typeSyncKey(type), Date.now());
+    if (errors.length === 0 && succeeded > 0) {
+      setMeta(typeSyncKey(type), Date.now());
+      run('DELETE FROM meta WHERE key = ?', typeRetryKey(type));
+    } else if (errors.length > 0) {
+      // Partial (or total) failure: keep the existing rows, but do not mark the
+      // type fully synced. Back off retries for this type so every home/browse
+      // request does not hammer the failing TMDB endpoint.
+      setMeta(typeRetryKey(type), Date.now() + COLLECTION_RETRY_BACKOFF_MS);
+    }
     return { succeeded, errors };
   })().finally(() => {
     if (collectionSync.get(type) === job) collectionSync.delete(type);
@@ -533,7 +565,7 @@ async function ensureDetailInner(row, { force = false } = {}) {
     return get('SELECT * FROM titles WHERE id = ?', updated.id);
   } catch (err) {
     console.error(`[tmdb] detail ${row.id}: ${err.message}`);
-    detailMisses.set(row.id, Date.now());
+    rememberMiss(detailMisses, row.id, config.detailTtlMs);
     return row;
   }
 }
@@ -541,7 +573,9 @@ async function ensureDetailInner(row, { force = false } = {}) {
 export async function ensureSeason(titleRow, season, { force = false } = {}) {
   if (!titleRow) throw new ApiError(404, 'not_found', 'Title not found.');
   if (titleRow.type !== 'series') throw new ApiError(400, 'bad_request', 'Title is not a series.');
-  if (!Number.isInteger(season) || season < 0) throw new ApiError(400, 'bad_request', 'Invalid season number.');
+  if (!Number.isInteger(season) || season < 0 || season > MAX_SEASON) {
+    throw new ApiError(400, 'bad_request', 'Invalid season number.');
+  }
   if (titleRow.source !== 'tmdb') return listEpisodes(titleRow, season);
 
   const seasonRow = get('SELECT * FROM seasons WHERE title_id = ? AND season = ?', titleRow.id, season);
@@ -617,7 +651,7 @@ async function ensureSeasonInner(titleRow, season, { force = false } = {}) {
     seasonMisses.delete(`${titleRow.id}:${season}`);
   } catch (err) {
     console.error(`[tmdb] season ${titleRow.id} S${season}: ${err.message}`);
-    seasonMisses.set(`${titleRow.id}:${season}`, Date.now());
+    rememberMiss(seasonMisses, `${titleRow.id}:${season}`, config.seasonTtlMs);
   }
   return listEpisodes(titleRow, season);
 }
@@ -812,15 +846,13 @@ export function saveProgress(cid, input) {
   if (!row) throw new ApiError(404, 'not_found', 'Title not found.');
   const isSeries = row.type === 'series';
   // Strict validation (L6): missing/garbage season/episode must 400, not default to 1.
-  // Clients always send numbers for series; numeric strings are accepted for compatibility.
-  const strictInt = (v) => {
-    if (typeof v === 'number') return Number.isInteger(v) ? v : null;
-    if (typeof v === 'string' && v.trim() !== '') return toInt(v, null);
-    return null;
-  };
-  const season = isSeries ? strictInt(input.season) : 0;
-  const episode = isSeries ? strictInt(input.episode) : 0;
-  if (isSeries && (season === null || episode === null || season < 0 || episode < 1 || season > 500 || episode > 10000)) {
+  // Clients always send numbers for series; decimal strings are accepted for compatibility.
+  const season = isSeries ? toInt(input.season, null) : 0;
+  const episode = isSeries ? toInt(input.episode, null) : 0;
+  if (
+    isSeries &&
+    (season === null || episode === null || season < 0 || episode < 1 || season > MAX_SEASON || episode > MAX_EPISODE)
+  ) {
     throw new ApiError(400, 'bad_request', 'Season and episode are required for a series.');
   }
   // Reject empty/whitespace strings: Number('') === 0 would otherwise pass (L6).
@@ -860,8 +892,8 @@ export function addReport(cid, input) {
   const note = String(input.note || '').trim().slice(0, 500);
   const seasonRaw = row.type === 'series' ? toInt(input.season, null) : null;
   const episodeRaw = row.type === 'series' ? toInt(input.episode, null) : null;
-  const season = seasonRaw !== null && seasonRaw >= 0 && seasonRaw <= 500 ? seasonRaw : null;
-  const episode = episodeRaw !== null && episodeRaw >= 1 && episodeRaw <= 10000 ? episodeRaw : null;
+  const season = seasonRaw !== null && seasonRaw >= 0 && seasonRaw <= MAX_SEASON ? seasonRaw : null;
+  const episode = episodeRaw !== null && episodeRaw >= 1 && episodeRaw <= MAX_EPISODE ? episodeRaw : null;
   const providerId = input.providerId ? String(input.providerId).slice(0, 60) : null;
   const info = run(
     'INSERT INTO reports (client_id, title_id, season, episode, provider_id, note, created_at) VALUES (?,?,?,?,?,?,?)',
@@ -948,6 +980,39 @@ function stremioTitlePayload(row) {
   return { slug: row.slug, title: serializeCard(row) };
 }
 
+const STREMIO_MISS_TTL_MS = 5 * 60 * 1000;
+const STREMIO_MISS_MAX = 512;
+const stremioMisses = new Map(); // `${type}:${kind}:${id}` -> expiresAt
+
+function stremioMissKeys(type, imdb, tmdbNum) {
+  const keys = [];
+  if (imdb) keys.push(`${type}:imdb:${imdb}`);
+  if (tmdbNum !== null) keys.push(`${type}:tmdb:${tmdbNum}`);
+  return keys;
+}
+
+function stremioMissed(keys) {
+  const now = Date.now();
+  for (const key of keys) {
+    const expiresAt = stremioMisses.get(key);
+    if (!expiresAt) continue;
+    if (expiresAt > now) return true;
+    stremioMisses.delete(key);
+  }
+  return false;
+}
+
+function rememberStremioMiss(keys) {
+  const expiresAt = Date.now() + STREMIO_MISS_TTL_MS;
+  for (const key of keys) {
+    stremioMisses.delete(key);
+    while (stremioMisses.size >= STREMIO_MISS_MAX) {
+      stremioMisses.delete(stremioMisses.keys().next().value);
+    }
+    stremioMisses.set(key, expiresAt);
+  }
+}
+
 /**
  * Maps a Stremio catalog item id (IMDb `tt...` or `tmdb:<id>`) to a local title slug,
  * importing from TMDB on a miss. Only imports metadata for the matching movie/series type.
@@ -985,6 +1050,10 @@ export async function resolveStremioTitle({ type, imdbId = '', tmdbId = null } =
   if (!tmdbConfigured()) {
     throw new ApiError(503, 'tmdb_unavailable', 'TMDB is not configured, so that Stremio title cannot be matched locally.');
   }
+  const missKeys = stremioMissKeys(type, imdb, tmdbNum);
+  if (stremioMissed(missKeys)) {
+    throw new ApiError(404, 'not_found', 'That Stremio title has no matching TMDB entry.');
+  }
 
   let resolvedId = tmdbNum;
   try {
@@ -999,12 +1068,16 @@ export async function resolveStremioTitle({ type, imdbId = '', tmdbId = null } =
     row = getTitleRow(imported.id);
     if (!row) throw new ApiError(502, 'tmdb_error', 'TMDB import did not produce a title.');
   } catch (err) {
+    let mapped = err;
     if (err instanceof TmdbError) {
-      if (err.status === 503) throw new ApiError(503, 'tmdb_unavailable', 'TMDB is not configured.');
-      if (err.status === 404) throw new ApiError(404, 'not_found', 'That Stremio title has no matching TMDB entry.');
-      throw new ApiError(502, 'tmdb_error', err.message || 'TMDB could not resolve that title.');
+      if (err.status === 503) mapped = new ApiError(503, 'tmdb_unavailable', 'TMDB is not configured.');
+      else if (err.status === 404) mapped = new ApiError(404, 'not_found', 'That Stremio title has no matching TMDB entry.');
+      else mapped = new ApiError(502, 'tmdb_error', err.message || 'TMDB could not resolve that title.');
     }
-    throw err;
+    // Cache definitive "no matching TMDB title" misses briefly so repeated
+    // lookups cannot burn TMDB quota; transient 5xx/network failures stay retryable.
+    if (mapped instanceof ApiError && mapped.status === 404) rememberStremioMiss(missKeys);
+    throw mapped;
   }
   if (imdb) setMeta(`stremio_imdb:${type}:${imdb}`, row.slug);
   if (row.tmdb_id) setMeta(`stremio_tmdb:${type}:${row.tmdb_id}`, row.slug);

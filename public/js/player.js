@@ -402,11 +402,13 @@ export function needsDirectConsent(source, consent = '') {
  * Returns a source's manifest-only proxy URL for HLS/DASH streams when it is a
  * strictly shaped signed proxy URL distinct from the full-proxy `url`.
  */
+const MAX_PROXY_URL_LENGTH = 32768; // /api/proxy?t= + server token cap (24576) with headroom
+
 export function manifestPlaybackUrl(source) {
   if (!source || typeof source !== 'object' || source.mode === 'embed') return '';
   if (source.kind !== 'hls' && source.kind !== 'dash') return '';
   const raw = source.manifestProxyUrl;
-  if (typeof raw !== 'string' || raw.length > 8192) return '';
+  if (typeof raw !== 'string' || raw.length > MAX_PROXY_URL_LENGTH) return '';
   if (!/^\/api\/proxy\?t=[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(raw)) return '';
   if (raw === source.url) return '';
   return raw;

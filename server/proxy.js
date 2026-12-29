@@ -403,6 +403,20 @@ export class ProxyError extends Error {
   }
 }
 
+/**
+ * Resolves a hostname for the local ffprobe probe proxy to validated, pinnable
+ * addresses. Honors the same test/dev loopback carve-out as fetchPublic (only
+ * for explicit loopback literals when REELRAID_ALLOW_PRIVATE_FETCH=1).
+ */
+export async function resolveProbeAddresses(hostname) {
+  const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!host) throw new ProxyError(403, 'Host is not allowed.');
+  if (allowPrivateFetch() && isLoopbackLiteral(host)) {
+    return [net.isIP(host) ? host : '127.0.0.1'];
+  }
+  return resolvePublic(host);
+}
+
 export async function assertPublicUrl(rawUrl) {
   let u;
   try {

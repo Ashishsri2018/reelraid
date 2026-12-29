@@ -74,20 +74,25 @@ function parseHttpUrl(raw) {
   return url;
 }
 
-function extensionKind(pathname) {
+function extensionKind(pathname, { pathHints = true } = {}) {
   const path = String(pathname || '').toLowerCase();
   const segment = path.slice(path.lastIndexOf('/') + 1);
   const dot = segment.lastIndexOf('.');
   if (dot >= 0) return MEDIA_EXTENSIONS.get(segment.slice(dot)) || null;
-  if (HLS_PATH_HINT.test(path)) return 'hls';
+  if (pathHints && HLS_PATH_HINT.test(path)) return 'hls';
   return null;
 }
 
-/** Recognizes direct media URLs by extension or manifest-like path. */
-export function classifyStremioMedia(raw) {
+/**
+ * Recognizes direct media URLs by extension or manifest-like path. Known
+ * resolvable pages disable the path hint so e.g. a `/play/.../manifest` page
+ * is not mistaken for a direct HLS URL; explicit media extensions still win.
+ */
+export function classifyStremioMedia(raw, options = {}) {
   const url = parseHttpUrl(raw);
   if (!url) return null;
-  const kind = extensionKind(url.pathname);
+  const { pathHints = true } = options || {};
+  const kind = extensionKind(url.pathname, { pathHints });
   return kind ? { url: url.href, kind } : null;
 }
 
@@ -208,9 +213,10 @@ async function probeOnce(url, headers, signal, { wantHtml = false } = {}) {
       throw new ResolutionError(`Upstream responded ${upstream.status}.`);
     }
     const contentType = String(upstream.headers.get('content-type') || '');
+    const page = classifyResolvablePage(finalUrl);
     const kind =
       kindFromContentType(contentType) ||
-      classifyStremioMedia(finalUrl)?.kind ||
+      classifyStremioMedia(finalUrl, { pathHints: !page })?.kind ||
       kindFromDisposition(upstream.headers.get('content-disposition'));
     const isHtml = /^(?:text\/html|application\/xhtml\+xml)\b/i.test(contentType.trim());
     if (wantHtml && isHtml && !kind) {
@@ -287,11 +293,9 @@ function candidateLists(html, pageUrl) {
     if (seen.has(href) || href === selfKey) continue;
     seen.add(href);
     const host = url.hostname.toLowerCase();
-    if (
-      classifyStremioMedia(href) ||
-      classifyResolvablePage(href)?.resolver === 'pixeldrain' ||
-      DIRECT_HOST_PATTERNS.some((re) => re.test(host))
-    ) {
+    const page = classifyResolvablePage(href);
+    const media = classifyStremioMedia(href, { pathHints: !page });
+    if (media || page?.resolver === 'pixeldrain' || DIRECT_HOST_PATTERNS.some((re) => re.test(host))) {
       direct.push(url);
     } else if (url.pathname.toLowerCase().endsWith('/hubcloud.php') || isHubPage(url)) {
       intermediate.push(url);
@@ -390,12 +394,12 @@ export async function resolveStremioItem(item, { signal } = {}) {
   if (!parsed) return { ok: false, error: 'Invalid stream link.' };
 
   const headers = sanitizeUpstreamHeaders(item.headers);
-  const media = classifyStremioMedia(parsed.href);
+  const page = classifyResolvablePage(parsed.href);
+  const media = classifyStremioMedia(parsed.href, { pathHints: !page });
   if (media) {
     return signedMediaResult(media.url, media.kind, headers);
   }
 
-  const page = classifyResolvablePage(parsed.href);
   if (!page || item.resolve === false) {
     return { ok: false, error: 'Unsupported stream link.' };
   }

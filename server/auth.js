@@ -15,6 +15,11 @@ const ALLOWED_UPSTREAM_HEADERS = new Map([
   ['accept-language', 'Accept-Language'],
 ]);
 
+// Longest signed proxy token we accept. A raw upstream URL is capped at 8192
+// characters and sanitized headers at 4 × 600, so the base64url payload plus
+// signature comfortably fits here while still bounding verification work.
+export const MAX_PROXY_TOKEN_LENGTH = 24576;
+
 export function sanitizeUpstreamHeaders(input) {
   const out = {};
   if (!input || typeof input !== 'object') return out;
@@ -22,7 +27,9 @@ export function sanitizeUpstreamHeaders(input) {
     const canonical = ALLOWED_UPSTREAM_HEADERS.get(String(key).toLowerCase());
     if (!canonical) continue;
     if (typeof value !== 'string') continue;
-    const clean = value.replace(/[\r\n]/g, ' ').trim().slice(0, 600);
+    // Collapse C0 controls (not just CR/LF) so signed token payload size and
+    // header safety stay bounded for every control character.
+    const clean = value.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 600);
     if (clean) out[canonical] = clean;
   }
   return out;
@@ -74,7 +81,7 @@ export function signProxyToken(url, headers = {}, ttlMs = config.proxyTokenTtlMs
 
 /** Returns the decoded payload for a valid, unexpired token; null otherwise. */
 export function verifyProxyToken(token) {
-  if (typeof token !== 'string' || token.length > 8192) return null;
+  if (typeof token !== 'string' || token.length > MAX_PROXY_TOKEN_LENGTH) return null;
   const dot = token.indexOf('.');
   if (dot <= 0 || dot !== token.lastIndexOf('.')) return null;
   const body = token.slice(0, dot);

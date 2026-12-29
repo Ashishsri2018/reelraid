@@ -150,6 +150,12 @@ test('manifestPlaybackUrl accepts only distinct signed proxy URLs on HLS/DASH so
   assert.equal(manifestPlaybackUrl({ ...manifestSource, kind: 'mkv' }), '');
   assert.equal(manifestPlaybackUrl({ ...manifestSource, mode: 'embed' }), '');
   assert.equal(manifestPlaybackUrl({ ...manifestSource, manifestProxyUrl: manifestSource.url }), '');
+  // Long signed tokens (large upstream URLs/headers) up to the raised proxy URL cap are accepted.
+  const longTokenUrl = `/api/proxy?t=${'a'.repeat(9000)}.sig`;
+  assert.equal(
+    manifestPlaybackUrl({ ...manifestSource, manifestProxyUrl: longTokenUrl }),
+    longTokenUrl,
+  );
   for (const bad of [
     'https://evil.example/api/proxy?t=abc.sig',
     '/api/other?t=abc.sig',
@@ -158,7 +164,7 @@ test('manifestPlaybackUrl accepts only distinct signed proxy URLs on HLS/DASH so
     '/api/proxy?t=a.b.c',
     '/api/proxy?t=bad token.sig',
     ' /api/proxy?t=abc.sig',
-    `/api/proxy?t=${'a'.repeat(8200)}.sig`,
+    `/api/proxy?t=${'a'.repeat(32768)}.sig`,
     123,
     null,
     '',

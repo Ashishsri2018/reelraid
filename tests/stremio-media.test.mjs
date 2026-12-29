@@ -229,6 +229,49 @@ test('resolveStremioItem signs direct media with cross-host capability and sanit
   assert.equal(calls.length, 0);
 });
 
+test('resolveStremioItem prefers known-page resolution over manifest-like path hints', async () => {
+  const pageUrl = 'https://pengu.uk/play/tok-manifest/manifest';
+  const target = 'https://cdn.example/film.mp4';
+  const calls = installFetch((call) => {
+    if (call.url === pageUrl) return redirectResponse(target, 302);
+    if (call.url === target) return mediaResponse('video/mp4');
+    throw new Error(`unexpected fetch: ${call.url}`);
+  });
+
+  assert.equal(classifyStremioMedia('https://cdn.example/manifest', { pathHints: false }), null);
+  assert.equal(classifyStremioMedia('https://cdn.example/manifest').kind, 'hls');
+  assert.equal(classifyStremioMedia(pageUrl).kind, 'hls');
+
+  const res = await resolveStremioItem({ url: pageUrl });
+  assert.equal(res.ok, true);
+  assert.equal(res.kind, 'mp4');
+  assert.equal(proxyPayload(res.url).u, target);
+  assert.deepEqual(calls.map((c) => c.url), [pageUrl, target]);
+
+  // Explicit media extensions on known-page hosts still resolve as direct media.
+  const explicit = await resolveStremioItem({ url: 'https://hubcloud.mov/drive/master.m3u8', resolve: false });
+  assert.equal(explicit.ok, true);
+  assert.equal(explicit.kind, 'hls');
+});
+
+test('resolveStremioItem treats a hub page ending /manifest as an intermediate page', async () => {
+  const root = 'https://pengu.uk/play/root';
+  const hub = 'https://hubcloud.mov/drive/abc/manifest';
+  const direct = 'https://cdn.example/file.mp4';
+  const calls = installFetch((call) => {
+    if (call.url === root) return htmlResponse(`<a href="${hub}">hub</a>`);
+    if (call.url === hub) return htmlResponse(`<a href="${direct}">file</a>`);
+    if (call.url === direct) return mediaResponse('video/mp4');
+    throw new Error(`unexpected fetch: ${call.url}`);
+  });
+
+  const res = await resolveStremioItem({ url: root });
+  assert.equal(res.ok, true);
+  assert.equal(res.kind, 'mp4');
+  assert.equal(proxyPayload(res.url).u, direct);
+  assert.deepEqual(calls.map((c) => c.url), [root, hub, direct]);
+});
+
 test('resolveStremioItem adds manifest-only proxy URLs only for HLS/DASH and keeps headers/tokens scoped', async () => {
   const calls = installFetch(() => {
     throw new Error('direct links must not fetch upstream');

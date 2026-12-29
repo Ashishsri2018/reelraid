@@ -6,6 +6,8 @@ import { startTestServer, Session } from './helpers.mjs';
 // Proves Home falls back to TMDB: a cold Home syncs every collection once, and
 // repeat Home, browse, genres and anime requests inside the TTL use the cache.
 const hits = [];
+const stremioFindHits = [];
+let failMoviePopular = false;
 let mock;
 let srv;
 
@@ -47,7 +49,18 @@ before(async () => {
       res.end(JSON.stringify(body));
     };
     if (pathname === '/trending/movie/week') return send(200, { results: [movie(101, 'TMDB Movie A'), movie(102, 'TMDB Movie B')] });
-    if (pathname === '/movie/popular') return send(200, { results: [movie(102, 'TMDB Movie B'), movie(103, 'TMDB Movie C')] });
+    if (pathname === '/movie/popular') {
+      if (failMoviePopular) return send(500, { status_message: 'temporary failure' });
+      return send(200, { results: [movie(102, 'TMDB Movie B'), movie(103, 'TMDB Movie C')] });
+    }
+    if (pathname === '/find/tt0000001') {
+      stremioFindHits.push('miss');
+      return send(200, { movie_results: [], tv_results: [] });
+    }
+    if (pathname === '/find/tt0000002') {
+      stremioFindHits.push('flaky');
+      return send(500, { status_message: 'temporary failure' });
+    }
     if (pathname === '/movie/top_rated') return send(200, { results: [movie(104, 'TMDB Movie D')] });
     if (pathname === '/trending/tv/week') return send(200, { results: [show(201, 'TMDB Show A'), show(202, 'TMDB Show B')] });
     if (pathname === '/tv/popular') return send(200, { results: [show(202, 'TMDB Show B'), show(203, 'TMDB Show C')] });
@@ -180,4 +193,59 @@ test('home syncs all TMDB collections on cold start and repeat requests hit the 
 
   const overviewAfter = await admin.get('/api/admin/overview');
   assert.ok(Number.isInteger(overviewAfter.json.collectionsSyncedAt));
+});
+
+test('partial collection sync failure backs off retries for that type until force sync', async () => {
+  failMoviePopular = true;
+  hits.length = 0;
+  const fresh = await startTestServer({
+    TMDB_API_KEY: 'test-key',
+    TMDB_API_BASE: `http://127.0.0.1:${mock.address().port}`,
+  });
+  try {
+    const s = new Session(fresh.base);
+    const first = await s.get('/api/home');
+    assert.equal(first.status, 200);
+    assert.ok(first.json.rows.some((r) => r.key === 'trending_movies'));
+    assert.equal(hits.filter((p) => p === '/movie/popular').length, 1);
+    assert.equal(hits.length, 9, 'cold home syncs all nine collections once');
+
+    hits.length = 0;
+    const second = await s.get('/api/home');
+    assert.equal(second.status, 200);
+    assert.deepEqual(hits, [], 'failed type backs off instead of hammering TMDB');
+    assert.ok(second.json.rows.some((r) => r.key === 'trending_movies'));
+
+    failMoviePopular = false;
+    const admin = new Session(fresh.base, { token: 'test-admin-token' });
+    const sync = await admin.post('/api/admin/sync');
+    assert.equal(sync.status, 200);
+    assert.equal(sync.json.errors.length, 0);
+    assert.equal(hits.filter((p) => p === '/movie/popular').length, 1);
+    assert.equal(hits.length, 9, 'force sync retries even during backoff');
+
+    hits.length = 0;
+    const third = await s.get('/api/home');
+    assert.equal(third.status, 200);
+    assert.deepEqual(hits, [], 'success clears the retry marker and restores TTL freshness');
+  } finally {
+    failMoviePopular = false;
+    await fresh.stop();
+  }
+});
+
+test('Stremio resolve negative-caches definitive TMDB misses but not transient errors', async () => {
+  stremioFindHits.length = 0;
+  const s = new Session(srv.base);
+  const miss1 = await s.post('/api/stremio/resolve', { type: 'movie', imdbId: 'tt0000001' });
+  assert.equal(miss1.status, 404);
+  const miss2 = await s.post('/api/stremio/resolve', { type: 'movie', imdbId: 'tt0000001' });
+  assert.equal(miss2.status, 404);
+  assert.equal(stremioFindHits.filter((x) => x === 'miss').length, 1, 'definitive miss cached');
+
+  const flaky1 = await s.post('/api/stremio/resolve', { type: 'movie', imdbId: 'tt0000002' });
+  assert.equal(flaky1.status, 502);
+  const flaky2 = await s.post('/api/stremio/resolve', { type: 'movie', imdbId: 'tt0000002' });
+  assert.equal(flaky2.status, 502);
+  assert.equal(stremioFindHits.filter((x) => x === 'flaky').length, 2, 'transient failure retried');
 });

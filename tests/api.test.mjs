@@ -406,6 +406,10 @@ test('title detail serves movies and series with seasons and episodes', async ()
   const negativeSeason = await s.get('/api/titles/pioneer-one-2011/season/-1');
   assert.equal(negativeSeason.status, 400);
 
+  const hugeSeason = await s.get('/api/titles/pioneer-one-2011/season/501');
+  assert.equal(hugeSeason.status, 400);
+  assert.equal(hugeSeason.json.error.message, 'Invalid season number.');
+
   const unknownSeason = await s.get('/api/titles/nope/season/1');
   assert.equal(unknownSeason.status, 404);
 });
@@ -473,6 +477,11 @@ test('series sources require season and episode and resolve per episode', async 
 
   const bad = await s.get('/api/titles/pioneer-one-2011/sources?season=abc&episode=1');
   assert.equal(bad.status, 400);
+
+  for (const query of ['season=501&episode=1', 'season=1&episode=10001', 'season=0x1&episode=1', 'season=1&episode=1e2']) {
+    const res = await s.get(`/api/titles/pioneer-one-2011/sources?${query}`);
+    assert.equal(res.status, 400, query);
+  }
 
   const ep1 = await s.get('/api/titles/pioneer-one-2011/sources?season=1&episode=1');
   assert.equal(ep1.status, 200);
@@ -638,6 +647,19 @@ test('progress tracks movies and series, resumes episodes and hides finished ite
 
   const badSeason = await s.post('/api/progress', { titleId: 'pioneer-one-2011', season: -1, episode: 1, position: 10, duration: 100 });
   assert.equal(badSeason.status, 400);
+
+  for (const input of [
+    { season: true, episode: 1 },
+    { season: 1, episode: false },
+    { season: '0x1', episode: 1 },
+    { season: 1, episode: '1e2' },
+    { season: '1.5', episode: 1 },
+    { season: 501, episode: 1 },
+    { season: 1, episode: 10001 },
+  ]) {
+    const res = await s.post('/api/progress', { titleId: 'pioneer-one-2011', ...input, position: 10, duration: 100 });
+    assert.equal(res.status, 400, JSON.stringify(input));
+  }
 
   const unknown = await s.post('/api/progress', { titleId: 'nope', position: 10, duration: 100 });
   assert.equal(unknown.status, 404);

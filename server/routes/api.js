@@ -5,7 +5,7 @@ import { listPublicProviders, resolveSources } from '../providers.js';
 import { annotateEmbedSources } from '../waf.js';
 import { proxyHandler } from '../proxy.js';
 import { resolveStremioItems, STREMIO_PROXY_MAX_ITEMS } from '../stremio-media.js';
-import { ApiError, toInt } from '../util.js';
+import { ApiError, toInt, MAX_SEASON, MAX_EPISODE } from '../util.js';
 import { clientId } from '../auth.js';
 import { posterSvg, backdropSvg } from '../art.js';
 
@@ -169,13 +169,13 @@ api.get('/home', rateLimit(120, 'home'), async (_req, res) => {
   res.json(await catalog.getHome());
 });
 
-api.get('/genres', async (req, res) => {
+api.get('/genres', rateLimit(120, 'genres'), async (req, res) => {
   const type = browseType(req.query.type);
   await ensureTypeCatalog(type);
   res.json({ genres: catalog.listGenres(type) });
 });
 
-api.get('/titles', async (req, res) => {
+api.get('/titles', rateLimit(120, 'titles'), async (req, res) => {
   const type = browseType(req.query.type);
   await ensureTypeCatalog(type);
   res.json(
@@ -199,12 +199,14 @@ api.get('/titles/:slug', async (req, res) => {
   res.json(await catalog.getTitleDetail(req.params.slug, { clientId: req.clientId }));
 });
 
-api.get('/titles/:slug/season/:season', async (req, res) => {
+api.get('/titles/:slug/season/:season', rateLimit(120, 'season'), async (req, res) => {
   const row = catalog.getTitleRow(req.params.slug);
   if (!row) throw new ApiError(404, 'not_found', 'Title not found.');
   if (row.type !== 'series') throw new ApiError(400, 'bad_request', 'Title is not a series.');
   const season = toInt(req.params.season, null);
-  if (season === null || season < 0) throw new ApiError(400, 'bad_request', 'Invalid season number.');
+  if (season === null || season < 0 || season > MAX_SEASON) {
+    throw new ApiError(400, 'bad_request', 'Invalid season number.');
+  }
   const episodes = await catalog.ensureSeason(row, season);
   res.json({ titleId: row.id, season, episodes });
 });
@@ -223,7 +225,14 @@ api.get('/titles/:slug/sources', limitEmbedProbe, async (req, res) => {
   if (row.type === 'series') {
     season = toInt(req.query.season, null);
     episode = toInt(req.query.episode, null);
-    if (season === null || episode === null || season < 0 || episode < 1) {
+    if (
+      season === null ||
+      episode === null ||
+      season < 0 ||
+      episode < 1 ||
+      season > MAX_SEASON ||
+      episode > MAX_EPISODE
+    ) {
       throw new ApiError(400, 'bad_request', 'season and episode are required for a series.');
     }
   }

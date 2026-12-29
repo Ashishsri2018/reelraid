@@ -462,7 +462,7 @@ export function catalogUrl(base, type, catalogId) {
 /* ------------------------------ playable filtering ------------------------------ */
 
 /** Classifies a direct stream URL as browser-playable HLS/DASH/MP4/WebM/MKV/MOV, or null. */
-export function classifyMediaUrl(raw) {
+export function classifyMediaUrl(raw, options = {}) {
   const url = parseAllowedUrl(typeof raw === 'string' ? raw : '', { allowLocalHttp: true });
   if (!url) return null;
   const path = url.pathname.toLowerCase();
@@ -472,7 +472,8 @@ export function classifyMediaUrl(raw) {
     const kind = MEDIA_EXTENSIONS.get(segment.slice(dot));
     return kind ? { url: url.href, kind } : null;
   }
-  if (HLS_PATH_HINT.test(path)) return { url: url.href, kind: 'hls' };
+  const pathHints = options?.pathHints !== false;
+  if (pathHints && HLS_PATH_HINT.test(path)) return { url: url.href, kind: 'hls' };
   return null;
 }
 
@@ -508,7 +509,7 @@ export function sanitizeStreamHeaders(input) {
   for (const [key, value] of Object.entries(input)) {
     const canonical = UPSTREAM_HEADER_NAMES.get(String(key).toLowerCase());
     if (!canonical || typeof value !== 'string') continue;
-    const clean = value.replace(/[\r\n]/g, ' ').trim().slice(0, 600);
+    const clean = value.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 600);
     if (clean) out[canonical] = clean;
   }
   return out;
@@ -548,8 +549,8 @@ export function sourceFromStream(stream, addon) {
   if (!stream || typeof stream !== 'object' || Array.isArray(stream)) return null;
   if (!addon || typeof addon !== 'object') return null;
   if (typeof stream.url !== 'string' || !stream.url.trim()) return null;
-  const media = classifyMediaUrl(stream.url);
-  const page = media ? null : classifyResolvableUrl(stream.url);
+  const page = classifyResolvableUrl(stream.url);
+  const media = classifyMediaUrl(stream.url, { pathHints: !page });
   if (!media && !page) return null;
   const target = media || page;
   const providerId = stremioProviderId(addon);
@@ -855,9 +856,15 @@ export async function fetchStreamsFromAddon(
 
 /* ------------------------------ link enrichment ------------------------------ */
 
+export const MAX_PROXY_URL_LENGTH = 32768; // /api/proxy?t= + server token cap (24576) with headroom
+
 function isEnrichedProxyUrl(raw) {
   // Relative same-origin token URL only: no host, extra params, fragment or percent escapes.
-  return typeof raw === 'string' && raw.length <= 8192 && /^\/api\/proxy\?t=[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(raw);
+  return (
+    typeof raw === 'string' &&
+    raw.length <= MAX_PROXY_URL_LENGTH &&
+    /^\/api\/proxy\?t=[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(raw)
+  );
 }
 
 function enrichmentErrorForAbort(signal) {

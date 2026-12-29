@@ -19,12 +19,76 @@ const fakeProbe = path.join(dataDir, 'fake-ffprobe.mjs');
 fs.writeFileSync(
   fakeProbe,
   `#!/usr/bin/env node
-const url = process.argv[process.argv.length - 1] || '';
+import http from 'node:http';
+import net from 'node:net';
+const argv = process.argv.slice(2);
+const url = argv[argv.length - 1] || '';
+const proxyAt = argv.indexOf('-http_proxy');
+const proxyUrl = proxyAt >= 0 ? argv[proxyAt + 1] : '';
 const streams = (items) => JSON.stringify({ streams: items });
 const v = (name, tag = '[0][0][0][0]', pic = 0) => ({ codec_type: 'video', codec_name: name, codec_tag_string: tag, disposition: { attached_pic: pic, default: 0 } });
 const a = (name, tag = '[0][0][0][0]') => ({ codec_type: 'audio', codec_name: name, codec_tag_string: tag, disposition: { default: 0 } });
+const okStreams = () => streams([v('h264', 'avc1.640028'), a('aac', 'mp4a.40.2')]);
+
+function proxyAuth(p) {
+  return 'Basic ' + Buffer.from(decodeURIComponent(p.username) + ':' + decodeURIComponent(p.password)).toString('base64');
+}
+function proxyGet(target, withAuth) {
+  const p = new URL(proxyUrl);
+  const headers = withAuth ? { 'Proxy-Authorization': proxyAuth(p) } : {};
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: p.hostname, port: Number(p.port), method: 'GET', path: target, headers }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+function tunnelGet(target, withAuth) {
+  const t = new URL(target);
+  const p = new URL(proxyUrl);
+  const authority = t.hostname + ':' + (t.port || '80');
+  return new Promise((resolve, reject) => {
+    let sent = false;
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(result);
+    };
+    const socket = net.connect({ host: p.hostname, port: Number(p.port) }, () => {
+      const auth = withAuth ? 'Proxy-Authorization: ' + proxyAuth(p) + '\\r\\n' : '';
+      socket.write('CONNECT ' + authority + ' HTTP/1.1\\r\\nHost: ' + authority + '\\r\\n' + auth + '\\r\\n');
+    });
+    socket.on('data', (chunk) => {
+      const text = chunk.toString('utf8');
+      if (!sent && text.startsWith('HTTP/1.1 407')) return finish({ status: 407, body: '' });
+      if (!sent && !text.includes('200 Connection Established')) return finish({ status: 502, body: text });
+      if (!sent) {
+        sent = true;
+        socket.write('GET ' + t.pathname + t.search + ' HTTP/1.1\\r\\nHost: ' + t.host + '\\r\\nConnection: close\\r\\n\\r\\n');
+        return;
+      }
+      if (text.includes('PROXY_OK')) finish({ status: 200, body: text });
+    });
+    socket.on('error', reject);
+    socket.on('end', () => finish({ status: 0, body: '' }));
+  });
+}
+
 let out = '';
-if (url.includes('/hevc')) out = streams([v('hevc', 'hev1.1.6.L120.B0'), a('eac3', 'ec-3')]);
+if (url.includes('/proxycheck-connect')) {
+  const first = await tunnelGet(url, false);
+  const second = await tunnelGet(url, true);
+  if (first.status === 407 && second.status === 200 && second.body.includes('PROXY_OK')) out = okStreams();
+} else if (url.includes('/proxycheck')) {
+  const first = await proxyGet(url, false);
+  const second = await proxyGet(url, true);
+  if (first.status === 407 && second.status === 200 && second.body.includes('PROXY_OK')) out = okStreams();
+} else if (url.includes('/hevc')) out = streams([v('hevc', 'hev1.1.6.L120.B0'), a('eac3', 'ec-3')]);
 else if (url.includes('/multi')) out = streams([v('h264', 'avc1.640028'), v('hevc', 'hev1.1.6.L120.B0'), a('ac3', 'ac-3'), a('aac', 'mp4a.40.2')]);
 else if (url.includes('/cover')) out = streams([v('h264', 'avc1.640028'), v('mjpeg', '[1][2][3][4]', 1), a('aac', 'mp4a.40.2')]);
 else if (url.includes('/only-hevc-bad-audio')) out = streams([v('hevc', 'hev1.1.6.L120.B0'), a('truehd', '[0][0][0][0]')]);
@@ -80,6 +144,9 @@ test.before(async () => {
         return send(200, 'video/mp4', Buffer.alloc(1024));
       case '/h264.mp4':
         return send(200, 'video/mp4', Buffer.alloc(1024));
+      case '/proxycheck.mp4':
+      case '/proxycheck-connect.mp4':
+        return send(200, 'video/mp4', Buffer.from('PROXY_OK'));
       case '/manifest.mpd':
         return send(200, 'application/dash+xml', DASH_BODY);
       case '/live.mpd':
@@ -185,6 +252,14 @@ test('checkStream validates DASH manifests and returns kind dash', async () => {
   const fake = await checkStream(`${base}/fake.mpd`, {}, { useCache: false });
   assert.equal(fake.ok, false);
   assert.match(fake.detail, /Not a DASH manifest/);
+});
+
+test('checkStream routes ffprobe through an authenticated loopback proxy for HTTP and CONNECT', async () => {
+  for (const path of ['/proxycheck.mp4', '/proxycheck-connect.mp4']) {
+    const res = await checkStream(`${base}${path}`, {}, { useCache: false });
+    assert.equal(res.ok, true, `${path}: ${res.detail}`);
+    assert.equal(res.kind, 'mp4');
+  }
 });
 
 test('checkStream caches codec metadata', async () => {

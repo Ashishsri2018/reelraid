@@ -43,10 +43,20 @@ export function clamp(n, lo, hi) {
   return Math.min(hi, Math.max(lo, n));
 }
 
+export const MAX_SEASON = 500;
+export const MAX_EPISODE = 10000;
+
+const DECIMAL_INT_RE = /^-?\d+$/;
+
 export function toInt(value, fallback = null) {
-  if (value === undefined || value === null || value === '') return fallback;
-  const n = Number(value);
-  return Number.isInteger(n) ? n : fallback;
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) ? value : fallback;
+  }
+  if (typeof value !== 'string') return fallback;
+  const text = value.trim();
+  if (!text || !DECIMAL_INT_RE.test(text)) return fallback;
+  const n = Number(text);
+  return Number.isSafeInteger(n) ? n : fallback;
 }
 
 export function parseJson(text, fallback) {
