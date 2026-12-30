@@ -53,10 +53,8 @@ If you use [Stremio](https://www.stremio.com) addons, you can add them in **Sett
 
 ## Good to know
 
-- A source that worked yesterday may stop today (providers come and go) — report broken ones, or disable them in Admin.
-- Embeds run third-party pages, so they may show ads and can't always report playback problems; direct streams get automatic failover.
-- Watchlists, progress, and preferences live in your browser only — no account, no sync between devices.
-- Known limitations and per-provider quirks are listed in [known-issues.md](known-issues.md).
+- Sources can stop working anytime (providers come and go) — report broken ones, or disable them in Admin.
+- Your watchlists, progress, and preferences live in your browser only — no account, no sync between devices. More limitations: [known-issues.md](known-issues.md).
 
 ## Documentation
 

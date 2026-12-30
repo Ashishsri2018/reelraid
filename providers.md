@@ -24,33 +24,33 @@ The public list (`GET /api/providers`) only returns enabled providers with `{id,
 
 ## Built-in free embeds
 
-On a fresh database (unless `SEED_EMBED_PROVIDERS=false`), Reelraid seeds 23 free, no-key embed providers in 4 batches. Lower numbers play first. Each batch runs **once per database** (markers `default_embed_providers_v1`–`v4`), so your edits, disables, and deletes in Admin are never overwritten, and deleted providers never come back.
+On a fresh database (unless `SEED_EMBED_PROVIDERS=false`), Reelraid seeds 23 free, no-key embed providers in 4 batches. Per-provider quirks: [known-issues.md](known-issues.md). Lower numbers play first. Each batch runs **once per database** (markers `default_embed_providers_v1`–`v4`), so your edits, disables, and deletes in Admin are never overwritten, and deleted providers never come back.
 
 | Priority | Name | Movie | Series | Notes |
 |---:|---|---|---|---|
-| 10 | VidFast | `https://vidfast.vc/movie/{tmdb}` | `https://vidfast.vc/tv/{tmdb}/{season}/{episode}` | HLS, plays |
-| 20 | VidNest | `https://vidnest.fun/movie/{tmdb}` | `https://vidnest.fun/tv/{tmdb}/{season}/{episode}` | HLS, plays |
-| 30 | VidRift | `https://embed.vidrift.net/embed/movie/{tmdb}` | `https://embed.vidrift.net/embed/tv/{tmdb}/{season}/{episode}` | MP4/HLS, plays |
-| 40 | VidCine | `https://player.vidcine.net/embed/movie/{tmdb}` | `https://player.vidcine.net/embed/tv/{tmdb}/{season}/{episode}` | HLS, plays |
-| 50 | Cinezo | `https://player.cinezo.live/embed/movie/{tmdb}` | `https://player.cinezo.live/embed/tv/{tmdb}/{season}/{episode}` | HLS, plays |
-| 60 | VidCore | `https://vidcore.org/embed/movie/{tmdb}` | `https://vidcore.org/embed/tv/{tmdb}/{season}/{episode}` | Loads streams |
-| 70 | Vidy | `https://vidy.st/movie/{tmdb}` | `https://vidy.st/tv/{tmdb}/{season}/{episode}` | Loads 1080p HLS |
-| 80 | Videm | `https://videm.cc/embed/movie/{tmdb}` | `https://videm.cc/embed/tv/{tmdb}/{season}/{episode}` | Autoplays HLS |
-| 90 | VidBolt | `https://vidbolt.xyz/movie/{tmdb}` | `https://vidbolt.xyz/tv/{tmdb}/{season}/{episode}` | Plays after a click |
-| 100 | VidSrc | `https://vidsrc.sh/embed/movie/{tmdb}` | `https://vidsrc.sh/embed/tv/{tmdb}/{season}/{episode}` | Loads; ads |
-| 110 | VidLink | `https://vidlink.pro/movie/{tmdb}` | `https://vidlink.pro/tv/{tmdb}/{season}/{episode}` | Loads; some H.265/HEVC |
-| 120 | 2Embed | `https://www.2embed.cc/embed/{tmdb}` | `https://www.2embed.cc/embedtv/{tmdb}&s={season}&e={episode}` | Loads; expect a play/ad click |
-| 130 | AutoEmbed | `https://autoembed.me/movie/tmdb/{tmdb}` | `https://autoembed.me/tv/tmdb/{tmdb}-{season}-{episode}` | In-frame captcha (rotate-the-circle) |
-| 140 | VixSrc | `https://vixsrc.to/movie/{tmdb}` | `https://vixsrc.to/tv/{tmdb}/{season}/{episode}` | Turnstile captcha; framing allowed |
-| 150 | MultiEmbed | `https://multiembed.mov/?video_id={tmdb}&tmdb=1` | `https://multiembed.mov/?video_id={tmdb}&tmdb=1&s={season}&e={episode}` | Turnstile + blocks embedding; open in a new tab |
-| 160 | VidPrime | `https://vidprime.top/movie/{tmdb}` | `https://vidprime.top/tv/{tmdb}/{season}/{episode}` | No captcha; some titles return errors |
-| 170 | AnyEmbed | `https://anyembed.xyz/embed/tmdb-movie-{tmdb}` | `https://anyembed.xyz/embed/tmdb-tv-{tmdb}-{season}-{episode}` | No captcha; "Tap to continue" ad/source list |
-| 180 | CineSRC | `https://cinesrc.st/embed/movie/{tmdb}` | `https://cinesrc.st/embed/tv/{tmdb}-{season}-{episode}` | 1080p HLS, no captcha |
-| 190 | MappleTV | `https://mapple.rip/watch/movie/{tmdb}?autoPlay=true&theme=%239900ff` | `https://mapple.rip/watch/tv/{tmdb}-{season}-{episode}?nextButton=true&autoPlay=true&theme=%239900ff` | HLS, no captcha |
-| 200 | Anthra | `https://player.anthra.to/movie/{tmdb}` | `https://player.anthra.to/tv/{tmdb}/{season}/{episode}` | HLS, no captcha |
-| 210 | Atlantic | `https://embed.atlantic.st/embed/movie/{tmdb}` | `https://embed.atlantic.st/embed/tv/{tmdb}/{season}/{episode}` | HLS, no captcha; click to start |
-| 220 | VidGold | `https://player.vidgold.net/embed/movie/{tmdb}` | `https://player.vidgold.net/embed/tv/{tmdb}/{season}/{episode}` | Turnstile captcha |
-| 230 | 1Embed | `https://1embed.lol/movie/{tmdb}` | `https://1embed.lol/tv/{tmdb}/{season}/{episode}` | Turnstile captcha |
+| 10 | VidFast | `https://vidfast.vc/movie/{tmdb}` | `https://vidfast.vc/tv/{tmdb}/{season}/{episode}` | HLS |
+| 20 | VidNest | `https://vidnest.fun/movie/{tmdb}` | `https://vidnest.fun/tv/{tmdb}/{season}/{episode}` | HLS |
+| 30 | VidRift | `https://embed.vidrift.net/embed/movie/{tmdb}` | `https://embed.vidrift.net/embed/tv/{tmdb}/{season}/{episode}` | MP4/HLS |
+| 40 | VidCine | `https://player.vidcine.net/embed/movie/{tmdb}` | `https://player.vidcine.net/embed/tv/{tmdb}/{season}/{episode}` | HLS |
+| 50 | Cinezo | `https://player.cinezo.live/embed/movie/{tmdb}` | `https://player.cinezo.live/embed/tv/{tmdb}/{season}/{episode}` | HLS |
+| 60 | VidCore | `https://vidcore.org/embed/movie/{tmdb}` | `https://vidcore.org/embed/tv/{tmdb}/{season}/{episode}` | HLS |
+| 70 | Vidy | `https://vidy.st/movie/{tmdb}` | `https://vidy.st/tv/{tmdb}/{season}/{episode}` | HLS |
+| 80 | Videm | `https://videm.cc/embed/movie/{tmdb}` | `https://videm.cc/embed/tv/{tmdb}/{season}/{episode}` | HLS |
+| 90 | VidBolt | `https://vidbolt.xyz/movie/{tmdb}` | `https://vidbolt.xyz/tv/{tmdb}/{season}/{episode}` | click to play |
+| 100 | VidSrc | `https://vidsrc.sh/embed/movie/{tmdb}` | `https://vidsrc.sh/embed/tv/{tmdb}/{season}/{episode}` | HLS |
+| 110 | VidLink | `https://vidlink.pro/movie/{tmdb}` | `https://vidlink.pro/tv/{tmdb}/{season}/{episode}` | HLS |
+| 120 | 2Embed | `https://www.2embed.cc/embed/{tmdb}` | `https://www.2embed.cc/embedtv/{tmdb}&s={season}&e={episode}` | click to play |
+| 130 | AutoEmbed | `https://autoembed.me/movie/tmdb/{tmdb}` | `https://autoembed.me/tv/tmdb/{tmdb}-{season}-{episode}` | captcha |
+| 140 | VixSrc | `https://vixsrc.to/movie/{tmdb}` | `https://vixsrc.to/tv/{tmdb}/{season}/{episode}` | captcha |
+| 150 | MultiEmbed | `https://multiembed.mov/?video_id={tmdb}&tmdb=1` | `https://multiembed.mov/?video_id={tmdb}&tmdb=1&s={season}&e={episode}` | captcha, new tab |
+| 160 | VidPrime | `https://vidprime.top/movie/{tmdb}` | `https://vidprime.top/tv/{tmdb}/{season}/{episode}` | HLS |
+| 170 | AnyEmbed | `https://anyembed.xyz/embed/tmdb-movie-{tmdb}` | `https://anyembed.xyz/embed/tmdb-tv-{tmdb}-{season}-{episode}` | HLS |
+| 180 | CineSRC | `https://cinesrc.st/embed/movie/{tmdb}` | `https://cinesrc.st/embed/tv/{tmdb}-{season}-{episode}` | HLS |
+| 190 | MappleTV | `https://mapple.rip/watch/movie/{tmdb}?autoPlay=true&theme=%239900ff` | `https://mapple.rip/watch/tv/{tmdb}-{season}-{episode}?nextButton=true&autoPlay=true&theme=%239900ff` | HLS |
+| 200 | Anthra | `https://player.anthra.to/movie/{tmdb}` | `https://player.anthra.to/tv/{tmdb}/{season}/{episode}` | HLS |
+| 210 | Atlantic | `https://embed.atlantic.st/embed/movie/{tmdb}` | `https://embed.atlantic.st/embed/tv/{tmdb}/{season}/{episode}` | click to play |
+| 220 | VidGold | `https://player.vidgold.net/embed/movie/{tmdb}` | `https://player.vidgold.net/embed/tv/{tmdb}/{season}/{episode}` | captcha |
+| 230 | 1Embed | `https://1embed.lol/movie/{tmdb}` | `https://1embed.lol/tv/{tmdb}/{season}/{episode}` | captcha |
 
 Seeded embeds need a TMDB id to play. You can rename, re-prioritize, disable, or delete any of them in Admin — your changes stick.
 
