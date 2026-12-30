@@ -37,7 +37,7 @@ Caveats and limitations only. Mechanics: [api.md](api.md) (player/proxy), [provi
 
 Rejected/dropped (ads-only or broken, not seeded): bingeapi.st, zoryva.me, vidly.pro, vidfast.pro, vidsrc.cc, vidrock.ru, vidsrcme.ru, superembed.stream, vidsrc.to, embed.su, 111movies.com, rivestream.org, moviesapi.club, player.videasy.net, embedwave.cc, vidzen.fun, www.nontongo.win, vidapi.xyz, bare vidgold.net/play4u.org/1embed.cc, viduki.net, videm.buzz (homepage).
 
-Direct-stream extraction was evaluated 2026-12-28 (VixSrc API, TMDB-Embed-API, `@movie-web/providers`, others): none usable, so no scraping shipped. See [feasibility-client-scraper-plugins.md](feasibility-client-scraper-plugins.md).
+(See "Client scraper plugins" at the end.)
 
 ## Title pages
 
@@ -74,6 +74,6 @@ Direct-stream extraction was evaluated 2026-12-28 (VixSrc API, TMDB-Embed-API, `
 - Stored addons are not auto-refreshed: catalogs dropped by older versions need Settings → Refresh. ID-less MAL/Kitsu items have no title+year fallback search.
 - Per-tab state only (localStorage): no server/account sync. Disabling an addon mid-play fails over as if its sources vanished.
 
-## Client scraper plugins (not shipped)
+## Client scraper plugins & direct extraction (not shipped)
 
-Feasibility/POC only — most providers' APIs block CORS or require unspoofable headers; direct playback shipped instead. Details: [feasibility-client-scraper-plugins.md](feasibility-client-scraper-plugins.md). No scraper/extractor runtime exists.
+POC 2026-12-28 (headless Chrome): no scraper/extractor runtime exists, and none was usable — VixSrc/TMDB-Embed-API/`@movie-web/providers` extraction yielded nothing, and most fleet APIs fail CORS or require headers JS can't spoof (`Origin`/`Referer`/`User-Agent`/`Cookie`; cookies are dropped). Only CORS-open fleets qualified (Archive/Brellor, Wikimedia/Jyniq). Direct playback measured 0 server bytes and shipped consent-gated instead (see [api.md](api.md)). Unproved: cross-IP affinity, long-form/mobile Safari direct HLS, provider churn. Any future plugin runtime must be same-origin bundled, sandboxed, default-off, allowlisted — and no GPL code in this MIT codebase.

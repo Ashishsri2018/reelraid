@@ -6,7 +6,7 @@ Session log (condensed). Current contracts: `architecture.md`, `README.md`, `con
 
 - **Stremio addons** — Browser-only addons (`public/js/stremio.js`), off by default; home takeover with per-addon watch menus (`stremio-<fnv8>` favorites); server resolves ids only (`/api/stremio/resolve`). Link prep (`server/stremio-media.js`, `/api/stremio/proxy`) signs direct media without fetching, resolves known pages (PenguPlay/PixelDrain/HubCloud/HubDrive) behind SSRF guards; batches ≤20, concurrency 4→2.
 - **Player lifecycle** — Click never pauses (dblclick fullscreen); hidden tabs skip watchdog/error counting and resume browser-paused video; 20 s stall watchdog + 4-error HLS cutoff; reload-only restore (`rr_watch_source_v1:…`, incl. late Stremio); **Try again** keeps resume; manual picks `{gesture: true}`.
-- **Approval-gated direct playback** — Header-free sources get `directUrl` behind per-tab **Play direct** consent (superseded by manifest-only/promoted full proxy, see 2026-12-29/30). Scraper-plugin POC proved direct = 0 Reelraid bytes; plugins deferred ([feasibility report](feasibility-client-scraper-plugins.md)).
+- **Approval-gated direct playback** — Header-free sources get `directUrl` behind per-tab **Play direct** consent (superseded by manifest-only/promoted full proxy, see 2026-12-29/30). Scraper-plugin POC proved direct = 0 Reelraid bytes; plugins deferred (see `known-issues.md`).
 - **Performance** — Lazy player/admin/settings/HLS; single inlined CSS shell (esbuild `dist/public/`, Docker); gzip/ETag/304, boot prefetch, SWR caches (home 15 s, Stremio 60 s); no smooth-scroll/snap/content-visibility. PageSpeed mobile 55→78.
 - **Security audit fixes** — SSRF/DNS/redirect hardening, token caps, CSP split, auth backoff, strict config parsing; residual notes under Open notes.
 
@@ -32,4 +32,4 @@ Session log (condensed). Current contracts: `architecture.md`, `README.md`, `con
 - No push/deploy unless requested. Latest release stamp in `public/index.html` (`?v=`).
 - Accepted residuals: unauthenticated TMDB quota/DB growth, weak env admin token, no season/episode existence check, legacy unsigned cookie, 32-bit FNV ids, legacy `res.text()` fallback.
 - Limits: DASH VOD/single-Period/unencrypted only; dashjs audit high deferred; `.m3u8` subtitle sidecars dropped (`.srt` kept, converted by `s:1`); ID-less MAL/Kitsu lacks title+year fallback; stored addons need Settings Refresh for newer types/defaults.
-- Deferred: browser eligibility probe + scraper plugins (see feasibility report); Unified Streams intermittent CORS unconfirmed.
+- Deferred: browser eligibility probe + scraper plugins (see `known-issues.md`); Unified Streams intermittent CORS unconfirmed.
