@@ -656,3 +656,9 @@ Running log of changes shipped each session.
 
 - Consent and full-proxy prompts intentionally wait for viewer input (no timeout) per requirement; only direct → manifest-only auto-advances.
 - No browser smoke test this session; no push/deploy.
+
+## 2026-12-30 — Docs: AGENTS.md reduced to rules, architecture details relocated
+
+- **`AGENTS.md`** — rewritten from 1,847 words / 14.5 KB to ~1,020 words / 8.0 KB (68 lines) of commands, constraints, UI/player/proxy/Stremio rules, workflow conventions and test guidance; removed stale demo-catalog/built-in-provider claims and corrected `npm run seed` to default embed providers only. Added pointers to `architecture.md`, `README.md`, `known-issues.md` and `memory.md`.
+- **`architecture.md`** — received the relocated factual details: stack/entry points (`resolvePublicDir()`, direct vendor serving, `ApiError` shape/128 KB cap, import-time config/db side effects, optional ffprobe and exact kind mapping), manifest-only/subtitle-only token validation and error codes (including `s: 1` sidecars), Settings Refresh/Edit URL semantics, Stremio catalog extras/pagination and generic `tvdb:` resolve flow (IMDb wins on disagreement).
+- Docs-only change; `git diff --check` clean; no code/test changes.
