@@ -662,3 +662,22 @@ Running log of changes shipped each session.
 - **`AGENTS.md`** — rewritten from 1,847 words / 14.5 KB to ~1,020 words / 8.0 KB (68 lines) of commands, constraints, UI/player/proxy/Stremio rules, workflow conventions and test guidance; removed stale demo-catalog/built-in-provider claims and corrected `npm run seed` to default embed providers only. Added pointers to `architecture.md`, `README.md`, `known-issues.md` and `memory.md`.
 - **`architecture.md`** — received the relocated factual details: stack/entry points (`resolvePublicDir()`, direct vendor serving, `ApiError` shape/128 KB cap, import-time config/db side effects, optional ffprobe and exact kind mapping), manifest-only/subtitle-only token validation and error codes (including `s: 1` sidecars), Settings Refresh/Edit URL semantics, Stremio catalog extras/pagination and generic `tvdb:` resolve flow (IMDb wins on disagreement).
 - Docs-only change; `git diff --check` clean; no code/test changes.
+
+## 2026-12-30 — Settings addon icon controls, mobile modal safe area, auto-enable new addons
+
+### What changed
+
+- **Addon icon controls (`public/js/ui.js`, `settings.js`, `public/css/app.css`)** — added `edit` and `gear` SVG symbols. Stremio addon rows now use icon-only `.icon-btn` buttons for refresh (spinning `.is-busy` + `aria-busy` while pending) and edit (enters the Save URL flow), plus a gear `settings-addon-configure` link when the manifest advertises configuration; all carry `aria-label`/`title`, and the configure link keeps `target="_blank" rel="noopener"` with an `is-required` accent for `configurationRequired`.
+- **Mobile Settings modal (`public/css/app.css`)** — `.modal-backdrop` uses `100vh`/`100dvh` and safe-area padding with `overscroll-behavior: contain`; `.modal` max-height is `100%`; header/footer are non-flexing and `.modal-body` scrolls internally (`flex: 1 1 auto; min-height: 0`). At `max-width: 600px` the modal bottom-aligns with tighter padding and `env(safe-area-inset-bottom)` so the footer stays above the Android/iOS navigation bar.
+- **Auto-enable new addons (`public/js/settings.js`)** — adding a manifest with the draft master Stremio switch on stores `enabled: true` and reports `Added <name> — enabled automatically.`; with it off, addons still start disabled (`disabled by default`). Empty-state and master-switch hints update with the master state; `normalizeManifest` still defaults `enabled: false`.
+- **Release query + docs/tests** — bumped `?v=20261230-1` to `?v=20261230-2` across `public/index.html` and `public/js/*.js`; updated `AGENTS.md`, `README.md`, `architecture.md`, `known-issues.md`; added static assertions in `tests/stremio.test.mjs` and `tests/ui.test.mjs`.
+
+### Verification
+
+- `npm test` **248/248 pass**; `git diff --check` clean.
+- Playwright smoke (`/tmp/opencode/check-settings-mobile.mjs`) at 360×640, 390×844 and 412×915 verified modal/footer inside viewport with scrollable body, icon-only controls with labels, refresh busy/completed states, edit flow, auto-enable on/off and empty-hint updates; zero page errors. Screenshot: `/tmp/opencode/settings-mobile-360.png`.
+
+### Decisions / open follow-ups
+
+- Auto-enable is keyed only to the draft master switch (`stremioMasterInput.checked`); existing addon switches are unchanged until saved.
+- No push/deploy.

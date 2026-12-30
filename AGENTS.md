@@ -44,7 +44,7 @@ Reelraid — self-hosted movie/series streaming site. This file is rules/guideli
 - Fetch addons only in the browser, never server-side. `stremioEnabled`/stored addons default false; use `activeStremioAddons()`. `/api/stremio/resolve` maps ids to local slugs only (TMDB import when configured; series `tvdb:` via TMDB `/find`).
 - Preserve home takeover/lazy fallback and boot-prefetch skip: Stremio rows first, `.home-default` empty/hidden while they render with no `/api/home`/`/api/list` traffic; load TMDB fallback only when no rows render or all selected catalogs fail/empty.
 - Link preparation: retry only network/CORS failures (max 3, 180/420 ms, `_rr_retry`); fail fast on HTTP/JSON/size/timeout/abort. Batches ≤20 items / 96 KB JSON, `STREMIO_ENRICH_CONCURRENCY = 2`; failed batch drops only its links (caller timeout/abort cancels all). Validate/copy `directUrl`, HLS/DASH `manifestProxyUrl`, signed subtitle sidecars only; delete stale/invalid values.
-- Keep Settings **Refresh**/**Edit URL…** (preserve Enabled, migrate favorite on base change, leave row unchanged on failure), catalog extras/genre/search/**Load more**, and generic-id fallback (addon `/meta` then server `tvdb:`).
+- Keep Settings addon refresh/edit/configure icon controls (preserve Enabled, migrate favorite on base change, leave row unchanged on failure; new addons auto-enable when the master switch is on), catalog extras/genre/search/**Load more**, and generic-id fallback (addon `/meta` then server `tvdb:`).
 
 ## Workflow and conventions
 

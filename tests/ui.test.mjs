@@ -55,6 +55,30 @@ test('clampMenuLeft keeps wide popovers inside the viewport with an edge margin'
   assert.match(block, /menu\.style\.right = 'auto';/);
 });
 
+test('mobile modals fit the dynamic viewport above safe-area navigation insets', () => {
+  const css = fs.readFileSync(new URL('../public/css/app.css', import.meta.url), 'utf8');
+  const backdrop = css.slice(css.indexOf('.modal-backdrop {'), css.indexOf('.modal-backdrop.show'));
+  assert.ok(backdrop.length > 0);
+  assert.match(backdrop, /height:\s*100vh;/);
+  assert.match(backdrop, /height:\s*100dvh;/);
+  assert.match(backdrop, /env\(safe-area-inset-bottom/);
+  const modalStart = css.indexOf('\n.modal {');
+  const modal = css.slice(modalStart, css.indexOf('\n.modal-backdrop.show .modal', modalStart));
+  assert.ok(modal.length > 0);
+  assert.match(modal, /max-height:\s*100%/);
+  assert.doesNotMatch(modal, /100vh - 40px/);
+  const body = css.slice(css.indexOf('.modal-body {'), css.indexOf('.modal-foot {'));
+  assert.match(body, /min-height:\s*0/);
+  const mobileStart = css.indexOf('@media (max-width: 600px)', css.indexOf('.modal-lead {'));
+  assert.ok(mobileStart > 0);
+  const mobile = css.slice(mobileStart, mobileStart + 900);
+  assert.match(mobile, /\.modal-backdrop\s*\{[\s\S]{0,500}?safe-area-inset-bottom/);
+
+  const ui = fs.readFileSync(new URL('../public/js/ui.js', import.meta.url), 'utf8');
+  assert.match(ui, /\bedit:\s*'<path/);
+  assert.match(ui, /\bgear:\s*'<path/);
+});
+
 test('season 0 specials are preserved in resume targets and labels', () => {
   const special = {
     type: 'series',

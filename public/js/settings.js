@@ -1,5 +1,5 @@
-import { api } from './api.js?v=20261230-1';
-import { h, icon, toast, openModal } from './ui.js?v=20261230-1';
+import { api } from './api.js?v=20261230-2';
+import { h, icon, toast, openModal } from './ui.js?v=20261230-2';
 import {
   DEFAULT_PREFS,
   LANGUAGE_OPTIONS,
@@ -10,7 +10,7 @@ import {
   prefsPersisted,
   savePrefs,
   toggleFavoriteProvider,
-} from './prefs.js?v=20261230-1';
+} from './prefs.js?v=20261230-2';
 import {
   STREMIO_TIMEOUT_DEFAULT,
   STREMIO_TIMEOUT_MAX,
@@ -23,7 +23,7 @@ import {
   refreshStoredAddon,
   stremioConfigureUrl,
   stremioProviderId,
-} from './stremio.js?v=20261230-1';
+} from './stremio.js?v=20261230-2';
 
 function languageOptions(current, { includeOff = false, anyLabel }) {
   const options = [h('option', { value: 'any', selected: current === 'any' }, anyLabel)];
@@ -213,11 +213,14 @@ export function openSettingsModal() {
   function renderAddons() {
     if (closed) return;
     if (!addons.length) {
+      const startState = stremioMasterInput.checked
+        ? 'start enabled while Stremio addons are on.'
+        : 'start disabled while Stremio addons are off.';
       addonHost.replaceChildren(
         h(
           'p',
           { class: 'form-hint settings-providers-note' },
-          'No Stremio addons configured yet. Add one by manifest URL — new addons start disabled.',
+          `No Stremio addons configured yet. Add one by manifest URL — new addons ${startState}`,
         ),
       );
       return;
@@ -244,19 +247,21 @@ export function openSettingsModal() {
       });
       const flag = h('span', { class: 'settings-addon-flag' }, isEnabled ? 'Enabled' : 'Disabled');
       const configureUrl = stremioConfigureUrl(addon);
+      const configRequired = addon.behaviorHints?.configurationRequired === true;
       const configureLink = configureUrl
         ? h(
             'a',
             {
-              class: 'settings-addon-configure',
+              class: `settings-addon-configure ${configRequired ? 'is-required' : ''}`.trim(),
               href: configureUrl,
               target: '_blank',
               rel: 'noopener',
-              title: addon.behaviorHints?.configurationRequired
+              'aria-label': `${configRequired ? 'Configure (required)' : 'Configure'} ${addon.name}`,
+              title: configRequired
                 ? 'This addon requires configuration — open its setup page in a new tab'
                 : 'Open this addon’s configuration page in a new tab',
             },
-            addon.behaviorHints?.configurationRequired ? 'Configure (required)' : 'Configure',
+            icon('gear', 15),
           )
         : null;
       const enableBtn = h('input', {
@@ -270,25 +275,28 @@ export function openSettingsModal() {
       const refreshBtn = h(
         'button',
         {
-          class: 'btn btn-ghost btn-sm settings-addon-refresh',
+          class: `icon-btn settings-addon-action settings-addon-refresh ${opBusy ? 'is-busy' : ''}`.trim(),
           type: 'button',
           'aria-label': `Refresh manifest for ${addon.name}`,
-          title: 'Re-fetch this manifest (keeps Enabled + Favorite)',
+          'aria-busy': opBusy ? 'true' : 'false',
+          title: opBusy
+            ? `Refreshing manifest for ${addon.name}…`
+            : 'Re-fetch this manifest (keeps Enabled + Favorite)',
           disabled: opBusy,
         },
-        opBusy ? 'Working…' : 'Refresh',
+        icon('refresh', 15),
       );
       refreshBtn.addEventListener('click', () => refreshAddon(addon, addon.url));
       const replaceBtn = h(
         'button',
         {
-          class: 'btn btn-ghost btn-sm settings-addon-replace',
+          class: 'icon-btn settings-addon-action settings-addon-replace',
           type: 'button',
           'aria-label': `Edit manifest URL for ${addon.name}`,
           title: 'Edit this addon’s manifest URL (keeps Enabled and Favorite when possible)',
           disabled: opBusy,
         },
-        'Edit URL…',
+        icon('edit', 15),
       );
       replaceBtn.addEventListener('click', () => startReplace(addon));
       const removeBtn = h(
@@ -476,9 +484,15 @@ export function openSettingsModal() {
         setAddonStatus('That addon is already configured.', 'error');
         return;
       }
-      addons.push({ ...manifest, enabled: false });
+      const autoEnable = stremioMasterInput.checked === true;
+      addons.push({ ...manifest, enabled: autoEnable });
       addonUrlInput.value = '';
-      setAddonStatus(`Added ${manifest.name} — disabled by default.`, 'ok');
+      setAddonStatus(
+        autoEnable
+          ? `Added ${manifest.name} — enabled automatically.`
+          : `Added ${manifest.name} — disabled by default.`,
+        'ok',
+      );
       renderAddons();
     } catch (err) {
       if (closed || ac.signal.aborted || pendingAdd !== ac) return;
@@ -532,7 +546,7 @@ export function openSettingsModal() {
         h(
           'span',
           { class: 'form-hint settings-inline-hint' },
-          'Off by default. Catalogs and source addons stay inactive until this is on and the individual addon is enabled below.',
+          'Off by default. While this is on, newly added addons start enabled; existing addons still use their own switch below.',
         ),
       ),
     ),
@@ -684,6 +698,9 @@ export function openSettingsModal() {
     renderProviders();
   });
 
+  stremioMasterInput.addEventListener('change', () => {
+    if (!addons.length) renderAddons();
+  });
   renderAddons();
   renderProviders();
   api

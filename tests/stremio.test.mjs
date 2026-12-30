@@ -2261,13 +2261,22 @@ test('source subtitles are sanitized (WebVTT only) and signed during enrichment'
   assert.equal(unsigned.sources[0].subtitles, undefined);
 });
 
-test('settings places Stremio addons above favorites and exposes Refresh and Edit URL for stored addons', () => {
+test('settings places Stremio addons above favorites with icon controls and auto-enables new addons while Stremio is on', () => {
   const settings = fs.readFileSync(new URL('../public/js/settings.js', import.meta.url), 'utf8');
   assert.match(settings, /settings-addon-refresh/);
   assert.match(settings, /settings-addon-replace/);
-  assert.match(settings, /Edit URL…/);
+  assert.match(settings, /settings-addon-configure/);
+  assert.match(settings, /icon\('refresh', 15\)/);
+  assert.match(settings, /icon\('edit', 15\)/);
+  assert.match(settings, /icon\('gear', 15\)/);
   assert.match(settings, /aria-label': `Edit manifest URL for/);
-  assert.doesNotMatch(settings, /'Replace URL…'/);
+  assert.match(settings, /aria-label': `Refresh manifest for/);
+  assert.match(settings, /aria-label': `\$\{configRequired \? 'Configure \(required\)' : 'Configure'\} \$\{addon\.name\}`/);
+  assert.doesNotMatch(settings, /'Edit URL…'/);
+  assert.doesNotMatch(settings, /'Working…'/);
+  assert.match(settings, /const autoEnable = stremioMasterInput\.checked === true;/);
+  assert.match(settings, /addons\.push\(\{ \.\.\.manifest, enabled: autoEnable \}\);/);
+  assert.match(settings, /enabled automatically/);
   assert.match(settings, /refreshStoredAddon/);
   assert.match(settings, /migrateStremioFavorite/);
   assert.match(settings, /fetchManifest\(url/);

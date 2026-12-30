@@ -719,15 +719,23 @@ textarea.input {
 .modal-backdrop {
   position: fixed;
   inset: 0;
+  height: 100vh;
+  height: 100dvh;
   z-index: 160;
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 20px;
+  padding:
+    max(20px, env(safe-area-inset-top, 0px))
+    max(20px, env(safe-area-inset-right, 0px))
+    calc(20px + env(safe-area-inset-bottom, 0px))
+    max(20px, env(safe-area-inset-left, 0px));
   background: rgba(3, 5, 9, 0.78);
   opacity: 0;
   transition: opacity 0.18s var(--ease);
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .modal-backdrop.show {
@@ -736,7 +744,7 @@ textarea.input {
 
 .modal {
   width: min(480px, 100%);
-  max-height: calc(100vh - 40px);
+  max-height: 100%;
   display: flex;
   flex-direction: column;
   border-radius: var(--radius-lg);
@@ -757,6 +765,7 @@ textarea.input {
 }
 
 .modal-head {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -776,11 +785,16 @@ textarea.input {
 }
 
 .modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
   padding: 18px 20px;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
 }
 
 .modal-foot {
+  flex: none;
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
@@ -793,6 +807,28 @@ textarea.input {
   font-size: 14.5px;
   color: var(--text-2);
   margin-bottom: 4px;
+}
+
+@media (max-width: 600px) {
+  .modal-backdrop {
+    align-items: flex-end;
+    padding: 8px;
+    padding:
+      max(8px, env(safe-area-inset-top, 0px))
+      max(8px, env(safe-area-inset-right, 0px))
+      calc(8px + env(safe-area-inset-bottom, 0px))
+      max(8px, env(safe-area-inset-left, 0px));
+  }
+  .modal-head {
+    padding: 14px 16px 10px;
+  }
+  .modal-body {
+    padding: 14px 16px;
+  }
+  .modal-foot {
+    padding: 10px 16px 14px;
+    gap: 8px;
+  }
 }
 
 .settings-form {
@@ -4365,12 +4401,31 @@ a.report-title:hover {
 
 .settings-addon-configure {
   flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: 1px solid var(--line-strong);
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.04);
   color: var(--accent);
-  font-size: 11px;
-  font-weight: 600;
-  text-decoration: underline;
-  text-underline-offset: 2px;
-  white-space: nowrap;
+  transition:
+    background 0.15s,
+    border-color 0.15s,
+    color 0.15s;
+}
+
+.settings-addon-configure:hover {
+  border-color: rgba(255, 91, 58, 0.5);
+  background: rgba(255, 91, 58, 0.12);
+  color: var(--accent-soft);
+}
+
+.settings-addon-configure.is-required {
+  border-color: rgba(255, 194, 75, 0.5);
+  background: var(--warn-bg);
+  color: var(--warn);
 }
 
 .settings-addon-switch {
@@ -4422,7 +4477,33 @@ a.report-title:hover {
   display: flex;
   gap: 6px;
   flex-wrap: wrap;
-  margin-top: 4px;
+  margin-top: 3px;
+}
+
+.settings-addon-action {
+  width: 32px;
+  height: 32px;
+}
+
+.settings-addon-action:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.settings-addon-refresh:hover:not(:disabled),
+.settings-addon-replace:hover:not(:disabled) {
+  color: var(--accent-soft);
+  border-color: rgba(255, 91, 58, 0.5);
+  background: rgba(255, 91, 58, 0.1);
+}
+
+.settings-addon-refresh.is-busy {
+  color: var(--accent-soft);
+  border-color: rgba(255, 91, 58, 0.45);
+}
+
+.settings-addon-refresh.is-busy svg {
+  animation: spin 0.75s linear infinite;
 }
 
 .settings-timeout-input {
