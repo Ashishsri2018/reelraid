@@ -286,9 +286,9 @@ test('home Stremio rows reuse custom menus, expand to multiline and hide Load mo
   assert.match(home, /createMenuSelect\(\{\s*className:\s*'row-stremio-genre'/);
   assert.doesNotMatch(home, /h\(\s*'select',\s*\{\s*class:\s*'select row-stremio-genre'/);
   assert.match(home, /const genreOptions = choices \? choices\.options : \[\]/);
-  assert.match(home, /const showGenre = hasGenre && genreOptions\.length > 1/);
+  assert.match(home, /const showGenre = hasGenre && genreOptions\.length > 0/);
   assert.match(home, /if \(!showGenre && !hasSearch\) return null/);
-  assert.match(views, /function stremioRowExtras\(row\)[\s\S]{0,220}choices\.defaultValue/);
+  assert.match(views, /function stremioRowExtras\(row\)[\s\S]{0,160}catalogGenreChoices\(row\?\.catalog\)\.defaultValue/);
   assert.doesNotMatch(home, /stremioAllUnsupported/);
   assert.doesNotMatch(home, /optimisticAttempt/);
   assert.match(home, /fetchRowCatalog/);

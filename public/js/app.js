@@ -1,7 +1,7 @@
-import { api } from './api.js?v=20261230-8';
-import { loadPrefs } from './prefs.js?v=20261230-8';
-import { activeStremioAddons, selectStremioCatalogs } from './stremio.js?v=20261230-8';
-import { h, icon, closeAllModals, closeMenuSelects } from './ui.js?v=20261230-8';
+import { api } from './api.js?v=20261230-9';
+import { loadPrefs } from './prefs.js?v=20261230-9';
+import { activeStremioAddons, selectStremioCatalogs } from './stremio.js?v=20261230-9';
+import { h, icon, closeAllModals, closeMenuSelects } from './ui.js?v=20261230-9';
 import {
   homeView,
   browseView,
@@ -10,14 +10,14 @@ import {
   watchView,
   listView,
   notFoundView,
-} from './views.js?v=20261230-8';
+} from './views.js?v=20261230-9';
 // Admin (39 KB) and Settings (18 KB) load only when opened — not on every
 // page. Both are pure views/dialogs, so a dynamic import keeps them off the
 // initial bundle without changing behavior.
 let adminModulePromise = null;
 function loadAdminModule() {
   if (!adminModulePromise) {
-    adminModulePromise = import('./admin.js?v=20261230-8').catch((err) => {
+    adminModulePromise = import('./admin.js?v=20261230-9').catch((err) => {
       adminModulePromise = null;
       throw err;
     });
@@ -27,7 +27,7 @@ function loadAdminModule() {
 let settingsModulePromise = null;
 function loadSettingsModule() {
   if (!settingsModulePromise) {
-    settingsModulePromise = import('./settings.js?v=20261230-8').catch((err) => {
+    settingsModulePromise = import('./settings.js?v=20261230-9').catch((err) => {
       settingsModulePromise = null;
       throw err;
     });

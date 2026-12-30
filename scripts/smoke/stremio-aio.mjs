@@ -35,6 +35,14 @@ page.on('request', (req) => {
   if (url.pathname === '/api/home' || url.pathname === '/api/list') defaultHomeRequests.push(url.pathname);
   if (url.pathname.includes('/catalog/')) catalogRequests.push(url.href);
 });
+const hasCatalogRequest = (fragment) =>
+  catalogRequests.some((u) => {
+    try {
+      return decodeURIComponent(u).includes(fragment);
+    } catch {
+      return u.includes(fragment);
+    }
+  });
 
 const rowByTitle = (title) =>
   page.locator('.stremio-rows .row', { has: page.locator('.row-title', { hasText: title }) }).first();
@@ -95,21 +103,36 @@ try {
     'required search/calendar/similar catalogs are skipped',
   );
   check(
-    catalogRequests.some((u) => u.includes('/catalog/series/tvdb.trending/genre=Action.json')) &&
-      catalogRequests.some((u) => u.includes('/catalog/movie/tvdb.trending/genre=Action.json')),
-    'required TVDB Trending rows requested their manifest default genre=Action',
+    hasCatalogRequest('/catalog/series/tvdb.trending/genre=Action.json') &&
+      hasCatalogRequest('/catalog/movie/tvdb.trending/genre=Action.json'),
+    'required TVDB Trending rows requested their default genre=Action',
   );
   check(
-    !catalogRequests.some((u) => /\/catalog\/(movie|series)\/tvdb\.trending\/genre=All\.json/.test(u)),
-    'required TVDB Trending rows did not send a synthetic genre=All',
+    hasCatalogRequest('/catalog/movie/tmdb.top/genre=Action.json') &&
+      hasCatalogRequest('/catalog/movie/tmdb.top_rated/genre=Action.json') &&
+      hasCatalogRequest('/catalog/series/tmdb.top/genre=Action & Adventure.json') &&
+      hasCatalogRequest('/catalog/series/tmdb.top_rated/genre=Action & Adventure.json'),
+    'optional TMDB rows requested their manifest default genre instead of All',
   );
   check(
-    catalogRequests.some((u) => /\/catalog\/movie\/tmdb\.top\.json(\?|$)/.test(u)),
-    'optional TMDB Popular row requested its bare unfiltered catalog for All',
+    !hasCatalogRequest('genre=All.json'),
+    'no AIO row sent a synthetic genre=All',
   );
   check(
-    catalogRequests.some((u) => u.includes('/catalog/anime/mal.top_movies.json')) &&
-      catalogRequests.some((u) => u.includes('/catalog/anime/mal.top_series.json')),
+    !/\/catalog\/(movie|series)\/tmdb\.(top|top_rated)\.json/.test(
+      catalogRequests.map((u) => {
+        try {
+          return decodeURIComponent(u);
+        } catch {
+          return u;
+        }
+      }).join(' '),
+    ),
+    'optional TMDB rows did not request a bare catalog',
+  );
+  check(
+    hasCatalogRequest('/catalog/anime/mal.top_movies.json') &&
+      hasCatalogRequest('/catalog/anime/mal.top_series.json'),
     'MAL anime rows requested /catalog/anime/... endpoints',
   );
   check(
@@ -125,10 +148,6 @@ try {
     };
   });
   check(animeLabels.movies.endsWith('Movie') && animeLabels.series.endsWith('Series'), `MAL anime cards keep movie/series item types (${JSON.stringify(animeLabels)})`);
-  check(
-    !catalogRequests.some((u) => u.includes('/catalog/movie/tmdb.top/genre=All.json')),
-    'optional TMDB Popular row did not send a synthetic genre=All',
-  );
 
   const menuAudit = await page.evaluate(() => {
     const rows = [...document.querySelectorAll('.stremio-rows .row')];
@@ -147,6 +166,7 @@ try {
   const tvdbRows = menuAudit.filter((r) => /TVDB Trending/.test(r.title));
   const tmdbRows = menuAudit.filter((r) => /TMDB (Popular|Top Rated)/.test(r.title));
   const malRows = menuAudit.filter((r) => /MAL Top/.test(r.title));
+  const tmdbLabelFor = (title) => (/TMDB .* · Series/.test(title) ? 'Action & Adventure' : 'Action');
   check(
     menuAudit.length === 8 &&
       tvdbRows.length === 2 &&
@@ -154,10 +174,16 @@ try {
         (r) => r.hasCustomMenu && r.hasTrigger && !r.hasNativeSelect && r.label === 'Action',
       ) &&
       tmdbRows.length === 4 &&
-      tmdbRows.every((r) => r.hasCustomMenu && r.hasTrigger && !r.hasNativeSelect && r.label === 'All') &&
+      tmdbRows.every(
+        (r) =>
+          r.hasCustomMenu &&
+          r.hasTrigger &&
+          !r.hasNativeSelect &&
+          r.label === tmdbLabelFor(r.title),
+      ) &&
       malRows.length === 2 &&
       malRows.every((r) => !r.hasCustomMenu && !r.hasTrigger && !r.hasNativeSelect && !r.hasControls),
-    `TVDB rows use custom menu-select defaulting to Action, optional TMDB rows to All, MAL rows hide the genre menu (${JSON.stringify(menuAudit)})`,
+    `TVDB and TMDB rows use custom menu-select defaulting to their declared default genres, MAL rows hide the genre menu (${JSON.stringify(menuAudit)})`,
   );
   const collapsedAudit = await page.evaluate(() => {
     const rows = [...document.querySelectorAll('.stremio-rows .row')];
@@ -210,7 +236,7 @@ try {
   await page.keyboard.press('Escape');
   await tvdbMenu.waitFor({ state: 'hidden' });
 
-  // Custom genre menu: open, inspect options/selection, pick Action then All.
+  // Custom genre menu: open, inspect options/selection, pick Adventure then default Action.
   const targetTitle = 'AIO · TMDB Popular · Movies';
   let row = rowByTitle(targetTitle);
   let trigger = row.locator('.row-stremio-genre .menu-select-trigger');
@@ -228,23 +254,27 @@ try {
     const rect = open?.getBoundingClientRect();
     return {
       firstLabel: options[0]?.textContent?.replace(/\s+/g, ' ').trim() || '',
+      labels: options.map((opt) => opt.textContent?.replace(/\s+/g, ' ').trim() || ''),
       optionCount: options.length,
       selectedLabel: selected?.textContent?.replace(/\s+/g, ' ').trim() || '',
       inViewport: Boolean(rect && rect.left >= 0 && rect.right <= window.innerWidth && rect.top >= 0 && rect.bottom <= window.innerHeight),
     };
   });
   check(
-    menuAuditOpen.firstLabel === 'All' && menuAuditOpen.selectedLabel === 'All' && menuAuditOpen.optionCount > 5,
-    `genre menu lists All first and marks it selected (${JSON.stringify(menuAuditOpen)})`,
+    menuAuditOpen.firstLabel === 'Action' &&
+      menuAuditOpen.selectedLabel === 'Action' &&
+      !menuAuditOpen.labels.includes('All') &&
+      menuAuditOpen.optionCount > 5,
+    `genre menu lists Action first (default) and has no All option (${JSON.stringify(menuAuditOpen)})`,
   );
   check(menuAuditOpen.inViewport, 'genre menu popover stays inside the viewport');
-  await menu.locator('.menu-select-option', { hasText: /^Action$/ }).click();
+  await menu.locator('.menu-select-option', { hasText: /^Adventure$/ }).click();
   await page.waitForFunction(
     () =>
       [...document.querySelectorAll('.stremio-rows .row')].some(
         (row) =>
           row.querySelector('.row-title')?.textContent?.includes('AIO · TMDB Popular · Movies') &&
-          row.querySelector('.menu-select-label')?.textContent?.trim() === 'Action',
+          row.querySelector('.menu-select-label')?.textContent?.trim() === 'Adventure',
       ),
     null,
     { timeout: 30000 },
@@ -260,22 +290,22 @@ try {
     { timeout: 30000 },
   );
   check(
-    catalogRequests.some((u) => u.includes('/catalog/movie/tmdb.top/genre=Action.json')),
-    'picking Action requests the filtered genre=Action page',
+    hasCatalogRequest('/catalog/movie/tmdb.top/genre=Adventure.json'),
+    'picking Adventure requests the filtered genre=Adventure page',
   );
   row = rowByTitle(targetTitle);
   trigger = row.locator('.row-stremio-genre .menu-select-trigger');
   check(
-    (await trigger.locator('.menu-select-label').textContent())?.trim() === 'Action',
-    'genre menu displays Action after selection',
+    (await trigger.locator('.menu-select-label').textContent())?.trim() === 'Adventure',
+    'genre menu displays Adventure after selection',
   );
-  const actionCardCount = await row.locator('.card-stremio').count();
-  check(actionCardCount >= 1, `Action-filtered row rendered cards (${actionCardCount})`);
+  const adventureCardCount = await row.locator('.card-stremio').count();
+  check(adventureCardCount >= 1, `Adventure-filtered row rendered cards (${adventureCardCount})`);
   await trigger.scrollIntoViewIfNeeded();
   await page.waitForTimeout(150);
   await trigger.click();
   await row.locator('.row-stremio-genre .menu-select-menu').waitFor({ state: 'visible' });
-  await row.locator('.row-stremio-genre .menu-select-menu .menu-select-option', { hasText: /^All$/ }).click();
+  await row.locator('.row-stremio-genre .menu-select-menu .menu-select-option', { hasText: /^Action$/ }).click();
   await page.waitForFunction(
     () => {
       const row = [...document.querySelectorAll('.stremio-rows .row')].find((r) =>
@@ -283,7 +313,7 @@ try {
       );
       return (
         row &&
-        row.querySelector('.menu-select-label')?.textContent?.trim() === 'All' &&
+        row.querySelector('.menu-select-label')?.textContent?.trim() === 'Action' &&
         row.querySelectorAll('.card-stremio').length >= 10
       );
     },
@@ -291,8 +321,8 @@ try {
     { timeout: 30000 },
   );
   check(
-    catalogRequests.some((u) => /\/catalog\/movie\/tmdb\.top\.json(\?|$)/.test(u)),
-    'picking All on an optional catalog requests the bare unfiltered page',
+    hasCatalogRequest('/catalog/movie/tmdb.top/genre=Action.json'),
+    'picking default Action restores the genre=Action page',
   );
 
   // Expand the row into multiline cards, load more in place, then collapse again.
@@ -430,8 +460,8 @@ try {
     `Load more does not jump page/row scroll (${beforeLoadMore.scrollY} -> ${afterLoadMore.scrollY})`,
   );
   check(
-    catalogRequests.some((u) => u.includes('/catalog/movie/tmdb.top/skip=20.json')),
-    'Load more requested the next skip page',
+    hasCatalogRequest('/catalog/movie/tmdb.top/genre=Action&skip=20.json'),
+    'Load more requested the next skip page for the selected genre',
   );
 
   // Collapse again: Load more hides, horizontal track and arrows return, appended cards stay.

@@ -596,7 +596,7 @@ function normalizeCatalogs(raw, types) {
       extras,
       unsupportedRequired,
       // A catalog whose only required extra is `genre` is usable once a genre is
-      // supplied (manifest default or first declared option on the home row).
+      // supplied (default genre, declared All, or first option on the home row).
       requiresGenre: Boolean(genreExtra?.required),
       genreOptions: genreExtra?.options || [],
       ...(genreDefault ? { genreDefault } : {}),
@@ -1847,49 +1847,38 @@ export function catalogGenreOptions(catalog) {
 export const CATALOG_ALL_GENRE = 'All';
 
 /**
- * Builds the home-row genre menu model. Optional genre extras get an `All` choice
- * first using an omitted genre (`value: ''`) so the addon serves its unfiltered
- * catalog without relying on a synthetic `genre=All` value (Cinemeta returns
- * empty for that). Required extras use a declared `All` option when present;
- * otherwise they default to the manifest's declared default genre (if it matches
- * a real option) or the first declared genre, and never label/show a fake `All`
- * for that genre. Only a degenerate required-genre catalog with no declared
- * options falls back to `genre=All` (no menu; there are no choices to show).
+ * Builds the home-row genre menu model from declared options only: a declared
+ * `All` option first and selected; otherwise the manifest's default genre (when
+ * it matches a real option) or the first declared genre; otherwise no menu.
+ * Required catalogs with no declared genres still get a hidden `genre=All`
+ * fallback so legacy manifests with no options can request a page.
  */
 export function catalogGenreChoices(catalog) {
   const declared = catalogGenreOptions(catalog);
   const allIndex = declared.findIndex((genre) => genre.trim().toLowerCase() === 'all');
   const declaredAll = allIndex >= 0 ? declared[allIndex] : '';
   const genres = declared.filter((_, index) => index !== allIndex).slice(0, CATALOG_EXTRA_MAX_OPTIONS);
-  const requiresGenre = Boolean(catalog?.requiresGenre);
-  if (!requiresGenre) {
-    return {
-      options: [{ value: '', label: 'All' }, ...genres.map((genre) => ({ value: genre, label: genre }))],
-      defaultValue: '',
-    };
-  }
   if (declaredAll) {
     return {
       options: [{ value: declaredAll, label: 'All' }, ...genres.map((genre) => ({ value: genre, label: genre }))],
       defaultValue: declaredAll,
     };
   }
-  const extraGenreDefault = Array.isArray(catalog?.extras)
-    ? catalog.extras.find((extra) => extra?.name === 'genre')?.default
-    : '';
-  const rawDefault = cleanText(catalog?.genreDefault || extraGenreDefault || '', 80).toLowerCase();
-  const defaultGenre =
-    (rawDefault ? genres.find((genre) => genre.toLowerCase() === rawDefault) : '') || genres[0] || '';
-  if (!defaultGenre) {
+  if (genres.length) {
+    const extraGenreDefault = Array.isArray(catalog?.extras)
+      ? catalog.extras.find((extra) => extra?.name === 'genre')?.default
+      : '';
+    const rawDefault = cleanText(catalog?.genreDefault || extraGenreDefault || '', 80).toLowerCase();
+    const defaultGenre =
+      (rawDefault ? genres.find((genre) => genre.toLowerCase() === rawDefault) : '') || genres[0];
     return {
-      options: [{ value: CATALOG_ALL_GENRE, label: 'All' }],
-      defaultValue: CATALOG_ALL_GENRE,
+      options: genres.map((genre) => ({ value: genre, label: genre })),
+      defaultValue: defaultGenre,
     };
   }
-  return {
-    options: genres.map((genre) => ({ value: genre, label: genre })),
-    defaultValue: defaultGenre,
-  };
+  return catalog?.requiresGenre
+    ? { options: [], defaultValue: CATALOG_ALL_GENRE }
+    : { options: [], defaultValue: '' };
 }
 
 /**
@@ -1904,8 +1893,8 @@ export function selectStremioCatalogs(addons) {
     const catalogTypes = Array.isArray(addon.catalog?.types) ? addon.catalog.types : addon.types;
     for (const catalog of addon.catalogs) {
       // Skip catalogs that need extras Reelraid cannot supply (e.g. lastVideosIds).
-      // A genre-only requirement is NOT skipped here: home attaches the manifest
-      // default or first declared genre (or the viewer's pick) so rows can render.
+      // A genre-only requirement is NOT skipped here: home attaches the declared
+      // All/default/first genre (or the viewer's pick) so rows can render.
       if (catalog.unsupportedRequired) continue;
       if (catalog.requiredExtra && !catalog.requiresGenre) continue;
       if (Array.isArray(catalogTypes) && !catalogTypes.includes(catalog.type)) continue;

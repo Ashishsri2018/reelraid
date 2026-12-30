@@ -1,10 +1,10 @@
-import { api, sendProgressBeacon } from './api.js?v=20261230-8';
+import { api, sendProgressBeacon } from './api.js?v=20261230-9';
 // player.js (92 KB) is loaded lazily by the watch view only — see ensurePlayer.
 // Download helpers live in ui.js so syncUnderbar does not need the player module.
 let playerModulePromise = null;
 function loadPlayerModule() {
   if (!playerModulePromise) {
-    playerModulePromise = import('./player.js?v=20261230-8').catch((err) => {
+    playerModulePromise = import('./player.js?v=20261230-9').catch((err) => {
       playerModulePromise = null;
       throw err;
     });
@@ -19,7 +19,7 @@ import {
   toggleFavoriteProvider,
   languageLabel,
   subtitleLanguageSummary,
-} from './prefs.js?v=20261230-8';
+} from './prefs.js?v=20261230-9';
 import {
   h,
   icon,
@@ -42,7 +42,7 @@ import {
   resumeTarget,
   watchTargetFor,
   progressLabel,
-} from './ui.js?v=20261230-8';
+} from './ui.js?v=20261230-9';
 import {
   STREMIO_CATALOG_FETCH_CONCURRENCY,
   STREMIO_MAX_CATALOG_ITEMS,
@@ -58,8 +58,8 @@ import {
   planStremioStreams,
   selectStremioCatalogs,
   stremioProviderId,
-} from './stremio.js?v=20261230-8';
-import { createKeyedSwrCache, createSwrCache } from './swr-cache.js?v=20261230-8';
+} from './stremio.js?v=20261230-9';
+import { createKeyedSwrCache, createSwrCache } from './swr-cache.js?v=20261230-9';
 
 /* Home data is identical across returns to `/`; cache the last response so
  * navigating back from a title paints immediately instead of refetching
@@ -185,11 +185,10 @@ function stremioCatalogKey(row, extras = null) {
   return `${row.addon.base}\n${row.catalog.type}\n${row.catalog.id}\ngenre=${genre}\nsearch=${search}`;
 }
 
-/** Default extras for a home row: required genres send their default/first option; optional extras stay bare. */
+/** Default extras for a home row: declared All, else default/first genre, else bare. */
 function stremioRowExtras(row) {
-  if (!row?.catalog?.requiresGenre) return {};
-  const choices = catalogGenreChoices(row.catalog);
-  return { genre: choices.defaultValue };
+  const genre = catalogGenreChoices(row?.catalog).defaultValue;
+  return genre ? { genre } : {};
 }
 
 export async function mapLimit(items, limit, worker, signal = null) {
@@ -1029,9 +1028,9 @@ export function homeView(el, ctx) {
       if (!hasGenre && !hasSearch) return null;
       const choices = hasGenre ? catalogGenreChoices(row.catalog) : null;
       const genreOptions = choices ? choices.options : [];
-      // A genre extra with no real categories (just All) is not a filter; keep
-      // the row head clean instead of rendering a fake single/None menu.
-      const showGenre = hasGenre && genreOptions.length > 1;
+      // A genre extra with no declared genre/All options is not a filter; keep
+      // the row head clean instead of rendering an empty/None menu.
+      const showGenre = hasGenre && genreOptions.length > 0;
       if (!showGenre && !hasSearch) return null;
       const wrap = h('div', { class: 'row-stremio-controls' });
       if (showGenre) {
