@@ -28,8 +28,10 @@ export const TEMPLATE_IDENTIFIERS = new Set([
   'Time',
   'RepresentationID',
   'SegmentNumber',
+  'SubNumber',
 ]);
-const TEMPLATE_TOKEN_RE = /\$(Number|Bandwidth|Time|RepresentationID|SegmentNumber)(?:%0\d+[dx])?\$/g;
+// Format tags follow dash.js: $Number%04d$, $Number%04X$, ... (% flags/width/conversion).
+const TEMPLATE_TOKEN_RE = /\$(Number|Bandwidth|Time|RepresentationID|SegmentNumber|SubNumber)(?:%[-+ #0]*\d*[a-zA-Z])?\$/g;
 
 /** Returns the identifier names found inside a template string, in order. */
 export function templateIdentifiersIn(text) {
@@ -281,12 +283,17 @@ export function isSafeTemplateValue(value) {
  */
 export function sentinelizeTemplate(text) {
   const identifiers = [];
-  const templated = String(text || '').replace(TEMPLATE_TOKEN_RE, (_m, id) => {
+  // dash.js turns `$$` into a literal `$` in substituted requests, so the
+  // signed template form must carry a single `$` there (protect it while
+  // tokenizing, then restore as one literal dollar).
+  const DOLLAR_MARK = '\u0001';
+  const protectedText = String(text || '').replace(/\$\$/g, DOLLAR_MARK);
+  const tokenized = protectedText.replace(TEMPLATE_TOKEN_RE, (_m, id) => {
     const sentinel = `__rrp${identifiers.length}__`;
     identifiers.push(id);
     return sentinel;
   });
-  return { templated, identifiers };
+  return { templated: tokenized.split(DOLLAR_MARK).join('$'), identifiers };
 }
 
 /** Restores `$Identifier$` tokens in a sentinel path for dash.js substitution. */
@@ -480,11 +487,14 @@ export function rewriteDashManifest(text, tokens, manifestUrl, signRef) {
         stack.push({
           localName: token.localName,
           tokenIndex: idx,
-          // Children inherit the enclosing base-resolution state: the nearest
-          // BaseURL frame's baseUrl already reflects the effective base, and
-          // declaredBaseUrl is that frame's pre-BaseURL base for sibling refs.
+          // Children inherit the enclosing base-resolution state: baseUrl is
+          // the parent's EFFECTIVE base (after its own <BaseURL> applied), and
+          // declaredBaseUrl for this frame's <BaseURL> children is that same
+          // effective base — nested relative BaseURLs chain (MPD /cdn2/ +
+          // Representation cdn3/ -> /cdn2/cdn3/), while siblings within this
+          // frame resolve against declaredBaseUrl without combining.
           baseUrl: parentEntry.baseUrl,
-          declaredBaseUrl: parentEntry.declaredBaseUrl ?? parentEntry.baseUrl,
+          declaredBaseUrl: parentEntry.baseUrl,
           rawBaseUrl: parentEntry.rawBaseUrl || null,
           baseIsTemplate: false,
         });

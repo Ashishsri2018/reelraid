@@ -247,7 +247,10 @@ api.get('/titles/:slug/sources', rateLimit(120, 'sources'), limitEmbedProbe, asy
     }
   }
   row = await catalog.ensureDetail(row);
-  const result = await resolveSources(row, { season, episode });
+  const resolveAbort = new AbortController();
+  res.once('close', () => resolveAbort.abort());
+  const result = await resolveSources(row, { season, episode, signal: resolveAbort.signal });
+  if (res.writableEnded || res.destroyed) return;
   // `?embedProbe=1` adds cached WAF/framing hints per embed (slow on a cold cache, so the watch page asks lazily).
   if (req.query.embedProbe === '1') await annotateEmbedSources(result.sources);
   res.json({ titleId: row.id, type: row.type, season, episode, ...result });

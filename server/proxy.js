@@ -68,6 +68,22 @@ export async function fetchWithDispatcher(url, init) {
 // One dispatcher per validated hostname set; keyed by the sorted address list so a
 // re-resolution never silently reuses a stale pin for a changed answer.
 const pinnedAgents = new Map();
+// agent -> last-use timestamp. Eviction prefers idle agents; an agent evicted
+// while a long stream still uses it is destroyed only once idle (deferred),
+// never mid-stream.
+const pinnedAgentLastUsed = new Map();
+const deferredAgentDestroy = new Set();
+const PINNED_AGENT_IDLE_MS = 60_000;
+function sweepDeferredAgents() {
+  const now = Date.now();
+  for (const agent of deferredAgentDestroy) {
+    if (now - (pinnedAgentLastUsed.get(agent) || 0) >= PINNED_AGENT_IDLE_MS) {
+      deferredAgentDestroy.delete(agent);
+      pinnedAgentLastUsed.delete(agent);
+      destroyAgent(agent);
+    }
+  }
+}
 
 function destroyAgent(agent) {
   if (!agent) return;
@@ -82,13 +98,17 @@ function destroyAgent(agent) {
 /** Destroys every pinned dispatcher (shutdown/tests). */
 export function closePinnedAgents() {
   for (const agent of pinnedAgents.values()) destroyAgent(agent);
+  for (const agent of deferredAgentDestroy) destroyAgent(agent);
   pinnedAgents.clear();
+  pinnedAgentLastUsed.clear();
+  deferredAgentDestroy.clear();
 }
 export async function pinnedDispatcherFor(addresses) {
   const Agent = await loadUndiciAgent();
   if (!Agent) return undefined;
   const list = (addresses || []).filter((a) => a && net.isIP(a));
   if (!list.length) return undefined;
+  sweepDeferredAgents();
   const key = [...list].sort().join(',');
   let agent = pinnedAgents.get(key);
   if (!agent) {
@@ -104,15 +124,33 @@ export async function pinnedDispatcherFor(addresses) {
     };
     agent = new Agent({ connect: { lookup } });
     pinnedAgents.set(key, agent);
-    // Evict oldest-first and DESTROY evicted agents: clearing the map alone leaks
-    // their sockets/pools unreachable (DNS churn past 64 sets grew agents forever).
+    // Evict oldest-first. Idle agents are destroyed; a still-active agent
+    // (long stream in flight) is removed from the map but destruction is
+    // deferred until it goes idle, so eviction never aborts live playback.
+    // Clearing the map alone would leak their sockets/pools unreachable.
     while (pinnedAgents.size > 64) {
-      const oldestKey = pinnedAgents.keys().next().value;
-      const evicted = pinnedAgents.get(oldestKey);
-      pinnedAgents.delete(oldestKey);
-      destroyAgent(evicted);
+      const now = Date.now();
+      let victimKey = null;
+      for (const k of pinnedAgents.keys()) {
+        if (k === key) continue;
+        const a = pinnedAgents.get(k);
+        if (now - (pinnedAgentLastUsed.get(a) || 0) >= PINNED_AGENT_IDLE_MS) { victimKey = k; break; }
+      }
+      if (victimKey === null) {
+        for (const k of pinnedAgents.keys()) { if (k !== key) { victimKey = k; break; } }
+      }
+      if (victimKey === null) break;
+      const evicted = pinnedAgents.get(victimKey);
+      pinnedAgents.delete(victimKey);
+      if (Date.now() - (pinnedAgentLastUsed.get(evicted) || 0) >= PINNED_AGENT_IDLE_MS) {
+        pinnedAgentLastUsed.delete(evicted);
+        destroyAgent(evicted);
+      } else {
+        deferredAgentDestroy.add(evicted);
+      }
     }
   }
+  pinnedAgentLastUsed.set(agent, Date.now());
   return agent;
 }
 
@@ -392,6 +430,10 @@ function isBlockedIpv6(ip) {
     // NAT64 well-known prefix 64:ff9b::/96
     return isBlockedIpv4(v4Of());
   }
+  if (g[0] === 0x64 && g[1] === 0xff9b && g[2] === 1) {
+    // NAT64 local-use 64:ff9b:1::/48 embeds an IPv4 in a non-public prefix.
+    return true;
+  }
   if ((g[0] & 0xfe00) === 0xfc00) return true; // unique local fc00::/7
   if ((g[0] & 0xffc0) === 0xfe80) return true; // link-local fe80::/10
   if ((g[0] & 0xff00) === 0xff00) return true; // multicast ff00::/8
@@ -541,6 +583,14 @@ export async function fetchPublic(startUrl, { method = 'GET', headers = {}, sign
     } else {
       validated = await assertPublicUrl(current);
       dispatcher = await pinnedDispatcherFor(validated.addresses);
+      if (!dispatcher) {
+        // Fail closed: without a pinned dispatcher the connect-time DNS answer
+        // is unchecked (rebinding TOCTOU). Only the loopback test carve-out
+        // above may fetch unpinned.
+        const err = new Error('Pinned upstream dispatcher unavailable.');
+        err.code = 'dispatcher_unavailable';
+        throw err;
+      }
     }
     // Hop-scoping (L11): Referer/Origin must not follow a redirect to a host
     // on a different registrable domain.
@@ -710,18 +760,19 @@ const MULTI_LABEL_SUFFIXES = new Set([
   'archive.org', 'web.archive.org',
 ]);
 
-/** Registrable-domain approximation: last 2 labels, or last 3 under a known multi-label suffix. */
+/** Registrable-domain approximation: longest known multi-label suffix plus one
+ *  tenant label (e.g. a.s3.amazonaws.com -> a.s3.amazonaws.com, not the shared
+ *  s3.amazonaws.com suffix every tenant would collapse into). */
 export function registrableDomain(host) {
   const h = String(host || '').replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
   if (net.isIP(h)) return h;
   const parts = h.split('.').filter(Boolean);
   if (parts.length <= 2) return h;
-  const last2 = parts.slice(-2).join('.');
-  // A host that IS the registrable domain under a multi-label suffix
-  // (e.g. foo.github.io) must not collapse to the suffix itself, or every
-  // tenant under github.io / workers.dev / co.uk would sign for each other (H4).
-  if (MULTI_LABEL_SUFFIXES.has(last2)) return parts.length > 3 ? parts.slice(-3).join('.') : h;
-  return last2;
+  for (let len = Math.min(4, parts.length - 1); len >= 2; len--) {
+    const suffix = parts.slice(-len).join('.');
+    if (MULTI_LABEL_SUFFIXES.has(suffix)) return parts.slice(-(len + 1)).join('.');
+  }
+  return parts.slice(-2).join('.');
 }
 
 function nestedHostAllowed(targetHost, parentHost) {
@@ -740,8 +791,13 @@ function rejectLiteralPrivateHost(hostname) {
   return h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal');
 }
 
-/** Headers that must never follow a redirect/nested fetch to a different host. */
-const HOST_SCOPED_HEADERS = new Set(['referer', 'origin']);
+/** Headers that must never follow a redirect/nested fetch to a different host.
+ *  Auth/cookie headers are dropped on ANY host change; Referer/Origin ride
+ *  along only within the same host (hop-scoping callers compare registrable
+ *  domains where cross-subdomain CDN Referer is legitimately needed). */
+const HOST_SCOPED_HEADERS = new Set([
+  'referer', 'origin', 'authorization', 'cookie', 'proxy-authorization', 'x-api-key', 'api-key',
+]);
 
 export function headersForHost(providerHeaders, fromHost, toHost) {
   const out = { ...(providerHeaders || {}) };
@@ -819,7 +875,7 @@ function signDashRef(ref, { template = false, baseUrl = false, parentUrl, provid
   if (Number.isFinite(parentExp)) ttlMs = Math.min(ttlMs, parentExp - now);
   if (ttlMs <= 0) return null;
 
-  if (!template && !baseUrl && !templateIdentifiersIn(abs.pathname + abs.search)) {
+  if (!template && !baseUrl && !templateIdentifiersIn(abs.pathname + abs.search).length) {
     const token = signProxyToken(abs.href, scoped, ttlMs, { crossHost });
     return `/api/proxy?t=${token}`;
   }
@@ -829,7 +885,7 @@ function signDashRef(ref, { template = false, baseUrl = false, parentUrl, provid
   const combined = abs.pathname + abs.search;
   const { templated } = sentinelizeTemplate(combined);
   const signedUrl = `${abs.protocol}//${abs.host}${templated}`;
-  const token = signProxyToken(signedUrl, scoped, ttlMs, { crossHost });
+  const token = signProxyToken(signedUrl, scoped, ttlMs, { crossHost, baseDir: true });
   return `/api/proxy/p/${token}${combined}`;
 }
 
@@ -884,7 +940,18 @@ export function rewriteManifest(text, baseUrl, providerHeaders = {}, options = {
   const parentExp = Number.isFinite(options?.parentExp) ? options.parentExp : null;
   const rewriteRef = manifestOnly
     ? (uri) => rewriteDirectManifestUri(uri, baseUrl)
-    : (uri) => rewriteNestedUri(uri, baseUrl, providerHeaders, { crossHost, parentExp });
+    : (uri) => {
+        const next = rewriteNestedUri(uri, baseUrl, providerHeaders, { crossHost, parentExp });
+        if (next) return next;
+        // Fail closed like manifest-only/DASH: a literal-private, credentialed
+        // or non-http(s) ref must never pass through for the browser to fetch
+        // directly (e.g. http://127.0.0.1/... segment injection). Cross-host
+        // public refs rewriteNestedUri declines stay untouched (direct CDN).
+        if (uri && !DIRECT_MANIFEST_LEAVE.test(uri) && !directManifestReference(uri, baseUrl)) {
+          throw new HlsError('hls_unsupported', 'HLS manifest contains a reference that cannot be played through the proxy.');
+        }
+        return null;
+      };
   const lines = text.split(/\r?\n/);
   const out = [];
   for (const line of lines) {
@@ -953,6 +1020,7 @@ export async function fetchUpstream(startUrl, { method, range, providerHeaders, 
     let upstream;
     try {
       const dispatcher = await pinnedDispatcherFor(validated.addresses);
+      if (!dispatcher) throw new ProxyError(502, 'Pinned upstream dispatcher unavailable.');
       upstream = await fetchWithDispatcher(current, {
         method: method === 'HEAD' ? 'HEAD' : 'GET',
         headers: {
@@ -1281,6 +1349,10 @@ export function resolvePathProxyTarget(payload, suffix) {
     return target.href;
   }
 
+  // Sibling paths under the signed directory are only for tokens minted as
+  // directory/BaseURL wrappers (b:1). An exact file token transplanted onto
+  // the path route must not reach siblings (signed query + provider headers).
+  if (!payload.b) return null;
   // BaseURL wrapper: suffix relative to the signed URL's directory. Resolve the
   // still-encoded path once so WHATWG URL dot-segment normalization is checked
   // against the signed directory, then pin the result to the signed origin.
@@ -1297,6 +1369,11 @@ export function resolvePathProxyTarget(payload, suffix) {
   target.search = mergeSearches(signed.search, target.search, requestQuery);
   return target.href;
 }
+
+// Global cap on simultaneously-open upstream media streams: a leaked/public
+// token must not open unlimited parallel upstream sockets. Released on res close.
+const MAX_ACTIVE_PROXY_STREAMS = 64;
+let activeProxyStreams = 0;
 
 export async function proxyHandler(req, res) {
   // Path-proxy route: /api/proxy/p/<token><suffix> (DASH BaseURL/template refs).
@@ -1377,6 +1454,17 @@ export async function proxyHandler(req, res) {
 
   let fetched = null;
   let keepAbortListener = false;
+  if (activeProxyStreams >= MAX_ACTIVE_PROXY_STREAMS) {
+    return res.status(502).json({ error: { code: 'upstream_error', message: 'Too many concurrent streams. Try again shortly.' } });
+  }
+  activeProxyStreams++;
+  let streamSlotReleased = false;
+  res.once('close', () => {
+    if (!streamSlotReleased) {
+      streamSlotReleased = true;
+      activeProxyStreams = Math.max(0, activeProxyStreams - 1);
+    }
+  });
   try {
     fetched = await fetchUpstream(payload.u, {
       method: manifestOnly || subtitleOnly ? 'GET' : req.method,
@@ -1519,6 +1607,14 @@ export async function proxyHandler(req, res) {
 
     // --- DASH manifest: validate shape, rewrite every ref to a signed proxy URL ---
     if (looksLikeDash(upstream, finalUrl)) {
+      if (req.method === 'HEAD') {
+        upstream.body?.cancel().catch(() => {});
+        res.status(upstream.status);
+        res.set({ 'Content-Type': String(upstream.headers.get('content-type') || 'application/dash+xml'), 'Cache-Control': 'private, max-age=10' });
+        const l = upstream.headers.get('content-length');
+        if (l) res.set('Content-Length', l);
+        return res.end();
+      }
       const ct = String(upstream.headers.get('content-type') || '').toLowerCase();
       const len = Number(upstream.headers.get('content-length') || 0);
       if (len > 8 * 1024 * 1024) {
@@ -1554,6 +1650,14 @@ export async function proxyHandler(req, res) {
 
     // --- HLS manifest: rewrite every URI to a signed proxy URL ---
     if (looksLikeManifest(upstream, finalUrl)) {
+      if (req.method === 'HEAD') {
+        upstream.body?.cancel().catch(() => {});
+        res.status(upstream.status);
+        res.set({ 'Content-Type': String(upstream.headers.get('content-type') || 'application/vnd.apple.mpegurl'), 'Cache-Control': 'private, max-age=10' });
+        const l = upstream.headers.get('content-length');
+        if (l) res.set('Content-Length', l);
+        return res.end();
+      }
       const ct = String(upstream.headers.get('content-type') || '').toLowerCase();
       const len = Number(upstream.headers.get('content-length') || 0);
       if (len > 8 * 1024 * 1024) {
@@ -1574,7 +1678,15 @@ export async function proxyHandler(req, res) {
       if (!text.trimStart().startsWith('#EXTM3U')) {
         return res.status(502).json({ error: { code: 'not_hls', message: 'Upstream did not return a valid HLS manifest.' } });
       }
-      const rewritten = rewriteManifest(text, finalUrl, payload.h, { crossHost: payload.x === true, parentExp: payload.exp });
+      let rewritten;
+      try {
+        rewritten = rewriteManifest(text, finalUrl, payload.h, { crossHost: payload.x === true, parentExp: payload.exp });
+      } catch (err) {
+        if (err instanceof HlsError) {
+          return res.status(502).json({ error: { code: err.code, message: err.message } });
+        }
+        throw err;
+      }
       res.status(200);
       res.set({
         'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
@@ -1593,8 +1705,13 @@ export async function proxyHandler(req, res) {
     };
     const contentLength = upstream.headers.get('content-length');
     const contentRange = upstream.headers.get('content-range');
-    if (contentLength) headers['Content-Length'] = contentLength;
-    if (contentRange) headers['Content-Range'] = contentRange;
+    // Transparent decompression: undici may decode a gzip/br body while the
+    // upstream Content-Length describes the compressed bytes. Relaying that
+    // length would truncate/hang the response; drop length headers then.
+    const contentEncoding = String(upstream.headers.get('content-encoding') || '').toLowerCase();
+    const transcoded = contentEncoding !== '' && !contentEncoding.includes('identity');
+    if (contentLength && !transcoded) headers['Content-Length'] = contentLength;
+    if (contentRange && !transcoded) headers['Content-Range'] = contentRange;
     if (asAttachment) {
       const fn = typeof req.query.fn === 'string' ? req.query.fn : '';
       headers['Content-Disposition'] = attachmentDisposition(finalUrl || payload.u, contentType, fn);
@@ -1612,7 +1729,16 @@ export async function proxyHandler(req, res) {
     if (!subtitleOnly && !asAttachment && req.method === 'GET' && contentType.startsWith('video/') && !isSegmentType) {
       const total = contentSpan ? contentSpan.total : Number(contentLength);
       if (Number.isFinite(total) && (rangeStart === null || rangeStart === 0)) {
-        scheduleTailPrefetch(cacheKey, finalUrl, payload.h, total, contentType);
+        // finalUrl is post-redirect: scope provider headers to the final host
+        // so Referer/Origin/auth never leak to a cross-domain redirect target.
+        let signedHost = '';
+        try { signedHost = new URL(payload.u).hostname; } catch { /* ignore */ }
+        let finalHost = '';
+        try { finalHost = new URL(finalUrl).hostname; } catch { /* ignore */ }
+        const scopedHeaders = signedHost && finalHost && registrableDomain(signedHost) !== registrableDomain(finalHost)
+          ? headersForHost(payload.h, signedHost, finalHost)
+          : payload.h;
+        scheduleTailPrefetch(cacheKey, finalUrl, scopedHeaders, total, contentType);
       }
     }
 
@@ -1636,6 +1762,7 @@ export async function proxyHandler(req, res) {
     // forever. Client backpressure (paused video / slow seek) is not a stall —
     // only kill when data stops while the response can actually accept bytes.
     let lastDataAt = Date.now();
+    let pausedSince = null;
     let idleTimer = null;
     const clearIdleTimer = () => {
       if (idleTimer) {
@@ -1647,10 +1774,24 @@ export async function proxyHandler(req, res) {
       idleTimer = null;
       if (finished || res.writableEnded) return;
       if (nodeStream.isPaused() || res.writableNeedDrain) {
-        lastDataAt = Date.now();
+        // Backpressure pauses the watchdog, but a client that never reads must
+        // not hold the upstream socket forever: cap continuous paused time.
+        const now = Date.now();
+        if (pausedSince === null) pausedSince = now;
+        const pausedCapMs = Math.max(config.proxyStreamIdleTimeoutMs * 5, 60_000);
+        if (now - pausedSince >= pausedCapMs) {
+          finished = true;
+          const err = new Error('upstream idle timeout');
+          fetched?.abort?.(err);
+          nodeStream.destroy(err);
+          if (!res.writableEnded) res.destroy();
+          return;
+        }
+        lastDataAt = now;
         idleTimer = setTimeout(checkStreamIdle, config.proxyStreamIdleTimeoutMs);
         return;
       }
+      pausedSince = null;
       const silentFor = Date.now() - lastDataAt;
       if (silentFor >= config.proxyStreamIdleTimeoutMs) {
         finished = true;
@@ -1664,6 +1805,7 @@ export async function proxyHandler(req, res) {
     };
     const noteStreamData = () => {
       lastDataAt = Date.now();
+      pausedSince = null;
     };
     if (config.proxyStreamIdleTimeoutMs > 0) {
       nodeStream.on('data', noteStreamData);

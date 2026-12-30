@@ -553,7 +553,7 @@ function varsFor(row, season, episode) {
  */
 const STREAM_CHECK_CONCURRENCY = 6;
 
-export async function resolveSources(row, { season = null, episode = null } = {}) {
+export async function resolveSources(row, { season = null, episode = null, signal = null } = {}) {
   const providers = listProviders().filter((p) => p.enabled);
   const outcomes = new Array(providers.length);
   const directJobs = [];
@@ -604,7 +604,10 @@ export async function resolveSources(row, { season = null, episode = null } = {}
   }
 
   // Probe direct providers concurrently (bounded) so one slow upstream doesn't stall every source.
+  // Client disconnect (signal) stops QUEUED probes from starting; in-flight
+  // checks settle on their own bounded timeouts.
   const checked = await mapWithConcurrency(directJobs, STREAM_CHECK_CONCURRENCY, async (job) => {
+    if (signal?.aborted) return { ...job, check: { ok: false, detail: 'Aborted.' } };
     const check = await checkStream(job.url, job.provider.headers);
     return { ...job, check };
   });

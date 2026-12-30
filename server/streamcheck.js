@@ -7,6 +7,7 @@ import { pipeline } from 'node:stream/promises';
 import { config } from './config.js';
 import { get, run } from './db.js';
 import { detectWaf, readBodyLimited } from './waf.js';
+import { sanitizeUpstreamHeaders } from './auth.js';
 import { DashError, inspectDashManifest } from './dash.js';
 
 // proxy.js imports DEFAULT_UA from here, so import lazily to avoid a cycle at module init.
@@ -446,7 +447,21 @@ function prettyCodecs(probe) {
  * HLS manifest must be readable (and H.264/AAC when ffprobe is present);
  * progressive files must be video/* with browser-decodable codecs.
  */
+/** Transient failures (network/timeout/429/5xx/ffprobe-read) must not be
+ *  cached for the full TTL: one blip would remove the source for hours. */
+function isTransientCheckFailure(result) {
+  if (!result || result.ok) return false;
+  const detail = String(result.detail || '');
+  if (detail.startsWith('Unreachable:')) return true;
+  if (/(?:responded|blocked by) \d{3}/i.test(detail) && /\b(429|5\d\d)\b/.test(detail)) return true;
+  if (detail.includes('ffprobe could not read') || detail.includes('could not start local probe guard') || detail.includes('ffprobe returned unreadable')) return true;
+  return false;
+}
+
 export async function checkStream(url, headers = {}, { useCache = true } = {}) {
+  // Defense in depth: strip non-allowlisted headers (Authorization/Cookie/…)
+  // from legacy/hand-edited provider rows before any probe or redirect hop.
+  headers = sanitizeUpstreamHeaders(headers);
   let parsed;
   try {
     parsed = new URL(url);
@@ -483,7 +498,7 @@ export async function checkStream(url, headers = {}, { useCache = true } = {}) {
   }
 
   const result = await performCheck(parsed, headers);
-  writeCache(key, result);
+  if (!isTransientCheckFailure(result)) writeCache(key, result);
   return result;
 }
 

@@ -260,7 +260,7 @@ test('signed proxy tokens round-trip, sanitize headers and reject tampering or e
 /* HLS manifest rewriting                                              */
 /* ------------------------------------------------------------------ */
 
-test('rewriteManifest signs same-site URIs and leaves private, cross-site and data URIs untouched', () => {
+test('rewriteManifest signs same-site URIs, leaves cross-site/data untouched, rejects private refs', () => {
   const base = 'https://demo.unified-streaming.com/k8s/features/stable/video/tears-of-steel/tears-of-steel.ism/.m3u8';
   const manifest = [
     '#EXTM3U',
@@ -274,8 +274,6 @@ test('rewriteManifest signs same-site URIs and leaves private, cross-site and da
     'https://cdn.demo.unified-streaming.com/video/1080/seg-00002.ts',
     '#EXTINF:4.0,',
     'https://evil.example.net/seg.ts',
-    '#EXTINF:4.0,',
-    'http://127.0.0.1/secret.ts',
     '#EXTINF:4.0,',
     'data:text/plain;base64,AAAA',
     '#EXT-X-ENDLIST',
@@ -313,8 +311,12 @@ test('rewriteManifest signs same-site URIs and leaves private, cross-site and da
   assert.ok(lines[8].startsWith('/api/proxy?t='));
   assert.equal(verifyProxyToken(tokenUrl(lines[8])).u, 'https://cdn.demo.unified-streaming.com/video/1080/seg-00002.ts');
   assert.equal(lines[10], 'https://evil.example.net/seg.ts');
-  assert.equal(lines[12], 'http://127.0.0.1/secret.ts');
-  assert.equal(lines[14], 'data:text/plain;base64,AAAA');
+  assert.equal(lines[12], 'data:text/plain;base64,AAAA');
+  // Literal-private refs fail closed (never left for the browser to fetch).
+  assert.throws(
+    () => rewriteManifest('#EXTM3U\n#EXTINF:4.0,\nhttp://127.0.0.1/secret.ts\n#EXT-X-ENDLIST', base, {}),
+    (err) => err instanceof HlsError && err.code === 'hls_unsupported',
+  );
   assert.equal(lines.at(-1), '#EXT-X-ENDLIST');
 
   // Every rewritten URL carries a valid token, and none of them targets a rejected host.
@@ -360,8 +362,6 @@ test('rewriteManifest crossHost signs public off-site URIs, propagates the flag 
     '#EXTINF:4.0,',
     'https://cdn.other.example/video/seg-1.ts',
     '#EXTINF:4.0,',
-    'http://127.0.0.1/secret.ts',
-    '#EXTINF:4.0,',
     'data:text/plain;base64,AAAA',
     '#EXT-X-ENDLIST',
   ].join('\n');
@@ -381,9 +381,12 @@ test('rewriteManifest crossHost signs public off-site URIs, propagates the flag 
   assert.equal(seg.u, 'https://cdn.other.example/video/seg-1.ts');
   assert.equal(seg.x, true);
 
-  // Private and non-http URIs remain untouched even with the capability.
-  assert.equal(out[5], 'http://127.0.0.1/secret.ts');
-  assert.equal(out[7], 'data:text/plain;base64,AAAA');
+  // Data URIs remain untouched; private refs fail closed even with the capability.
+  assert.equal(out[5], 'data:text/plain;base64,AAAA');
+  assert.throws(
+    () => rewriteManifest('#EXTM3U\n#EXTINF:4.0,\nhttp://127.0.0.1/secret.ts\n#EXT-X-ENDLIST', base, {}, { crossHost: true }),
+    (err) => err instanceof HlsError && err.code === 'hls_unsupported',
+  );
   assert.equal(out.at(-1), '#EXT-X-ENDLIST');
 });
 
@@ -1381,7 +1384,10 @@ test('rewriteDash XML-escapes rewritten refs with query strings', () => {
   // No raw ampersand may survive in rewritten attributes or BaseURL text.
   assert.doesNotMatch(out, /&(?!amp;|lt;|gt;|quot;|apos;|#\d+;|#x[0-9a-f]+;)/i);
   assert.match(out, /<BaseURL>[^<]*\?token=a&amp;b=2<\/BaseURL>/);
-  assert.match(out, /initialization=['"]\/api\/proxy\/p\/[^'"]*\?a=1&amp;b=2['"]/);
+  // Plain (non-template) refs become exact ?t= tokens; only BaseURL/template
+  // refs use the directory path wrapper.
+  assert.match(out, /initialization=['"]\/api\/proxy\?t=[^'"]+['"]/);
+  assert.equal(verifyProxyToken(out.match(/initialization=['"]\/api\/proxy\?t=([^'"]+)['"]/)[1]).u, `http://${PUBLIC_IP}/dash/init.mp4?a=1&b=2`);
   assert.match(out, /media=['"]\/api\/proxy\/p\/[^'"]*\?token=\$Time\$&amp;x=1['"]/);
 });
 
@@ -1512,10 +1518,16 @@ test('DASH template path proxy rejects encoded traversal values', async () => {
 });
 
 test('DASH path proxy pins the signed origin and rejects encoded host escapes', async () => {
-  const token = signProxyToken(`http://${PUBLIC_IP}/dash/`);
+  const token = signProxyToken(`http://${PUBLIC_IP}/dash/`, {}, undefined, { baseDir: true });
   const payload = verifyProxyToken(token);
   assert.ok(payload);
+  assert.equal(payload.b, true);
   assert.equal(resolvePathProxyTarget(payload, '/dash/seg.m4s'), `http://${PUBLIC_IP}/dash/seg.m4s`);
+  // Exact file tokens (no b flag) cannot be transplanted to sibling paths.
+  const exactPayload = verifyProxyToken(signProxyToken(`http://${PUBLIC_IP}/dash/init.mp4`));
+  assert.equal(exactPayload.b, false);
+  assert.equal(resolvePathProxyTarget(exactPayload, '/dash/secret.m4s'), null);
+  assert.equal(resolvePathProxyTarget(exactPayload, '/'), `http://${PUBLIC_IP}/dash/init.mp4`);
   for (const bad of [
     '/%255Cevil.example/dash/seg.m4s',
     '/dash/%255Cevil.example/seg.m4s',
@@ -1724,6 +1736,64 @@ test('rewriteDash resolves sibling BaseURLs against the parent base, not each ot
   assert.throws(
     () => rewriteDash(templated, `http://${PUBLIC_IP}/dash/manifest.mpd`, {}, {}),
     (err) => err.code === 'dash_unsupported',
+  );
+});
+
+test('rewriteDash chains nested relative BaseURLs through ancestors', () => {
+  const mpd = [
+    "<?xml version='1.0' encoding='UTF-8'?>",
+    "<MPD type='static' mediaPresentationDuration='PT60S'>",
+    '<Period>',
+    "<AdaptationSet mimeType='video/mp4'>",
+    `<BaseURL>http://${PUBLIC_IP}/cdn2/</BaseURL>`,
+    "<Representation id='v1' bandwidth='1000000'>",
+    '<BaseURL>cdn3/</BaseURL>',
+    "<SegmentTemplate timescale='1' media='seg-$Number$.m4s'/>",
+    '</Representation>',
+    '</AdaptationSet>',
+    '</Period>',
+    '</MPD>',
+  ].join('\n');
+  const out = rewriteDash(mpd, `http://${PUBLIC_IP}/dash/manifest.mpd`, {}, {});
+  const baseUrls = [...out.matchAll(/<BaseURL>([^<]+)<\/BaseURL>/g)].map((m) => m[1]);
+  const payloads = baseUrls.map((u) => {
+    const rest = u.slice('/api/proxy/p/'.length);
+    const slash = rest.indexOf('/');
+    return verifyProxyToken(slash === -1 ? rest : rest.slice(0, slash));
+  });
+  assert.equal(payloads[0].u, `http://${PUBLIC_IP}/cdn2/`);
+  // Representation-relative cdn3/ chains under the AdaptationSet base, not /dash/.
+  assert.equal(payloads[1].u, `http://${PUBLIC_IP}/cdn2/cdn3/`);
+  const mediaUrl = out.match(/media='([^']+)'/)?.[1];
+  const rest = mediaUrl.slice('/api/proxy/p/'.length);
+  const slash = rest.indexOf('/');
+  assert.match(verifyProxyToken(rest.slice(0, slash)).u, /\/cdn2\/cdn3\/seg-__rrp0__\.m4s$/);
+});
+
+test('rewriteDash signs SubNumber, %04X formats and $$ escapes', () => {
+  const mpd = [
+    "<?xml version='1.0' encoding='UTF-8'?>",
+    "<MPD type='static' mediaPresentationDuration='PT60S'>",
+    `<BaseURL>http://${PUBLIC_IP}/dash/</BaseURL>`,
+    '<Period>',
+    "<AdaptationSet mimeType='video/mp4'>",
+    "<SegmentTemplate timescale='1' media='seg-$SubNumber$-$$-$Number%04X$.m4s'/>",
+    "<Representation id='v1' bandwidth='1000000'/>",
+    '</AdaptationSet>',
+    '</Period>',
+    '</MPD>',
+  ].join('\n');
+  const out = rewriteDash(mpd, `http://${PUBLIC_IP}/dash/manifest.mpd`, {}, {});
+  const mediaUrl = out.match(/media='([^']+)'/)?.[1];
+  assert.ok(mediaUrl, out);
+  const rest = mediaUrl.slice('/api/proxy/p/'.length);
+  const slash = rest.indexOf('/');
+  const payload = verifyProxyToken(rest.slice(0, slash));
+  assert.equal(payload.u, `http://${PUBLIC_IP}/dash/seg-__rrp0__-$-__rrp1__.m4s`);
+  // dash.js substitutes $$ -> $ and formats %04X before requesting.
+  assert.equal(
+    resolvePathProxyTarget(payload, '/dash/seg-3-$-00AB.m4s'),
+    `http://${PUBLIC_IP}/dash/seg-3-$-00AB.m4s`,
   );
 });
 

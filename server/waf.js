@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { config } from './config.js';
 import { get, run } from './db.js';
 import { mapWithConcurrency } from './util.js';
+import { sanitizeUpstreamHeaders } from './auth.js';
 
 /**
  * Embed WAF/framing probe.
@@ -71,11 +72,15 @@ function frameTokensAllowUs(tokens) {
 /** Returns a non-empty reason when CSP frame-ancestors stops Reelraid framing the page. */
 export function cspFrameAncestorBlock(csp) {
   if (!csp) return '';
-  // Split on ';' (directive separator) only. Merged multi-header values are
-  // ambiguous over commas (a comma can also appear inside a source list), so
-  // classify conservatively: any frame-ancestors directive whose token list
-  // does not allow us is a block (L16d).
-  for (const dir of String(csp).split(';')) {
+  // Split on ';' (directive separator). Headers.get() joins multiple CSP
+  // headers with ', ', so also split before a following frame-ancestors
+  // directive: browsers intersect policies, so ANY disallowing occurrence
+  // blocks framing (a merged "... 'none', frame-ancestors https:" must not
+  // read as allowed just because a later policy allows us).
+  const directives = String(csp)
+    .split(';')
+    .flatMap((part) => part.split(/,\s*(?=frame-ancestors(?:\s|$))/i));
+  for (const dir of directives) {
     const trimmed = dir.trim();
     if (!/^frame-ancestors(?:\s|$)/i.test(trimmed)) continue;
     const tokens = trimmed.split(/\s+/).slice(1).map((tk) => tk.replace(/,$/, ''));
@@ -371,6 +376,8 @@ async function runProbe(parsed, headers = {}) {
 
 /** Probes (or reads cached) embed WAF/framing status for one URL. Never throws. */
 export async function probeEmbed(url, headers = {}, { useCache = true } = {}) {
+  // Strip non-allowlisted headers (Authorization/Cookie/…) before probing.
+  headers = sanitizeUpstreamHeaders(headers);
   let parsed;
   try {
     parsed = new URL(url);
@@ -388,10 +395,13 @@ export async function probeEmbed(url, headers = {}, { useCache = true } = {}) {
 
   const job = runProbe(parsed, headers)
     .then((result) => {
-      try {
-        writeCache(key, result);
-      } catch {
-        /* cache is best-effort */
+      // Unreachable (timeout/network) is transient: don't pin it for the TTL.
+      if (result?.status !== 'unreachable') {
+        try {
+          writeCache(key, result);
+        } catch {
+          /* cache is best-effort */
+        }
       }
       return result;
     })

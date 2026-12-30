@@ -82,6 +82,9 @@ export function signProxyToken(url, headers = {}, ttlMs = config.proxyTokenTtlMs
   if (options && options.crossHost === true) payload.x = 1;
   if (options && options.manifestOnly === true) payload.m = 1;
   if (options && options.subtitleOnly === true) payload.s = 1;
+  // Directory-scoped path-proxy token (DASH BaseURL/template refs only). Exact
+  // file tokens must not be transplantable to sibling paths on the path route.
+  if (options && options.baseDir === true) payload.b = 1;
   const body = b64url(JSON.stringify(payload));
   return `${body}.${hmac(body)}`;
 }
@@ -109,6 +112,7 @@ export function verifyProxyToken(token) {
     x: payload.x === 1,
     m: payload.m === 1,
     s: payload.s === 1,
+    b: payload.b === 1,
   };
 }
 
