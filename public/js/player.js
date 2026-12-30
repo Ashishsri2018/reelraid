@@ -51,60 +51,62 @@ function baseSaver() {
   return cachedSaver;
 }
 
-let batteryListenerBound = false;
+// One module-level BatteryManager handler fans out to live players only:
+// previously every createPlayer() added fresh levelchange/chargingchange
+// listeners that were never removed, retaining destroyed players' closures
+// for the tab lifetime. refreshBatterySaver returns an unsubscribe function.
+const batteryCallbacks = new Set();
+let batteryHandlerBound = false;
+function evaluateBattery(b) {
+  if (!b) return;
+  const low = !b.charging && Number(b.level) <= 0.2;
+  if (low && !baseSaver().capHeight) {
+    cachedSaver = { capHeight: 720, skipAutoplay: false, reason: 'low-battery' };
+    cachedSaverAt = Date.now();
+  } else if (!low && cachedSaver?.reason === 'low-battery') {
+    cachedSaver = { capHeight: 0, skipAutoplay: false, reason: '' };
+    cachedSaverAt = Date.now();
+  }
+}
+function notifyBatteryCallbacks() {
+  for (const cb of [...batteryCallbacks]) {
+    try { cb(); } catch { /* one player must not break the rest */ }
+  }
+}
 /**
  * Battery API probe (Chromium/Firefox; absent elsewhere): discharging at ≤20%
  * upgrades the saver to a 720p cap, and level/charging changes re-evaluate live
  * so plugging in relaxes it again. `onUpdate` lets a live player re-apply the
- * cap to its current HLS instance.
+ * cap to its current HLS/DASH instance. Returns an unsubscribe function.
  */
 function refreshBatterySaver(onUpdate) {
-  if (typeof navigator === 'undefined' || typeof navigator.getBattery !== 'function') return;
-  const evaluate = (b) => {
-    if (!b) return;
-    const low = !b.charging && Number(b.level) <= 0.2;
-    if (low && !baseSaver().capHeight) {
-      cachedSaver = { capHeight: 720, skipAutoplay: false, reason: 'low-battery' };
-      cachedSaverAt = Date.now();
-      if (typeof onUpdate === 'function') onUpdate();
-    } else if (!low && cachedSaver?.reason === 'low-battery') {
-      cachedSaver = { capHeight: 0, skipAutoplay: false, reason: '' };
-      cachedSaverAt = Date.now();
-      if (typeof onUpdate === 'function') onUpdate();
-    }
-  };
-  if (batteryListenerBound) {
-    // Still allow the newest player's callback by re-binding on levelchange.
+  if (typeof navigator === 'undefined' || typeof navigator.getBattery !== 'function') return () => {};
+  if (typeof onUpdate === 'function') batteryCallbacks.add(onUpdate);
+  if (!batteryHandlerBound) {
+    batteryHandlerBound = true;
     try {
-      navigator.getBattery().then((b) => {
-        if (!b || typeof b.addEventListener !== 'function') return;
-        const handler = () => {
-          evaluate(b);
-          if (typeof onUpdate === 'function') onUpdate();
-        };
-        b.addEventListener('levelchange', handler);
-        b.addEventListener('chargingchange', handler);
-      }).catch(() => {});
+      navigator
+        .getBattery()
+        .then((b) => {
+          evaluateBattery(b);
+          notifyBatteryCallbacks();
+          if (b && typeof b.addEventListener === 'function') {
+            const handler = () => {
+              evaluateBattery(b);
+              notifyBatteryCallbacks();
+            };
+            b.addEventListener('levelchange', handler);
+            b.addEventListener('chargingchange', handler);
+          }
+        })
+        .catch(() => {});
     } catch {
       /* ignore */
     }
-    return;
   }
-  batteryListenerBound = true;
-  navigator
-    .getBattery()
-    .then((b) => {
-      evaluate(b);
-      if (b && typeof b.addEventListener === 'function') {
-        const handler = () => {
-          evaluate(b);
-          if (typeof onUpdate === 'function') onUpdate();
-        };
-        b.addEventListener('levelchange', handler);
-        b.addEventListener('chargingchange', handler);
-      }
-    })
-    .catch(() => {});
+  return () => {
+    if (typeof onUpdate === 'function') batteryCallbacks.delete(onUpdate);
+  };
 }
 
 /**
@@ -145,10 +147,19 @@ export function saverCapLevel(levels, capHeight) {
   return 0;
 }
 
-/** Cap hls.js auto-level selection at the saver's height (no-op without a cap or levels). */
+/** Cap hls.js auto-level selection at the saver's height; with no saver cap,
+ *  explicitly uncap (plug-in after a low-battery cap must relax the live stream). */
 function applySaverCap(instance) {
   const cap = baseSaver().capHeight;
-  if (!instance || !cap || !Array.isArray(instance.levels) || !instance.levels.length) return;
+  if (!instance) return;
+  if (!cap) {
+    try { instance.autoLevelCapping = -1; } catch { /* stream controller not ready */ }
+    try {
+      if (!instance.capLevelToPlayerSize) instance.capLevelToPlayerSize = true;
+    } catch { /* instance without the toggle (older hls.js) */ }
+    return;
+  }
+  if (!Array.isArray(instance.levels) || !instance.levels.length) return;
   const level = saverCapLevel(instance.levels, cap);
   if (level < 0) return;
   // hls.js's capLevelToPlayerSize controller re-computes autoLevelCapping on
@@ -164,6 +175,37 @@ function applySaverCap(instance) {
   } catch {
     /* stream controller not ready */
   }
+}
+
+/** Height->bitrate fallback table for the dash.js saver cap before manifest
+ *  bitrate info is available; refined from getBitrateInfoListFor afterwards. */
+function dashHeightBitrateCap(cap) {
+  const table = [[2160, 20000000], [1440, 12000000], [1080, 6000000], [720, 3000000], [480, 1500000], [360, 800000], [270, 400000]];
+  for (const [h, b] of table) if (cap >= h) return b;
+  return 400000;
+}
+
+/** Cap dash.js ABR at the saver height (0 = uncapped in dash.js settings).
+ *  DASH previously ignored the saver resolution cap entirely. */
+function applyDashSaverCap(instance) {
+  if (!instance || typeof instance.updateSettings !== 'function') return;
+  const cap = baseSaver().capHeight;
+  let bitrate = 0;
+  if (cap) {
+    bitrate = dashHeightBitrateCap(cap);
+    try {
+      const infos = typeof instance.getBitrateInfoListFor === 'function' ? instance.getBitrateInfoListFor('video') : null;
+      if (Array.isArray(infos) && infos.length) {
+        const heights = infos.map((i) => ({ h: Number(i.height) || 0, b: Number(i.bitrate) || 0 })).filter((i) => i.b > 0);
+        const under = heights.filter((i) => i.h > 0 && i.h <= cap);
+        if (under.length) bitrate = Math.max(...under.map((i) => i.b));
+        else if (heights.length) bitrate = Math.min(...heights.map((i) => i.b));
+      }
+    } catch { /* fall back to the height table */ }
+  }
+  try {
+    instance.updateSettings({ streaming: { abr: { maxBitrate: { video: bitrate } } } });
+  } catch { /* settings not ready */ }
 }
 
 /* --------------------- lazy hls.js / dash.js (on-demand download) --------------------- */
@@ -841,6 +883,16 @@ export function createPlayer({
   let stallCheckTimer = null;
   let stallLastProgressAt = 0;
   let stallLastTime = 0;
+  // Network activity (manifest/fragment events) tracked separately from
+  // playhead progress: loading stalls fail only when BOTH are stale, playing
+  // stalls on playhead stagnation alone.
+  let stallLastNetworkAt = 0;
+  // HLS/DASH recovery-budget refill gate: budgets refill only after sustained
+  // progress (>=5s playhead or >=30s since last refill), capped per load, so
+  // a fragment-then-fatal loop cannot refill forever and block failover.
+  let recoverRefillAt = 0;
+  let recoverRefillPos = 0;
+  let recoveriesThisLoad = 0;
   let autoplayTried = false;
   let resumePoint = Number(startAt) || 0;
   let loadResume = resumePoint;
@@ -849,7 +901,6 @@ export function createPlayer({
   let lastSentAt = 0;
   let lastUiSecond = -1;
   let lastUiDuration = -1;
-  let sentFinal = false;
   let idleTimer = null;
   let resumeTimer = null;
   let countdownTimer = null;
@@ -867,11 +918,11 @@ export function createPlayer({
   let lastFinalAt = 0;
   let lastFinalPos = -1;
   let lastPointerControlsAt = 0;
-  let bannerDismissedFor = -1; // source id whose WAF banner was explicitly dismissed
-  const suppressedProbes = new Set(); // source ids whose probe hint should not pop again during this load
+  let bannerDismissedFor = null; // source object whose WAF banner was explicitly dismissed
+  const suppressedProbes = new Set(); // source objects whose probe hint should not pop again during this load
   const failed = new Set();
-  const proxyFallback = new Set(); // source keys (id || resolvedFrom || url) already retried via full proxy
-  const manifestFallback = new Set(); // source keys already retried via manifest-only proxy
+  const proxyFallback = new Set(); // source objects already retried via full proxy (identity-keyed)
+  const manifestFallback = new Set(); // source objects already retried via manifest-only proxy (identity-keyed)
   let directConsent = readDirectConsent(); // '' (ask) | 'allow' | 'deny', remembered per tab
   let pendingConsent = null; // { source, index, auto, manual } while the direct-playback prompt is open
   let consentReturnFocus = null; // element to refocus when the prompt closes
@@ -1456,14 +1507,14 @@ export function createPlayer({
 
   function dismissWafBanner() {
     if (currentSource) {
-      bannerDismissedFor = currentSource.id;
-      suppressedProbes.add(currentSource.id);
+      bannerDismissedFor = currentSource;
+      suppressedProbes.add(currentSource);
     }
     hideWafBanner();
   }
 
   function dismissWafOverlay() {
-    if (currentSource) suppressedProbes.add(currentSource.id);
+    if (currentSource) suppressedProbes.add(currentSource);
     hideWafOverlay();
     hideWafBanner();
   }
@@ -1547,7 +1598,7 @@ export function createPlayer({
 
   function showWafBannerFor(probe) {
     if (!currentSource || !probe?.waf?.captcha || probe.frameBlocked) return;
-    if (bannerDismissedFor === currentSource.id || suppressedProbes.has(currentSource.id)) return;
+    if (bannerDismissedFor === currentSource || suppressedProbes.has(currentSource)) return;
     const label = probe.waf.label || 'verification check';
     wafBannerText.textContent = `${currentSource.providerName} may ask for a ${label}. Solve it in the frame — or open a new tab, finish it there, then reload.`;
     wafBanner.classList.remove('hidden');
@@ -1558,12 +1609,12 @@ export function createPlayer({
     hideWafBanner();
     hideWafOverlay();
     const probe = source?.embedProbe;
-    if (!probe || suppressedProbes.has(source.id)) return;
+    if (!probe || suppressedProbes.has(source)) return;
     if (probe.frameBlocked) {
       showWafOverlay(probe);
       return;
     }
-    if (bannerDismissedFor === source.id) return;
+    if (bannerDismissedFor === source) return;
     if (probe.waf?.captcha) showWafBannerFor(probe);
   }
 
@@ -1624,7 +1675,7 @@ export function createPlayer({
       failCurrent('unsafe source URL');
       return;
     }
-    suppressedProbes.add(currentSource.id);
+    suppressedProbes.add(currentSource);
     externalReturn = null;
     hideWafOverlay();
     hideWafBanner();
@@ -1647,14 +1698,29 @@ export function createPlayer({
   }
 
   function noteStallProgress() {
+    // Network activity only; playhead progress is tracked by the watchdog tick.
     if (destroyed) return;
-    stallLastProgressAt = Date.now();
-    stallLastTime = playbackTime();
+    stallLastNetworkAt = Date.now();
   }
 
   function resetStallClock() {
     stallLastProgressAt = Date.now();
+    stallLastNetworkAt = Date.now();
     stallLastTime = playbackTime();
+  }
+
+  /** True when recovery budgets may refill (sustained progress, under cap). */
+  function refillRecoveryBudgets() {
+    if (recoveriesThisLoad >= 12) return false;
+    const now = Date.now();
+    const t = playbackTime();
+    if (Math.abs(t - recoverRefillPos) >= 5 || now - recoverRefillAt >= 30000) {
+      recoverRefillAt = now;
+      recoverRefillPos = t;
+      recoveriesThisLoad += 1;
+      return true;
+    }
+    return false;
   }
 
   function stallWatchActive() {
@@ -1699,12 +1765,27 @@ export function createPlayer({
       return;
     }
     if (Date.now() - stallLastProgressAt >= STALL_FAIL_MS) {
+      // Loading: slow lazy-library/manifest/first-segment with recent network
+      // activity is not a stall yet — fail only when network is stale too.
+      // Playing: playhead stagnation alone fails (ABR buffering ahead of a
+      // frozen playhead must not mask the stall forever).
+      const isLoading = root.dataset.state === 'loading';
+      const networkStale = Date.now() - stallLastNetworkAt >= STALL_FAIL_MS;
+      if (isLoading && !networkStale) {
+        stallLastProgressAt = Date.now();
+        return;
+      }
       stallLastProgressAt = Date.now();
       failCurrent('stream stalled');
     }
   }
 
   function teardownMedia({ keepResume = true, blankEmbed = true } = {}) {
+    // Flush final progress before switching/failing over: the in-memory
+    // resumePoint alone loses up to a save interval if the tab closes while
+    // the next source is still buffering (duration resets to 0 then).
+    try { emitProgress(true); } catch { /* progress callback must not break teardown */ }
+    recoveriesThisLoad = 0;
     if (keepResume) captureResumePoint();
     mediaAttempt += 1;
     activeTransport = '';
@@ -1724,6 +1805,10 @@ export function createPlayer({
     externalReturn = null;
     msLastPositionAt = 0;
     setMediaSessionState('none');
+    // Clear stale lock-screen position/duration from the previous source.
+    try {
+      if (ms && typeof ms.setPositionState === 'function') ms.setPositionState();
+    } catch { /* ignore */ }
     hideWafOverlay();
     hideWafBanner();
     embedTools.classList.add('hidden');
@@ -1774,7 +1859,6 @@ export function createPlayer({
     dashNetworkErrors = 0;
     loadResume = resumePoint;
     loadSeekDone = false;
-    sentFinal = false;
     lastFinalAt = 0;
     lastFinalPos = -1;
     if (externalReturnTimer) {
@@ -1785,9 +1869,10 @@ export function createPlayer({
     syncStallWatchdog();
   }
 
+  // Identity-keyed: distinct sources sharing an id/URL must not leak
+  // transport-fallback state into each other.
   function fallbackKeyFor(source) {
-    if (!source || typeof source !== 'object') return '';
-    return String(source.id || source.resolvedFrom || source.url || '');
+    return source && typeof source === 'object' ? source : null;
   }
 
   function directHostLabel(source) {
@@ -1998,6 +2083,7 @@ export function createPlayer({
         proxyFallback.delete(nsKey);
         manifestFallback.delete(nsKey);
       }
+      suppressedProbes.delete(ns);
       toast(`${failedSource?.providerName || 'Source'} failed (${reason || 'unavailable'}) — trying ${ns.providerName}`, 'warn', 4200);
       loadSource(nextIndex, { auto: true });
       return;
@@ -2083,17 +2169,21 @@ export function createPlayer({
     const d = Number(video.duration);
     const target = loadResume;
     if (!Number.isFinite(d) || d <= 0) return; // wait for a real duration; don't latch (L27)
-    loadSeekDone = true;
-    if (target <= 5 || target >= d - 8) return;
+    if (target <= 5) { loadSeekDone = true; return; } // nothing to resume
+    // Provisional durations can make the target look out of range; re-evaluate
+    // on later durationchange instead of latching the seek away forever.
+    if (target >= d - 8) return;
     try {
       video.currentTime = target;
-      resumeText.textContent = `Resumed from ${fmtTime(target)}`;
-      resumeNotice.classList.remove('hidden');
-      clearTimeout(resumeTimer);
-      resumeTimer = setTimeout(() => resumeNotice.classList.add('hidden'), 7000);
     } catch {
-      /* seeking not possible yet — harmless */
+      return; // seeking not possible yet — retry on next metadata/duration event
     }
+    if (Math.abs(Number(video.currentTime) - target) >= 2) return; // seek didn't take
+    loadSeekDone = true;
+    resumeText.textContent = `Resumed from ${fmtTime(target)}`;
+    resumeNotice.classList.remove('hidden');
+    clearTimeout(resumeTimer);
+    resumeTimer = setTimeout(() => resumeNotice.classList.add('hidden'), 7000);
   }
 
   function startHlsLoad() {
@@ -2554,7 +2644,7 @@ export function createPlayer({
     btnSubs.title = `Subtitles: ${status}`;
     btnSubs.setAttribute('aria-label', `Subtitles: ${status}`);
     btnSubs.classList.toggle('is-active', Boolean(activeTrack));
-    if (openMenuName === 'subtitles') renderSubtitleMenu();
+    if (openMenuName === 'subtitles') withMenuFocusPreserved(subtitleMenu, renderSubtitleMenu);
   }
 
   function normalizeSourceQuality(value) {
@@ -2622,7 +2712,7 @@ export function createPlayer({
     btnQuality.setAttribute('aria-label', `Quality: ${status}`);
     const manualActive = hlsQualityAvailable() && !hls.autoLevelEnabled;
     btnQuality.classList.toggle('is-active', manualActive);
-    if (openMenuName === 'quality') renderQualityMenu();
+    if (openMenuName === 'quality') withMenuFocusPreserved(qualityMenu, renderQualityMenu);
   }
 
   function sourceQualityOptions() {
@@ -2719,6 +2809,20 @@ export function createPlayer({
       main,
       h('span', { class: 'pc-menu-check' }, active ? icon('check', 14) : null),
     );
+  }
+
+  // Live UI updates (LEVEL_SWITCHED etc.) rebuild an open menu; preserve the
+  // focused item index so keyboard focus/clicks aren't destroyed by the rebuild.
+  function withMenuFocusPreserved(menuEl, renderFn) {
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    const before = menuEl && active && menuEl.contains?.(active)
+      ? [...menuEl.querySelectorAll('button')].indexOf(active)
+      : -1;
+    renderFn();
+    if (before >= 0 && menuEl) {
+      const after = [...menuEl.querySelectorAll('button')];
+      (after[before] || after[0])?.focus?.();
+    }
   }
 
   function renderSubtitleMenu() {
@@ -2848,8 +2952,8 @@ export function createPlayer({
       embedTools.classList.remove('hidden');
       root.classList.add('is-embed');
       root.dataset.state = 'embed';
-      bannerDismissedFor = -1;
-      suppressedProbes.delete(currentSource.id);
+      bannerDismissedFor = null;
+      suppressedProbes.delete(currentSource);
       setLoading(true, 'Loading embed…');
       iframe.addEventListener(
         'load',
@@ -2888,7 +2992,9 @@ export function createPlayer({
         if (!Hls || !Hls.isSupported()) return false;
         if (!isSafeMediaUrl(playbackUrl)) { failCurrent('unsafe source URL'); return true; }
         const saver = baseSaver();
-        const instance = new Hls({
+        let instance;
+        try {
+          instance = new Hls({
           enableWorker: true,
           lowLatencyMode: false,
           // Only fetch the manifest up front; segments start when playback is
@@ -2901,8 +3007,13 @@ export function createPlayer({
           // A saver cap sets autoLevelCapping explicitly; leaving
           // capLevelToPlayerSize on would let resizes overwrite that cap.
           capLevelToPlayerSize: !saver.capHeight,
-          startLevel: -1,
-        });
+            startLevel: -1,
+          });
+        } catch {
+          // Corrupt/unsupported vendor global: return false so callers fall
+          // back to native HLS or fail over instead of sticking on loading.
+          return false;
+        }
         hls = instance;
         hlsStarted = false;
         instance.on(Hls.Events.MANIFEST_PARSED, () => {
@@ -2944,8 +3055,10 @@ export function createPlayer({
         });
         instance.on(Hls.Events.FRAG_LOADED, () => {
           if (hls !== instance || destroyed) return;
-          hlsNetworkErrors = 0;
-          hlsNetworkRetries = 0;
+          if (refillRecoveryBudgets()) {
+            hlsNetworkErrors = 0;
+            hlsNetworkRetries = 0;
+          }
           noteStallProgress();
         });
         instance.on(Hls.Events.ERROR, (_evt, data) => {
@@ -2979,8 +3092,14 @@ export function createPlayer({
           if (recoverHlsError(errorType)) return;
           failCurrent(data.details || 'HLS error');
         });
-        instance.attachMedia(video);
-        instance.loadSource(playbackUrl);
+        try {
+          instance.attachMedia(video);
+          instance.loadSource(playbackUrl);
+        } catch {
+          try { instance.destroy(); } catch { /* ignore */ }
+          if (hls === instance) hls = null;
+          return false;
+        }
         return true;
       };
       if (window.Hls && startHls(window.Hls)) {
@@ -3006,7 +3125,12 @@ export function createPlayer({
         if (!DashJs?.MediaPlayer?.create) return false;
         if (!isSafeMediaUrl(playbackUrl)) { failCurrent('unsafe source URL'); return true; }
         const saver = baseSaver();
-        const instance = DashJs.MediaPlayer().create();
+        let instance;
+        try {
+          instance = DashJs.MediaPlayer().create();
+        } catch {
+          return false;
+        }
         dash = instance;
         instance.updateSettings({
           streaming: {
@@ -3024,6 +3148,7 @@ export function createPlayer({
         instance.on(DashJs.MediaPlayer.events.STREAM_ACTIVATED, () => {
           if (dash !== instance || destroyed) return;
           noteStallProgress();
+          applyDashSaverCap(instance);
           setLoading(false);
           if (
             isPageHidden() &&
@@ -3038,7 +3163,7 @@ export function createPlayer({
         });
         instance.on(DashJs.MediaPlayer.events.FRAGMENT_LOADING_COMPLETED, () => {
           if (dash !== instance || destroyed) return;
-          dashNetworkErrors = 0;
+          if (refillRecoveryBudgets()) dashNetworkErrors = 0;
           noteStallProgress();
         });
         // dash.js 5.x emits { error: DashJSError { code, message, data } }.
@@ -3061,7 +3186,14 @@ export function createPlayer({
           dashNetworkErrors += 1;
           if (dashNetworkErrors >= 3) failCurrent(info.reason || 'DASH network errors');
         });
-        instance.initialize(video, playbackUrl, false);
+        try {
+          instance.initialize(video, playbackUrl, false);
+        } catch {
+          try { instance.destroy(); } catch { /* ignore */ }
+          if (dash === instance) dash = null;
+          return false;
+        }
+        applyDashSaverCap(instance);
         return true;
       };
       if (window.dashjs && startDash(window.dashjs)) {
@@ -3098,6 +3230,7 @@ export function createPlayer({
   }
 
   function retryAll({ gesture = false } = {}) {
+    if (destroyed) return;
     const target = currentIndex >= 0 && currentIndex < sources.length ? currentIndex : preferredStart;
     failed.clear();
     proxyFallback.clear();
@@ -3105,11 +3238,17 @@ export function createPlayer({
     lastSentAt = 0;
     failOverlay.classList.add('hidden');
     root.classList.remove('is-failed');
-    // Retry while consent is pending: dismiss the prompt (no stored choice)
-    // and load without re-prompting this attempt, so it can't loop.
-    const hadPending = Boolean(pendingConsent);
-    hideDirectConsent();
-    loadSource(target, { skipConsent: hadPending, gesture });
+    // Retry while consent is pending: never load with skipConsent and no
+    // stored choice (that silently picked full-proxy or an empty URL).
+    // Dismiss without storing and continue failover like Escape/Cancel.
+    if (pendingConsent) {
+      const pending = pendingConsent;
+      const resolved = resolvePendingConsent(pending, sources);
+      hideDirectConsent();
+      if (resolved) failoverFrom(resolved.index, resolved.source, 'direct playback declined');
+      return;
+    }
+    loadSource(target, { gesture });
   }
 
   function startOver() {
@@ -3203,7 +3342,7 @@ export function createPlayer({
     () => {
       noteStallProgress();
       userPaused = false;
-      if (hls) hlsMediaRetries = 0;
+      if (hls && refillRecoveryBudgets()) hlsMediaRetries = 0;
       setLoading(false);
       showBigPlay(false);
       root.dataset.state = 'playing';
@@ -3519,7 +3658,12 @@ export function createPlayer({
         // dialog buttons (native Space/Enter activation) and Escape work.
         if (e.key === 'Escape') {
           e.preventDefault();
-          hideDirectConsent(); // dismiss WITHOUT storing a choice; source stays unloaded
+          // Dismiss WITHOUT storing a choice, then continue failover like the
+          // proxy prompt's Cancel — never strand the player in a dead idle.
+          const pending = pendingConsent;
+          const resolved = resolvePendingConsent(pending, sources);
+          hideDirectConsent();
+          if (resolved) failoverFrom(resolved.index, resolved.source, 'direct playback declined');
         } else if (e.key === 'Tab') {
           // Simple trap: keep focus on the two dialog buttons.
           const first = consentDirectBtn;
@@ -3766,8 +3910,10 @@ export function createPlayer({
   }
   setupMediaSession();
   // One-shot ≤20% battery check: re-caps the live HLS instance if it fires.
-  refreshBatterySaver(() => {
-    if (hls && !destroyed) applySaverCap(hls);
+  const unsubscribeBattery = refreshBatterySaver(() => {
+    if (destroyed) return;
+    if (hls) applySaverCap(hls);
+    if (dash) applyDashSaverCap(dash);
   });
   updateVolumeUi();
   updatePlayButton();
@@ -3779,13 +3925,15 @@ export function createPlayer({
   preferredStart =
     Number.isInteger(startIndex) && startIndex >= 0 && startIndex < sources.length
       ? startIndex
-      : Math.max(0, sources.findIndex((s) => s.mode === 'direct'));
+      : Math.max(0, sources.findIndex((s) => s?.mode === 'direct'));
   try {
     loadSource(preferredStart);
   } catch (err) {
     // Abort listeners + timers so a partial init can't leak document handlers (L17).
+    try { unsubscribeBattery?.(); } catch { /* ignore */ }
     try { ac.abort(new Error('player init failed')); } catch { /* ignore */ }
     destroyed = true;
+    try { teardownMediaSession(); } catch { /* ignore */ }
     try { teardownMedia({ keepResume: false, blankEmbed: false }); } catch { /* ignore */ }
     throw err;
   }
@@ -3870,6 +4018,7 @@ export function createPlayer({
       if (!remove.size) return 0;
 
       const wasCurrent = currentIndex >= 0 && remove.has(currentIndex);
+      const removedSources = [...remove].map((i) => sources[i]);
       const firstRemoved = Math.min(...remove);
       const oldPreferred = preferredStart;
       const oldFailNext = failNextIndex;
@@ -3882,6 +4031,12 @@ export function createPlayer({
       }
       sources.length = 0;
       sources.push(...remaining);
+      for (const gone of removedSources) {
+        proxyFallback.delete(gone);
+        manifestFallback.delete(gone);
+        suppressedProbes.delete(gone);
+        if (bannerDismissedFor === gone) bannerDismissedFor = null;
+      }
 
       const remappedFailed = new Set();
       for (const i of failed) {
@@ -3961,13 +4116,15 @@ export function createPlayer({
       for (const s of sources) {
         if (s && Object.prototype.hasOwnProperty.call(probes, s.id)) s.embedProbe = probes[s.id];
       }
-      if (mode === 'embed' && currentSource && !suppressedProbes.has(currentSource.id)) {
+      if (mode === 'embed' && currentSource && !suppressedProbes.has(currentSource)) {
         applyProbeUi(currentSource);
       }
     },
     destroy() {
       if (destroyed) return;
-      emitProgress(true);
+      // A throwing progress callback must never skip cleanup below.
+      try { emitProgress(true); } catch { /* ignore */ }
+      try { unsubscribeBattery?.(); } catch { /* ignore */ }
       teardownMediaSession();
       destroyed = true;
       hideDirectConsent({ restoreFocus: false });

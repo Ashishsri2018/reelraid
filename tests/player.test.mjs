@@ -855,11 +855,11 @@ test('player HLS lifecycle loads only on play, stops on pause/ended/hidden and r
   );
   assert.match(
     src,
-    /video\.addEventListener\(\s*'playing',\s*\(\) => \{\s*noteStallProgress\(\);\s*userPaused = false;\s*if \(hls\) hlsMediaRetries = 0;/,
+    /video\.addEventListener\(\s*'playing',\s*\(\) => \{\s*noteStallProgress\(\);\s*userPaused = false;\s*if \(hls && refillRecoveryBudgets\(\)\) hlsMediaRetries = 0;/,
   );
   assert.match(
     src,
-    /instance\.on\(Hls\.Events\.FRAG_LOADED, \(\) => \{\s*if \(hls !== instance \|\| destroyed\) return;\s*hlsNetworkErrors = 0;\s*hlsNetworkRetries = 0;/,
+    /instance\.on\(Hls\.Events\.FRAG_LOADED, \(\) => \{\s*if \(hls !== instance \|\| destroyed\) return;\s*if \(refillRecoveryBudgets\(\)\) \{\s*hlsNetworkErrors = 0;\s*hlsNetworkRetries = 0;/,
   );
   assert.match(
     src,
@@ -977,7 +977,7 @@ test('selecting a source starts playback from the viewer gesture', () => {
   const kickCount = (src.match(/startGestureAutoplay\(\);/g) || []).length;
   assert.ok(kickCount >= 5, `expected gesture kicks across media paths, got ${kickCount}`);
   assert.match(src, /video\.src = playbackUrl;\s*startGestureAutoplay\(\);/);
-  assert.match(src, /instance\.attachMedia\(video\);[\s\S]{0,220}if \(window\.Hls && startHls\(window\.Hls\)\) \{[\s\S]{0,160}startGestureAutoplay\(\);/);
+  assert.match(src, /instance\.attachMedia\(video\);[\s\S]{0,420}if \(window\.Hls && startHls\(window\.Hls\)\) \{[\s\S]{0,200}startGestureAutoplay\(\);/);
   assert.match(src, /if \(!startDash\(DashJs\)\) failCurrent\('DASH is not supported in this browser'\);\s*else startGestureAutoplay\(\);/);
 });
 
