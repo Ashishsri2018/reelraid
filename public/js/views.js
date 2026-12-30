@@ -1,10 +1,10 @@
-import { api, sendProgressBeacon } from './api.js?v=20261230-6';
+import { api, sendProgressBeacon } from './api.js?v=20261230-7';
 // player.js (92 KB) is loaded lazily by the watch view only — see ensurePlayer.
 // Download helpers live in ui.js so syncUnderbar does not need the player module.
 let playerModulePromise = null;
 function loadPlayerModule() {
   if (!playerModulePromise) {
-    playerModulePromise = import('./player.js?v=20261230-6').catch((err) => {
+    playerModulePromise = import('./player.js?v=20261230-7').catch((err) => {
       playerModulePromise = null;
       throw err;
     });
@@ -19,7 +19,7 @@ import {
   toggleFavoriteProvider,
   languageLabel,
   subtitleLanguageSummary,
-} from './prefs.js?v=20261230-6';
+} from './prefs.js?v=20261230-7';
 import {
   h,
   icon,
@@ -42,7 +42,7 @@ import {
   resumeTarget,
   watchTargetFor,
   progressLabel,
-} from './ui.js?v=20261230-6';
+} from './ui.js?v=20261230-7';
 import {
   STREMIO_CATALOG_FETCH_CONCURRENCY,
   STREMIO_MAX_CATALOG_ITEMS,
@@ -58,8 +58,8 @@ import {
   planStremioStreams,
   selectStremioCatalogs,
   stremioProviderId,
-} from './stremio.js?v=20261230-6';
-import { createKeyedSwrCache, createSwrCache } from './swr-cache.js?v=20261230-6';
+} from './stremio.js?v=20261230-7';
+import { createKeyedSwrCache, createSwrCache } from './swr-cache.js?v=20261230-7';
 
 /* Home data is identical across returns to `/`; cache the last response so
  * navigating back from a title paints immediately instead of refetching
@@ -1077,37 +1077,39 @@ export function homeView(el, ctx) {
       const hasGenre = extras.some((e) => e.name === 'genre');
       const hasSearch = extras.some((e) => e.name === 'search');
       if (!hasGenre && !hasSearch) return null;
+      const choices = hasGenre ? catalogGenreChoices(row.catalog) : null;
+      const allUnsupported = Boolean(
+        choices?.optimisticAll &&
+          (st?.allUnsupported || stremioAllUnsupported.has(baseKey)),
+      );
+      const genreOptions = choices
+        ? choices.options.filter((opt) => !(allUnsupported && opt.value === choices.allValue))
+        : [];
+      // A genre extra with no real categories (just All) is not a filter; keep
+      // the row head clean instead of rendering a fake single/None menu.
+      const showGenre = hasGenre && genreOptions.length > 1;
+      if (!showGenre && !hasSearch) return null;
       const wrap = h('div', { class: 'row-stremio-controls' });
-      if (hasGenre) {
-        const choices = catalogGenreChoices(row.catalog);
-        const allUnsupported = Boolean(
-          choices.optimisticAll &&
-            (st?.allUnsupported || stremioAllUnsupported.has(baseKey)),
-        );
-        const options = choices.options.filter(
-          (opt) => !(allUnsupported && opt.value === choices.allValue),
-        );
-        if (options.length > 1) {
-          const currentGenre = typeof st?.genre === 'string' ? st.genre : choices.defaultValue;
-          const menu = createMenuSelect({
-            className: 'row-stremio-genre',
-            ariaLabel: `Genre for ${row.title}`,
-            options,
-            value: currentGenre,
-            onChange: (value) => {
-              const cur = ensureRowState(row);
-              cur.genre = value;
-              cur.search = '';
-              cur.items = null;
-              cur.hasMore = false;
-              cur.nextSkip = 0;
-              cur.paged = false;
-              stremioRowState.set(baseKey, cur);
-              renderStremioHomeRows();
-            },
-          });
-          wrap.appendChild(menu.root);
-        }
+      if (showGenre) {
+        const currentGenre = typeof st?.genre === 'string' ? st.genre : choices.defaultValue;
+        const menu = createMenuSelect({
+          className: 'row-stremio-genre',
+          ariaLabel: `Genre for ${row.title}`,
+          options: genreOptions,
+          value: currentGenre,
+          onChange: (value) => {
+            const cur = ensureRowState(row);
+            cur.genre = value;
+            cur.search = '';
+            cur.items = null;
+            cur.hasMore = false;
+            cur.nextSkip = 0;
+            cur.paged = false;
+            stremioRowState.set(baseKey, cur);
+            renderStremioHomeRows();
+          },
+        });
+        wrap.appendChild(menu.root);
       }
       if (hasSearch) {
         const input = h('input', {

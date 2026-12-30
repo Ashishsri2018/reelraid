@@ -7,7 +7,7 @@ import {
   STREMIO_TIMEOUT_DEFAULT,
   cleanStoredAddons,
   normalizeStremioTimeout,
-} from './stremio.js?v=20261230-6';
+} from './stremio.js?v=20261230-7';
 
 export const PREFS_KEY = 'rr_prefs_v1';
 

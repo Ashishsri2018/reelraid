@@ -388,10 +388,8 @@ test('normalizeManifest accepts anime catalogs and selectStremioCatalogs labels 
     'optional-genre anime rows render; required-search anime rows are skipped',
   );
   assert.equal(rows[0].catalog.requiresGenre, false);
-  assert.deepEqual(catalogGenreChoices(rows[0].catalog).options, [
-    { value: '', label: 'All' },
-    { value: 'None', label: 'None' },
-  ]);
+  assert.deepEqual(rows[0].catalog.genreOptions, [], 'placeholder None is not a genre');
+  assert.deepEqual(catalogGenreChoices(rows[0].catalog).options, [{ value: '', label: 'All' }]);
 
   const scoped = normalizeManifest(
     {
@@ -432,7 +430,7 @@ test('cleanStoredAddons preserves stored anime catalog types and repairs legacy 
   assert.equal(cleaned.length, 1);
   assert.deepEqual(cleaned[0].catalogs.map((c) => c.type), ['anime', 'anime.series']);
   assert.deepEqual(cleaned[0].catalogs[0].extras, [
-    { name: 'genre', options: ['None'], required: false },
+    { name: 'genre', options: [], required: false },
     { name: 'skip', required: false },
   ]);
   assert.equal(cleaned[0].catalogs[1].requiredExtra, true);
@@ -2356,6 +2354,10 @@ test('catalogGenreChoices puts All first, uses bare extras when optional and an 
   assert.equal(legacyOnly.defaultValue, 'All');
   assert.equal(legacyOnly.fallbackGenre, '');
   assert.equal(legacyOnly.optimisticAll, true);
+
+  const noneOnly = catalogGenreChoices({ requiresGenre: false, genreOptions: ['None'] });
+  assert.deepEqual(noneOnly.options, [{ value: '', label: 'All' }]);
+  assert.deepEqual(catalogGenreOptions({ genreOptions: ['None', 'Action'] }), ['Action']);
 });
 
 test('fetchCatalogPage sends extras, refuses bare genre-required fetches, and pages with skip', async () => {

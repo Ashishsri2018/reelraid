@@ -754,4 +754,23 @@ Running log of changes shipped each session.
 
 ### Decisions / open follow-ups
 
-- Genuinely ID-less MAL/Kitsu items still try addon `/meta` then fail with `400 unsupported_id`; title+year TMDB search fallback is not implemented. No push/deploy yet.
+- Genuinely ID-less MAL/Kitsu items still try addon `/meta` then fail with `400 unsupported_id`; title+year TMDB search fallback is not implemented. Pushed as `b2693f9`.
+
+## 2026-12-30 — Hide placeholder-only Stremio genre menus; save live smoke scripts
+
+### What changed
+
+- **Genre placeholder handling (`public/js/stremio.js`, `public/js/views.js`)** — `cleanCatalogGenreOptions` drops case-insensitive placeholder `None` options (shared by `normalizeCatalogExtras` and `catalogGenreOptions`), so AIO's MAL `genre: { options: ["None"] }` rows normalize to `genreOptions: []` and request their bare `/catalog/anime/...json` pages. `rowControls` now returns `null` (and omits the whole `.row-stremio-controls` wrapper) when no genre/search controls remain, and only renders a genre menu when filtered options leave more than All; MAL rows therefore show no All/None picker while real catalog rows keep their custom All-first menus.
+- **Smoke scripts saved (`scripts/smoke/`)** — portable Playwright loader (`playwright.mjs`, `PLAYWRIGHT_MODULE`/`CHROMIUM_PATH`/`SMOKE_SCREENSHOT_DIR`) plus `stremio-aio.mjs` (updated to assert MAL rows hide menus and only 6 filterable rows render custom menus) and `stremio-mal-click.mjs` (asserts FMA posts `imdbId`/`tmdbId` without `genericId` and avoids `unsupported_id`) with `scripts/smoke/README.md`; documented them in `README.md`.
+- **Tests/docs/release** — updated `tests/stremio.test.mjs` (placeholder None filtered, `genreOptions: []`, `catalogGenreOptions` mixed placeholder + real option) and `tests/views.test.mjs` (`showGenre`/no-controls guard); updated `AGENTS.md`, `README.md`, `architecture.md`, `known-issues.md`; bumped `?v=20261230-6` → `?v=20261230-7`.
+
+### Verification
+
+- `node --no-warnings --test tests/stremio.test.mjs tests/views.test.mjs` **61/61 pass**.
+- Live smoke `PLAYWRIGHT_MODULE=... node scripts/smoke/stremio-aio.mjs`: 8 rows render, six filterable rows use custom All-first menus, both MAL rows have no menu/controls and no fake genre request, expand/Load more/mobile/no-home-traffic and zero page errors pass.
+- Live smoke `PLAYWRIGHT_MODULE=... node scripts/smoke/stremio-mal-click.mjs`: FMA post is `{"type":"series","imdbId":"tt1355642","tmdbId":31911}`, response is `503 tmdb_unavailable` (TMDB disabled test server), no old mal: error.
+
+### Decisions / open follow-ups
+
+- Placeholder filtering is limited to `None`; catalogs declaring empty options or only `All` also hide the menu because fewer than two choices remain.
+- Smoke scripts are manual/live-network only and stay out of `npm test`. Not pushed (commit only, per request).

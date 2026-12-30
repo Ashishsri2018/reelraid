@@ -469,6 +469,17 @@ function catalogNeedsExtra(cat) {
 
 const CATALOG_EXTRA_MAX_OPTIONS = 60;
 const CATALOG_EXTRA_MAX_NAME_LEN = 40;
+// Some addons (notably AIO Metadata's MAL rows) declare genre with only a
+// placeholder "None" option. That is not a category filter; treat it as no
+// declared genres so the home row hides its genre menu instead of showing All/None.
+const CATALOG_GENRE_PLACEHOLDERS = new Set(['none']);
+
+function cleanCatalogGenreOptions(raw) {
+  return cleanStringList(raw, {
+    max: CATALOG_EXTRA_MAX_OPTIONS,
+    maxLen: 80,
+  }).filter((option) => !CATALOG_GENRE_PLACEHOLDERS.has(option.trim().toLowerCase()));
+}
 
 /**
  * Normalizes a catalog's declared `extra` specs into bounded, URL-ready shapes.
@@ -502,10 +513,7 @@ export function normalizeCatalogExtras(cat) {
     if (!name || seenNames.has(name)) continue;
     seenNames.add(name);
     if (name === 'genre') {
-      const options = cleanStringList(entry.options, {
-        max: CATALOG_EXTRA_MAX_OPTIONS,
-        maxLen: 80,
-      });
+      const options = cleanCatalogGenreOptions(entry.options);
       out.push({
         name,
         options,
@@ -1814,8 +1822,8 @@ export async function fetchAddonMeta(addon, type, id, { signal, fetchImpl, timeo
 
 /** Pickable genre options for a catalog (declared options only; never invented). */
 export function catalogGenreOptions(catalog) {
-  const options = Array.isArray(catalog?.genreOptions) ? catalog.genreOptions.filter(Boolean) : [];
-  return options.slice(0, CATALOG_EXTRA_MAX_OPTIONS);
+  if (!Array.isArray(catalog?.genreOptions)) return [];
+  return cleanCatalogGenreOptions(catalog.genreOptions);
 }
 
 export const CATALOG_ALL_GENRE = 'All';
