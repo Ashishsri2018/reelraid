@@ -148,10 +148,62 @@ test('source menus expose multiline structured option parts and rich styling', a
   assert.match(css, /\.menu-select-option\.is-rich/);
   assert.match(css, /\.menu-select-option-description\s*\{[^}]*white-space:\s*normal/);
   assert.match(css, /\.source-addon-select \.menu-select-menu[\s\S]{0,180}width:\s*min\(460px/);
+  assert.match(css, /\.source-select \.menu-select-menu,\s*\.source-addon-select \.menu-select-menu\s*\{[^}]*left:\s*auto;[^}]*right:\s*0;/);
   assert.match(views, /sourceOptionParts\(s/);
   const ui = fs.readFileSync(new URL('../public/js/ui.js', import.meta.url), 'utf8');
   assert.match(ui, /class: 'menu-select-option-description'/);
   assert.match(ui, /title: opt\.title \|\| opt\.label/);
+});
+
+test('duplicate subtitle tracks collapse into one counted badge and meta entry', async () => {
+  const { sourceOptionParts } = await import('../public/js/views.js');
+  const source = {
+    providerName: 'Unified Streams',
+    label: 'VegaMovies • 1080p',
+    quality: '1080p',
+    language: 'en',
+    subtitleLanguages: ['en', 'en', 'en', 'en', 'en', 'es'],
+    kind: 'mkv',
+    mode: 'direct',
+  };
+  const parts = sourceOptionParts(source);
+  assert.equal(parts.meta, 'MKV · English · Subs English(5), Spanish');
+
+  const watch = views.slice(views.indexOf('export function watchView'), views.indexOf('/* ----------------------------------- list'));
+  assert.match(watch, /const subs = subtitleLanguageSummary\(active\);/);
+  assert.match(watch, /if \(subs\) badges\.push\(h\('span', \{ class: 'badge badge-soft' \}, `Subs \$\{subs\}`\)\);/);
+  assert.doesNotMatch(watch, /for \(const sub of active\.subtitleLanguages/);
+
+  const settings = fs.readFileSync(new URL('../public/js/settings.js', import.meta.url), 'utf8');
+  assert.match(settings, /const subs = subtitleLanguageSummary\(p\);/);
+  assert.match(settings, /if \(subs\) parts\.push\(`subs: \$\{subs\}`\);/);
+});
+
+test('watch underbar actions collapse behind an accessible toggle by default', () => {
+  const watch = views.slice(views.indexOf('export function watchView'), views.indexOf('/* ----------------------------------- list'));
+  assert.match(watch, /let underbarOpen = false;/);
+  assert.match(
+    watch,
+    /const underbarBody = h\(\s*'div',\s*\{ class: 'watch-underbar-body hidden', id: 'watch-underbar-actions' \},\s*downloadHost,\s*embedToolsHost,\s*reportBtn,\s*\);/,
+  );
+  assert.match(
+    watch,
+    /const underbarToggle = h\(\s*'button',\s*\{\s*class: 'watch-underbar-toggle',\s*type: 'button',\s*'aria-expanded': 'false',\s*'aria-controls': 'watch-underbar-actions',\s*onclick: \(\) => \{\s*underbarOpen = !underbarOpen;\s*syncUnderbar\(\);\s*\},\s*\},\s*h\('span', null, 'More actions'\),\s*icon\('chevronDown', 16, 'watch-underbar-chevron'\),\s*\);/,
+  );
+  assert.match(watch, /const underBar = h\('div', \{ class: 'watch-underbar hidden' \}, underbarToggle, underbarBody\);/);
+  assert.match(watch, /if \(!active\) underbarOpen = false;\s*const showBody = Boolean\(active && underbarOpen\);\s*underBar\.classList\.toggle\('hidden', !active\);\s*underBar\.classList\.toggle\('is-open', showBody\);\s*underbarToggle\.setAttribute\('aria-expanded', showBody \? 'true' : 'false'\);\s*underbarBody\.classList\.toggle\('hidden', !showBody\);/);
+
+  const css = fs.readFileSync(new URL('../public/css/app.css', import.meta.url), 'utf8');
+  assert.match(css, /\.watch-underbar\s*\{[^}]*flex-direction:\s*column/);
+  assert.match(css, /\.watch-underbar-toggle\s*\{/);
+  assert.match(css, /\.watch-underbar-body\s*\{[^}]*flex-wrap:\s*wrap/);
+  assert.match(css, /\.watch-underbar\.is-open \.watch-underbar-chevron\s*\{[^}]*rotate\(180deg\)/);
+});
+
+test('watch source picks and underbar state stay wired to the player', () => {
+  const watch = views.slice(views.indexOf('export function watchView'), views.indexOf('/* ----------------------------------- list'));
+  assert.match(watch, /if \(player\) player\.selectSource\(idx, \{ gesture: true \}\);/);
+  assert.match(watch, /else ensurePlayer\(\);/);
 });
 
 test('watch episode strip renders thumbnail cards and progress writes refresh Continue Watching', () => {

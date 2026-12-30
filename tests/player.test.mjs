@@ -923,7 +923,6 @@ test('player visibility, error, replay, countdown and consent guards stay in pla
   assert.match(hideBlock, /if \(root\.dataset\.state === 'consent'\) root\.dataset\.state = 'idle';/);
   assert.match(hideBlock, /video\.classList\.remove\('hidden'\)/);
   assert.match(src, /consentReturnFocus =[\s\S]{0,200}!inOverlay/);
-  assert.match(src, /hideDirectConsent\(\);\s*if \(!resolved\) return;\s*loadSource\(resolved\.index/);
 
   const toggleStart = src.indexOf('function togglePlay()');
   const toggleEnd = src.indexOf('function seekTo(', toggleStart);
@@ -931,6 +930,136 @@ test('player visibility, error, replay, countdown and consent guards stay in pla
   const toggleBlock = src.slice(toggleStart, toggleEnd);
   assert.match(toggleBlock, /state === 'idle' \|\| state === 'consent'/);
   assert.match(toggleBlock, /!hls && !dash && !video\.getAttribute\('src'\)/);
+});
+
+test('selecting a source starts playback from the viewer gesture', () => {
+  const src = fs.readFileSync(new URL('../public/js/player.js', import.meta.url), 'utf8');
+  assert.match(src, /let gestureAutoplay = false;/);
+  const start = src.indexOf('function startGestureAutoplay()');
+  assert.ok(start >= 0, 'startGestureAutoplay exists');
+  const block = src.slice(start, src.indexOf('/* --------------------------- subtitles', start));
+  assert.match(block, /if \(!gestureAutoplay \|\| destroyed\) return;/);
+  assert.match(block, /if \(!video\.getAttribute\('src'\)\) return;/);
+  assert.match(block, /gestureAutoplay = false;\s*autoplayTried = true;\s*attemptPlayback\(\);/);
+
+  // tryAutoplay consumes the gesture and bypasses the data-saver big-play gate.
+  const tryStart = src.indexOf('function tryAutoplay()');
+  const tryEnd = src.indexOf('// Selecting/retrying a source is a viewer gesture', tryStart);
+  assert.ok(tryStart >= 0 && tryEnd > tryStart);
+  const tryBlock = src.slice(tryStart, tryEnd);
+  assert.match(tryBlock, /const gesture = gestureAutoplay;\s*gestureAutoplay = false;/);
+  assert.match(tryBlock, /if \(!gesture && baseSaver\(\)\.skipAutoplay\)/);
+  assert.match(tryBlock, /attemptPlayback\(\);/);
+
+  // loadSource resets per-load gesture state; teardown clears it.
+  const teardownStart = src.indexOf('function teardownMedia(');
+  const teardownEnd = src.indexOf('function fallbackKeyFor(', teardownStart);
+  assert.ok(teardownStart >= 0 && teardownEnd > teardownStart);
+  assert.match(src.slice(teardownStart, teardownEnd), /gestureAutoplay = false;/);
+  assert.match(src, /gestureAutoplay = Boolean\(gesture\);/);
+  assert.match(src, /function selectSource\(index, \{ gesture = false \} = \{\}\)/);
+  assert.match(src, /loadSource\(index, \{ manual: true, gesture \}\)/);
+
+  // Source picker clicks (main + per-addon menus) pass the gesture flag.
+  const views = fs.readFileSync(new URL('../public/js/views.js', import.meta.url), 'utf8');
+  assert.match(views, /if \(player\) player\.selectSource\(idx, \{ gesture: true \}\);/);
+
+  // Manual in-player source changes and retry buttons also carry the gesture.
+  assert.match(src, /if \(index >= 0 && index !== currentIndex\) selectSource\(index, \{ gesture: true \}\);/);
+  assert.match(src, /selectSource\(pick, \{ gesture: true \}\);/);
+  assert.match(src, /loadSource\(nextIndex, \{ auto: false, gesture: true \}\);/);
+  assert.match(src, /onclick: \(\) => tryNextFailed\(\{ gesture: true \}\) \}/);
+  assert.match(src, /onclick: \(\) => retryAll\(\{ gesture: true \}\) \}/);
+  assert.match(src, /function tryNextFailed\(\{ gesture = false \} = \{\}\)/);
+  assert.match(src, /function retryAll\(\{ gesture = false \} = \{\}\)/);
+
+  // Every immediate media path kicks playback once its src exists (DASH waits for STREAM_ACTIVATED).
+  const kickCount = (src.match(/startGestureAutoplay\(\);/g) || []).length;
+  assert.ok(kickCount >= 5, `expected gesture kicks across media paths, got ${kickCount}`);
+  assert.match(src, /video\.src = playbackUrl;\s*startGestureAutoplay\(\);/);
+  assert.match(src, /instance\.attachMedia\(video\);[\s\S]{0,220}if \(window\.Hls && startHls\(window\.Hls\)\) \{[\s\S]{0,160}startGestureAutoplay\(\);/);
+  assert.match(src, /if \(!startDash\(DashJs\)\) failCurrent\('DASH is not supported in this browser'\);\s*else startGestureAutoplay\(\);/);
+});
+
+test('full proxy fallback asks the viewer instead of retrying automatically', () => {
+  const src = fs.readFileSync(new URL('../public/js/player.js', import.meta.url), 'utf8');
+  // The old silent auto-consent timer is gone.
+  for (const removed of ['autoConsentTick', 'consentTimer']) {
+    assert.equal(src.includes(removed), false, `${removed} should stay removed`);
+  }
+  assert.doesNotMatch(src, /setTimeout\([\s\S]{0,80}15000[\s\S]{0,80}proxy/i);
+
+  // Dedicated prompt overlay with both actions wired.
+  assert.match(
+    src,
+    /const proxyPromptOverlay = h\(\s*'div',\s*\{ class: 'player-fail proxy-prompt hidden', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Full proxy fallback' \}/,
+  );
+  assert.match(src, /const proxyPromptUseBtn = h\([\s\S]{0,180}'Use full proxy',\s*\);/);
+  assert.match(src, /const proxyPromptCancelBtn = h\([\s\S]{0,180}'Cancel',\s*\);/);
+  assert.match(src, /onclick: \(\) => useFullProxy\(\)/);
+  assert.match(src, /onclick: \(\) => cancelProxyPrompt\(\)/);
+  assert.match(src, /proxyPromptOverlay,/);
+
+  // failCurrent stops at the prompt on the full-proxy fallback step: no silent
+  // proxyFallback mark, no reload, and no source failure until the viewer cancels.
+  const failStart = src.indexOf('function failCurrent(reason)');
+  const failEnd = src.indexOf('function tryNextFailed(', failStart);
+  assert.ok(failStart >= 0 && failEnd > failStart);
+  const failBlock = src.slice(failStart, failEnd);
+  assert.match(
+    failBlock,
+    /if \(nextTransport === 'proxy'\) \{[\s\S]{0,260}const index = currentIndex;\s*teardownMedia\(\{ keepResume: true \}\);\s*showProxyPrompt\(failedSource, index, \{ reason: detail, attemptedTransport \}\);\s*return;/,
+  );
+  assert.doesNotMatch(failBlock, /proxyFallback\.add/);
+  const proxyBranch = failBlock.slice(failBlock.indexOf("if (nextTransport === 'proxy')"));
+  assert.doesNotMatch(proxyBranch, /loadSource\(/);
+  assert.match(failBlock, /if \(nextTransport === 'manifest'\) \{[\s\S]{0,220}loadSource\(currentIndex, \{ auto: true, skipConsent: true \}\);/);
+
+  // Use full proxy marks only that source, keeps stored consent, and reloads with the gesture.
+  const useStart = src.indexOf('function useFullProxy()');
+  const useEnd = src.indexOf('function cancelProxyPrompt()', useStart);
+  assert.ok(useStart >= 0 && useEnd > useStart);
+  const useBlock = src.slice(useStart, useEnd);
+  assert.match(useBlock, /const resolved = resolvePendingConsent\(pending, sources\);/);
+  assert.match(useBlock, /if \(key\) proxyFallback\.add\(key\);/);
+  assert.match(useBlock, /loadSource\(resolved\.index, \{ auto: false, skipConsent: true, gesture: true \}\);/);
+  assert.doesNotMatch(useBlock, /writeDirectConsent/);
+
+  // Cancel closes the prompt and continues normal failover.
+  const cancelStart = src.indexOf('function cancelProxyPrompt()');
+  const cancelEnd = src.indexOf('function fallbackStateFor(', cancelStart);
+  assert.ok(cancelStart >= 0 && cancelEnd > cancelStart);
+  const cancelBlock = src.slice(cancelStart, cancelEnd);
+  assert.match(cancelBlock, /const resolved = resolvePendingConsent\(pending, sources\);/);
+  assert.match(cancelBlock, /failoverFrom\(resolved\.index, resolved\.source, pending\.reason\);/);
+  assert.match(src, /function failoverFrom\(index, failedSource, reason\) \{\s*failed\.add\(index\);\s*teardownMedia\(\{ keepResume: true \}\);/);
+
+  // Prompt lifecycle: focus restore, teardown/destroy cleanup, and inert playback controls.
+  const hideStart = src.indexOf('function hideProxyPrompt(');
+  const hideEnd = src.indexOf('function showProxyPrompt(', hideStart);
+  assert.ok(hideStart >= 0 && hideEnd > hideStart);
+  const hideBlock = src.slice(hideStart, hideEnd);
+  assert.match(hideBlock, /const wasOpen =/);
+  assert.match(hideBlock, /target\.isConnected !== false/);
+  assert.match(hideBlock, /restoreFocus &&\s*wasOpen &&/);
+  assert.match(hideBlock, /if \(root\.dataset\.state === 'proxy-prompt'\) root\.dataset\.state = 'idle';/);
+  assert.match(src, /proxyPromptReturnFocus =[\s\S]{0,200}!inOverlay/);
+  assert.match(src, /hideDirectConsent\(\);\s*hideProxyPrompt\(\);/);
+  assert.match(src, /hideProxyPrompt\(\{ restoreFocus: false \}\);\s*gestureAutoplay = false;/);
+  assert.match(src, /if \(pendingProxyPrompt\) \{[\s\S]{0,420}if \(e\.key === 'Escape'\) \{\s*e\.preventDefault\(\);\s*cancelProxyPrompt\(\);/);
+  assert.match(src, /const first = proxyPromptUseBtn;\s*const last = proxyPromptCancelBtn;/);
+  assert.match(src, /state === 'idle' \|\| state === 'consent' \|\| state === 'proxy-prompt'/);
+  assert.match(src, /pendingConsent \|\| pendingProxyPrompt/);
+  assert.match(src, /!pendingConsent &&\s*!pendingProxyPrompt &&\s*video\.paused/);
+  assert.match(src, /!autoplayTried &&\s*!pendingConsent &&\s*!pendingProxyPrompt &&\s*root\.dataset\.state === 'loading'/);
+
+  // Copy and non-gesture programmatic retries.
+  assert.match(src, /asks before using the full proxy/);
+  assert.match(src, /asks before retrying through the full proxy/);
+  assert.match(src, /'Direct link failed — using the full proxy…'/);
+  assert.match(src, /'Manifest-only proxy failed — using the full proxy…'/);
+  assert.match(src, /loadSource\(index, \{ auto: true, gesture \}\);/);
+  assert.match(src, /failNextIndex = firstNew;\s*tryNextFailed\(\);/);
 });
 
 test('embed reload guards its iframe URL sink before assigning src', () => {

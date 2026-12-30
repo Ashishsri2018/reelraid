@@ -377,6 +377,20 @@ export function closeMenuSelects({ restoreFocus = false } = {}) {
   }
 }
 
+/**
+ * Clamps a popover's horizontal viewport position within an edge margin.
+ * Returns the clamped viewport-space left and whether it moved.
+ */
+export function clampMenuLeft({ desiredLeft = 0, menuWidth = 0, viewportWidth = 0, margin = 10 } = {}) {
+  const viewport = Number(viewportWidth) || 0;
+  const wanted = Number(desiredLeft) || 0;
+  if (viewport <= 0) return { left: Math.max(0, wanted), clamped: false };
+  const minLeft = Math.max(0, Number(margin) || 0);
+  const maxLeft = Math.max(minLeft, viewport - minLeft - (Number(menuWidth) || 0));
+  const left = Math.min(Math.max(wanted, minLeft), maxLeft);
+  return { left, clamped: left !== wanted };
+}
+
 export function createMenuSelect({
   className = '',
   ariaLabel = '',
@@ -489,12 +503,30 @@ export function createMenuSelect({
 
   function positionMenu() {
     menu.classList.remove('is-up');
+    // Clear any previous viewport clamp so CSS placement is measured fresh.
+    menu.style.left = '';
+    menu.style.right = '';
     const rect = trigger.getBoundingClientRect();
+    const menuRect = menu.getBoundingClientRect();
     const menuHeight = menu.offsetHeight;
     const margin = 10;
     const spaceBelow = window.innerHeight - rect.bottom;
     if (spaceBelow < menuHeight + margin && rect.top > menuHeight + margin) {
       menu.classList.add('is-up');
+    }
+    // Wide source menus right-align to a narrow trigger and can extend past the
+    // left edge on mobile; clamp the rendered rect horizontally to the viewport.
+    const positioned = clampMenuLeft({
+      desiredLeft: menuRect.left,
+      menuWidth: menuRect.width,
+      viewportWidth: window.innerWidth,
+      margin,
+    });
+    if (positioned.clamped) {
+      const rootRect = root.getBoundingClientRect();
+      const containingLeft = rootRect.left + (root.clientLeft || 0);
+      menu.style.left = `${Math.round(positioned.left - containingLeft)}px`;
+      menu.style.right = 'auto';
     }
   }
 

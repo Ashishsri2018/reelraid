@@ -7,7 +7,7 @@ import {
   STREMIO_TIMEOUT_DEFAULT,
   cleanStoredAddons,
   normalizeStremioTimeout,
-} from './stremio.js?v=20261229-3';
+} from './stremio.js?v=20261230-1';
 
 export const PREFS_KEY = 'rr_prefs_v1';
 
@@ -272,6 +272,42 @@ export function languageLabel(code) {
   if (c === 'off') return 'Off';
   const found = LANGUAGE_OPTIONS.find((l) => l.code === c);
   return found ? found.label : c.toUpperCase();
+}
+
+/**
+ * Groups a source's subtitle language codes in first-seen order with counts, so
+ * repeated tracks (e.g. five English sidecars) collapse to one `English(5)` entry.
+ */
+export function subtitleLanguageGroups(source) {
+  const groups = [];
+  const byCode = new Map();
+  for (const code of sourceSubtitleLanguages(source)) {
+    const existing = byCode.get(code);
+    if (existing) {
+      existing.count += 1;
+      continue;
+    }
+    const group = { code, label: languageLabel(code), count: 1 };
+    byCode.set(code, group);
+    groups.push(group);
+  }
+  return groups;
+}
+
+/** Formats grouped subtitle languages as `English(5), Spanish` (no prefix). */
+export function formatSubtitleLanguageGroups(groups) {
+  return (Array.isArray(groups) ? groups : [])
+    .map((group) => {
+      const label = group?.label || languageLabel(group?.code);
+      const count = Number(group?.count) || 1;
+      return count > 1 ? `${label}(${count})` : label;
+    })
+    .join(', ');
+}
+
+/** Grouped subtitle language summary for a source (no `Subs` prefix). */
+export function subtitleLanguageSummary(source) {
+  return formatSubtitleLanguageGroups(subtitleLanguageGroups(source));
 }
 
 /** Short human notes about prefs that could not be satisfied by the available sources. */

@@ -635,3 +635,24 @@ Running log of changes shipped each session.
 - `npm test` **240/240 pass** (was 239; new reload static test).
 - `npm run build` wrote 13 files to `dist/public/` (inlined CSS 59.7 KB); built shell/JS carry `?v=20261229-3`.
 - Playwright smoke against the built server (`/tmp/opencode/check-reload.mjs`, mocked addon/proxy): initial A+B → reload pending (`is-pending`, `aria-busy="true"`, `.is-busy`) → B+C (A removed, B/C re-prepared) → empty (both imdb/tmdb prefix attempts empty; card `is-empty`/`No playable links`, player torn down, `No playable sources found` stage) → retry D (player rebuilt, `1 playable link`) → HTTP 500 reload (card `is-error`, previous D link/menu kept). Zero page errors.
+
+## 2026-12-30 — Watch page fixes: grouped subtitle badges, gesture autoplay, mobile menu clamp, collapsible underbar, full-proxy prompt
+
+### What changed
+
+- **Subtitle badges/meta (`public/js/prefs.js`, `views.js`, `settings.js`)** — `subtitleLanguageGroups` / `formatSubtitleLanguageGroups` / `subtitleLanguageSummary` group repeated subtitle codes in first-seen order with counts (`English(5)`, count only when > 1). Source-menu meta and the watch badge row show one grouped entry (`Subs English(5), Spanish`) instead of repeating `Subs English` per track; Settings provider meta uses the same summary.
+- **Gesture autoplay (`public/js/player.js`, `views.js`)** — manual source picks (`pickSourceById`, quality source switch, WAF next, consent/proxy confirmations) and **Try again**/**Try next source** pass `{ gesture: true }`. `loadSource` sets `gestureAutoplay`; `startGestureAutoplay()` starts playback once media `src` is attached (DASH waits for `STREAM_ACTIVATED` → `tryAutoplay()`), bypassing saver `skipAutoplay` while preserving hidden-tab guards. Auto-failover, restore and preference loads remain non-gesture. Fixes requiring a second Play click after picking a source.
+- **Mobile source menu clamp (`public/js/ui.js`)** — `clampMenuLeft` computes a viewport-safe left edge with margin; `positionMenu()` clears inline left/right, measures the rendered menu, and clamps overflow by setting root-relative inline `left` and `right: auto`. Wide right-aligned source/addon menus no longer overflow off the left edge on mobile.
+- **Collapsible watch underbar (`public/js/views.js`, `public/css/app.css`)** — `.watch-underbar` places download, embed tools and Report inside an initially hidden `.watch-underbar-body` behind an always-visible **More actions** toggle (`aria-expanded`, `aria-controls="watch-underbar-actions"`, rotating chevron). `syncUnderbar()` manages active/bar/body visibility, `is-open` and ARIA state, resetting collapsed when no source is active.
+- **Full-proxy prompt instead of automatic retry (`public/js/player.js`, `admin.js`)** — removed `consentTimer`/`autoConsentTick` and hidden-tab timer parking. Direct → manifest-only stays automatic for HLS/DASH; when the next transport step is `'proxy'`, `failCurrent()` keeps the resume point, tears down media and shows `.proxy-prompt` naming the provider/failed transport/reason with **Use full proxy** and **Cancel**, without marking the source failed or adding `proxyFallback`. **Use full proxy** resolves the pending source, adds only its `proxyFallback` mark and reloads it with the gesture without changing stored consent; **Cancel**/Escape continues normal failover via `failoverFrom()`. Added focus restore, Tab trap, Escape handling, hidden-tab/playback-key guards and teardown/destroy cleanup; admin/consent/loading copy updated.
+- **Release query + docs** — bumped `?v=20261229-3` to `?v=20261230-1` in `public/index.html` and all relative/dynamic imports in `public/js/*.js`; synced `AGENTS.md`, `README.md`, `architecture.md`, `known-issues.md` for all five behaviors and the new release query.
+
+### Verification
+
+- `npm test` **247/247 pass** (new coverage: subtitle grouping/counting, gesture autoplay invariants, full-proxy prompt/no-auto-proxy lifecycle, collapsible underbar, `clampMenuLeft`/menu positioning).
+- `npm run build` (via build-assets test) regenerated 13 files in `dist/public/`; built shell/JS carry `?v=20261230-1`.
+
+### Decisions / open follow-ups
+
+- Consent and full-proxy prompts intentionally wait for viewer input (no timeout) per requirement; only direct → manifest-only auto-advances.
+- No browser smoke test this session; no push/deploy.

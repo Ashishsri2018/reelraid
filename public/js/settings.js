@@ -1,15 +1,16 @@
-import { api } from './api.js?v=20261229-3';
-import { h, icon, toast, openModal } from './ui.js?v=20261229-3';
+import { api } from './api.js?v=20261230-1';
+import { h, icon, toast, openModal } from './ui.js?v=20261230-1';
 import {
   DEFAULT_PREFS,
   LANGUAGE_OPTIONS,
   RESOLUTION_OPTIONS,
   languageLabel,
+  subtitleLanguageSummary,
   loadPrefs,
   prefsPersisted,
   savePrefs,
   toggleFavoriteProvider,
-} from './prefs.js?v=20261229-3';
+} from './prefs.js?v=20261230-1';
 import {
   STREMIO_TIMEOUT_DEFAULT,
   STREMIO_TIMEOUT_MAX,
@@ -22,7 +23,7 @@ import {
   refreshStoredAddon,
   stremioConfigureUrl,
   stremioProviderId,
-} from './stremio.js?v=20261229-3';
+} from './stremio.js?v=20261230-1';
 
 function languageOptions(current, { includeOff = false, anyLabel }) {
   const options = [h('option', { value: 'any', selected: current === 'any' }, anyLabel)];
@@ -51,9 +52,8 @@ function resolutionOptions(current) {
 function providerMeta(p) {
   const parts = [p.kind === 'embed' ? 'Embed' : 'Direct'];
   if (p.language) parts.push(languageLabel(p.language));
-  if (Array.isArray(p.subtitleLanguages) && p.subtitleLanguages.length) {
-    parts.push(`subs: ${p.subtitleLanguages.map((c) => languageLabel(c)).join(', ')}`);
-  }
+  const subs = subtitleLanguageSummary(p);
+  if (subs) parts.push(`subs: ${subs}`);
   return parts.join(' · ');
 }
 

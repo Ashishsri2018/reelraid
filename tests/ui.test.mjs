@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { epCode, fmtDate, progressLabel, resumeTarget, watchTargetFor } from '../public/js/ui.js';
+import fs from 'node:fs';
+import { clampMenuLeft, epCode, fmtDate, progressLabel, resumeTarget, watchTargetFor } from '../public/js/ui.js';
 
 test('fmtDate treats YYYY-MM-DD as a local calendar date and rejects impossible dates', () => {
   const expected = new Date(2024, 0, 15).toLocaleDateString(undefined, {
@@ -14,6 +15,44 @@ test('fmtDate treats YYYY-MM-DD as a local calendar date and rejects impossible 
   assert.equal(fmtDate('not a date'), '');
   assert.equal(fmtDate(''), '');
   assert.ok(fmtDate('2024-01-15T10:20:30Z').includes('2024'));
+});
+
+test('clampMenuLeft keeps wide popovers inside the viewport with an edge margin', () => {
+  assert.deepEqual(clampMenuLeft({ desiredLeft: 50, menuWidth: 200, viewportWidth: 800 }), {
+    left: 50,
+    clamped: false,
+  });
+  // Off-screen left on mobile (wide right-aligned source menu beside a narrow trigger).
+  assert.deepEqual(clampMenuLeft({ desiredLeft: -140, menuWidth: 351, viewportWidth: 375, margin: 10 }), {
+    left: 10,
+    clamped: true,
+  });
+  // Off-screen right clamps against the right margin.
+  assert.deepEqual(clampMenuLeft({ desiredLeft: 500, menuWidth: 200, viewportWidth: 400, margin: 10 }), {
+    left: 190,
+    clamped: true,
+  });
+  // Menu wider than the available viewport still pins to the left margin.
+  assert.deepEqual(clampMenuLeft({ desiredLeft: 30, menuWidth: 600, viewportWidth: 375, margin: 12 }), {
+    left: 12,
+    clamped: true,
+  });
+  assert.deepEqual(clampMenuLeft(), { left: 0, clamped: false });
+  assert.deepEqual(clampMenuLeft({ desiredLeft: 50, menuWidth: 200, viewportWidth: 800, margin: -5 }), {
+    left: 50,
+    clamped: false,
+  });
+
+  const ui = fs.readFileSync(new URL('../public/js/ui.js', import.meta.url), 'utf8');
+  const start = ui.indexOf('function positionMenu()');
+  const end = ui.indexOf('function renderOptions()', start);
+  assert.ok(start >= 0 && end > start);
+  const block = ui.slice(start, end);
+  assert.match(block, /menu\.style\.left = '';\s*menu\.style\.right = '';/);
+  assert.match(block, /const menuRect = menu\.getBoundingClientRect\(\);/);
+  assert.match(block, /clampMenuLeft\(\{/);
+  assert.match(block, /menu\.style\.left = `\$\{Math\.round\(positioned\.left - containingLeft\)\}px`;/);
+  assert.match(block, /menu\.style\.right = 'auto';/);
 });
 
 test('season 0 specials are preserved in resume targets and labels', () => {

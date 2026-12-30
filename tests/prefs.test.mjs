@@ -11,6 +11,9 @@ import {
   savePrefs,
   scoreSource,
   sortSources,
+  subtitleLanguageGroups,
+  subtitleLanguageSummary,
+  formatSubtitleLanguageGroups,
   toggleFavoriteProvider,
   writePrefs,
 } from '../public/js/prefs.js';
@@ -266,6 +269,28 @@ test('language labels cover listed codes, any/off and unknown custom codes', () 
   assert.equal(languageLabel('xx'), 'XX');
   assert.equal(languageLabel(''), 'Any language');
   assert.ok(LANGUAGE_OPTIONS.some((l) => l.code === 'ja' && l.label === 'Japanese'));
+});
+
+test('subtitle language groups deduplicate tracks with counts in first-seen order', () => {
+  const source = { subtitleLanguages: ['en', 'es', 'en', 'EN', 'fr', 'es', 'en'] };
+  assert.deepEqual(subtitleLanguageGroups(source), [
+    { code: 'en', label: 'English', count: 4 },
+    { code: 'es', label: 'Spanish', count: 2 },
+    { code: 'fr', label: 'French', count: 1 },
+  ]);
+  assert.equal(subtitleLanguageSummary(source), 'English(4), Spanish(2), French');
+  assert.equal(formatSubtitleLanguageGroups(subtitleLanguageGroups(source)), 'English(4), Spanish(2), French');
+
+  // Single tracks stay unsuffixed; string-encoded subtitle lists are tolerated.
+  assert.equal(subtitleLanguageSummary({ subtitleLanguages: ['es'] }), 'Spanish');
+  assert.equal(subtitleLanguageSummary({ subtitleLanguages: 'en, en es' }), 'English(2), Spanish');
+  assert.equal(subtitleLanguageSummary({ subtitleLanguages: ['xx', 'xx'] }), 'XX(2)');
+  assert.equal(subtitleLanguageSummary({ subtitleLanguages: [] }), '');
+  assert.equal(subtitleLanguageSummary({}), '');
+  assert.equal(subtitleLanguageSummary(null), '');
+  assert.deepEqual(subtitleLanguageGroups(null), []);
+  assert.equal(formatSubtitleLanguageGroups([{ code: 'en', count: 1 }, { label: 'Custom', count: 3 }]), 'English, Custom(3)');
+  assert.equal(formatSubtitleLanguageGroups(null), '');
 });
 
 test('savePrefs persists a partial patch and announces the change on window', () => {

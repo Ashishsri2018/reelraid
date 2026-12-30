@@ -1,4 +1,4 @@
-import { api, getAdminToken, setAdminToken } from './api.js?v=20261229-3';
+import { api, getAdminToken, setAdminToken } from './api.js?v=20261230-1';
 import {
   h,
   icon,
@@ -11,7 +11,7 @@ import {
   epCode,
   timeAgo,
   titleHref,
-} from './ui.js?v=20261229-3';
+} from './ui.js?v=20261230-1';
 
 function fmtBytes(bytes) {
   const n = Number(bytes);
@@ -428,7 +428,7 @@ export function adminView(el, ctx) {
             { class: 'admin-list' },
             h('li', null, 'Every direct provider URL is fetched first — HTTP range check plus ffprobe codec allowlist (H.264, VP8, VP9, AV1 video; AAC, MP3, Opus, Vorbis, FLAC audio).'),
             h('li', null, 'Streams that fail the check are hidden from the site and listed under the player as skipped with a reason.'),
-            h('li', null, 'Every source carries a signed /api/proxy URL (HLS/DASH manifests rewritten, range passthrough for MP4). HLS/DASH sources also carry a manifest-only proxy URL that fetches just the manifest server-side while variants and segments load directly from the provider. Sources that need no upstream headers also offer a direct link: the player asks the viewer first (Play direct / Use full proxy), remembers the choice for the tab, and falls back from direct to manifest-only (HLS/DASH) and then the full proxy if playback fails.'),
+            h('li', null, 'Every source carries a signed /api/proxy URL (HLS/DASH manifests rewritten, range passthrough for MP4). HLS/DASH sources also carry a manifest-only proxy URL that fetches just the manifest server-side while variants and segments load directly from the provider. Sources that need no upstream headers also offer a direct link: the player asks the viewer first (Play direct / Use full proxy), remembers the choice for the tab, falls back from direct to manifest-only (HLS/DASH) automatically, and asks before using the full proxy if playback still fails.'),
           ),
         ),
       ),
@@ -660,7 +660,7 @@ export function adminView(el, ctx) {
     const kindSelect = h(
       'select',
       { class: 'select' },
-      h('option', { value: 'direct', selected: (existing?.kind || 'direct') === 'direct' }, 'Direct — MP4 / WebM / MKV / MOV / HLS / DASH verified (direct when header-free; manifest-only then full proxy fallback)'),
+      h('option', { value: 'direct', selected: (existing?.kind || 'direct') === 'direct' }, 'Direct — MP4 / WebM / MKV / MOV / HLS / DASH verified (direct when header-free; manifest-only fallback, full proxy on request)'),
       h('option', { value: 'embed', selected: existing?.kind === 'embed' }, 'Embed — third-party iframe'),
     );
     const movieInput = h('input', {

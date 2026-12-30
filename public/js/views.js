@@ -1,10 +1,10 @@
-import { api, sendProgressBeacon } from './api.js?v=20261229-3';
+import { api, sendProgressBeacon } from './api.js?v=20261230-1';
 // player.js (92 KB) is loaded lazily by the watch view only — see ensurePlayer.
 // Download helpers live in ui.js so syncUnderbar does not need the player module.
 let playerModulePromise = null;
 function loadPlayerModule() {
   if (!playerModulePromise) {
-    playerModulePromise = import('./player.js?v=20261229-3').catch((err) => {
+    playerModulePromise = import('./player.js?v=20261230-1').catch((err) => {
       playerModulePromise = null;
       throw err;
     });
@@ -18,7 +18,8 @@ import {
   savePrefs,
   toggleFavoriteProvider,
   languageLabel,
-} from './prefs.js?v=20261229-3';
+  subtitleLanguageSummary,
+} from './prefs.js?v=20261230-1';
 import {
   h,
   icon,
@@ -40,7 +41,7 @@ import {
   resumeTarget,
   watchTargetFor,
   progressLabel,
-} from './ui.js?v=20261229-3';
+} from './ui.js?v=20261230-1';
 import {
   STREMIO_CATALOG_FETCH_CONCURRENCY,
   activeStremioAddons,
@@ -55,8 +56,8 @@ import {
   planStremioStreams,
   selectStremioCatalogs,
   stremioProviderId,
-} from './stremio.js?v=20261229-3';
-import { createKeyedSwrCache, createSwrCache } from './swr-cache.js?v=20261229-3';
+} from './stremio.js?v=20261230-1';
+import { createKeyedSwrCache, createSwrCache } from './swr-cache.js?v=20261230-1';
 
 /* Home data is identical across returns to `/`; cache the last response so
  * navigating back from a title paints immediately instead of refetching
@@ -139,8 +140,8 @@ export function sourceOptionParts(s, favorite = false) {
   meta.push(sourceKindText(s));
   if (s?.quality && s.quality !== 'Auto' && !description.includes(s.quality)) meta.push(s.quality);
   if (s?.language) meta.push(languageLabel(s.language));
-  const subs = Array.isArray(s?.subtitleLanguages) ? s.subtitleLanguages : [];
-  if (subs.length) meta.push(`Subs ${subs.map((code) => languageLabel(code)).join(', ')}`);
+  const subs = subtitleLanguageSummary(s);
+  if (subs) meta.push(`Subs ${subs}`);
   const metaText = meta.join(' · ');
   const triggerLabel = sourceOptionText(s, favorite);
   return {
@@ -2114,7 +2115,30 @@ export function watchView(el, ctx, params = {}) {
       icon('alert', 14),
       h('span', null, 'Report'),
     );
-    const underBar = h('div', { class: 'watch-underbar hidden' }, downloadHost, embedToolsHost, reportBtn);
+    let underbarOpen = false;
+    const underbarBody = h(
+      'div',
+      { class: 'watch-underbar-body hidden', id: 'watch-underbar-actions' },
+      downloadHost,
+      embedToolsHost,
+      reportBtn,
+    );
+    const underbarToggle = h(
+      'button',
+      {
+        class: 'watch-underbar-toggle',
+        type: 'button',
+        'aria-expanded': 'false',
+        'aria-controls': 'watch-underbar-actions',
+        onclick: () => {
+          underbarOpen = !underbarOpen;
+          syncUnderbar();
+        },
+      },
+      h('span', null, 'More actions'),
+      icon('chevronDown', 16, 'watch-underbar-chevron'),
+    );
+    const underBar = h('div', { class: 'watch-underbar hidden' }, underbarToggle, underbarBody);
     const playerShell = h('div', { class: 'player-shell' }, playerMount, underBar);
     let activeSourceIndex = -1;
 
@@ -2470,7 +2494,12 @@ export function watchView(el, ctx, params = {}) {
       } else {
         downloadHost.replaceChildren();
       }
+      if (!active) underbarOpen = false;
+      const showBody = Boolean(active && underbarOpen);
       underBar.classList.toggle('hidden', !active);
+      underBar.classList.toggle('is-open', showBody);
+      underbarToggle.setAttribute('aria-expanded', showBody ? 'true' : 'false');
+      underbarBody.classList.toggle('hidden', !showBody);
     }
 
     function pickSourceById(sourceId) {
@@ -2478,7 +2507,7 @@ export function watchView(el, ctx, params = {}) {
       if (idx < 0) return;
       pendingRestore = null;
       activeSourceIndex = idx;
-      if (player) player.selectSource(idx);
+      if (player) player.selectSource(idx, { gesture: true });
       else ensurePlayer();
       paintSourceMeta();
     }
@@ -2522,9 +2551,8 @@ export function watchView(el, ctx, params = {}) {
         ];
         if (active.quality) badges.push(h('span', { class: 'badge' }, active.quality === 'Auto' ? 'Auto quality' : active.quality));
         if (active.language) badges.push(h('span', { class: 'badge' }, languageLabel(active.language)));
-        for (const sub of active.subtitleLanguages || []) {
-          badges.push(h('span', { class: 'badge badge-soft' }, `Subs ${languageLabel(sub)}`));
-        }
+        const subs = subtitleLanguageSummary(active);
+        if (subs) badges.push(h('span', { class: 'badge badge-soft' }, `Subs ${subs}`));
         const probe = active.mode === 'embed' ? active.embedProbe : null;
         if (probe?.frameBlocked) {
           badges.push(h('span', { class: 'badge badge-warn' }, probe.waf?.captcha ? 'Check blocks embedding' : 'Blocks embedding'));

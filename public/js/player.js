@@ -1,5 +1,5 @@
-import { h, icon, fmtTime, toast, isSafeMediaUrl, downloadFileTarget, downloadFileName } from './ui.js?v=20261229-3';
-import { loadPrefs, languageLabel } from './prefs.js?v=20261229-3';
+import { h, icon, fmtTime, toast, isSafeMediaUrl, downloadFileTarget, downloadFileName } from './ui.js?v=20261230-1';
+import { loadPrefs, languageLabel } from './prefs.js?v=20261230-1';
 
 // Re-exported so existing imports/tests keep working; definitions live in ui.js
 // so the watch view can use them without loading this module.
@@ -837,6 +837,7 @@ export function createPlayer({
   let dashNetworkErrors = 0;
   let pendingDashError = '';
   let pendingHlsError = null; // { type, details } fatal HLS error seen while hidden
+  let gestureAutoplay = false; // current load was started by a viewer gesture; bypass saver gate
   let stallCheckTimer = null;
   let stallLastProgressAt = 0;
   let stallLastTime = 0;
@@ -873,8 +874,9 @@ export function createPlayer({
   const manifestFallback = new Set(); // source keys already retried via manifest-only proxy
   let directConsent = readDirectConsent(); // '' (ask) | 'allow' | 'deny', remembered per tab
   let pendingConsent = null; // { source, index, auto, manual } while the direct-playback prompt is open
-  let consentTimer = null; // auto-failover prompts auto-choose full proxy after a timeout (never stall forever)
   let consentReturnFocus = null; // element to refocus when the prompt closes
+  let pendingProxyPrompt = null; // { source, index, reason, attemptedTransport } while the full-proxy prompt is open
+  let proxyPromptReturnFocus = null; // element to refocus when the full-proxy prompt closes
   let activeTransport = ''; // transport of the CURRENT load: 'direct' | 'manifest' | 'proxy' | ''
   let mediaAttempt = 0; // invalidates stale <video> error microtasks across same-source reloads
 
@@ -941,13 +943,13 @@ export function createPlayer({
   const failDetails = h('div', { class: 'fail-details' });
   const failNextBtn = h(
     'button',
-    { class: 'btn btn-primary hidden', type: 'button', onclick: () => tryNextFailed() },
+    { class: 'btn btn-primary hidden', type: 'button', onclick: () => tryNextFailed({ gesture: true }) },
     icon('arrowRight', 18),
     'Try next source',
   );
   const failRetryBtn = h(
     'button',
-    { class: 'btn btn-primary', type: 'button', onclick: () => retryAll() },
+    { class: 'btn btn-primary', type: 'button', onclick: () => retryAll({ gesture: true }) },
     icon('refresh', 18),
     'Try again',
   );
@@ -991,6 +993,35 @@ export function createPlayer({
       h('div', { class: 'end-actions' },
         consentDirectBtn,
         consentProxyBtn,
+      ),
+    ),
+  );
+
+  /* --------------------------- full proxy fallback prompt --------------------------- */
+
+  const proxyPromptTitle = h('h3', null, 'Use the full proxy?');
+  const proxyPromptText = h('p', { class: 'fail-text' }, '');
+  const proxyPromptUseBtn = h(
+    'button',
+    { class: 'btn btn-primary', type: 'button', onclick: () => useFullProxy() },
+    icon('shield', 18),
+    'Use full proxy',
+  );
+  const proxyPromptCancelBtn = h(
+    'button',
+    { class: 'btn btn-ghost', type: 'button', onclick: () => cancelProxyPrompt() },
+    'Cancel',
+  );
+  const proxyPromptOverlay = h(
+    'div',
+    { class: 'player-fail proxy-prompt hidden', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Full proxy fallback' },
+    h('div', { class: 'fail-card' },
+      h('div', { class: 'fail-mark direct-mark' }, icon('shield', 30)),
+      proxyPromptTitle,
+      proxyPromptText,
+      h('div', { class: 'end-actions' },
+        proxyPromptUseBtn,
+        proxyPromptCancelBtn,
       ),
     ),
   );
@@ -1131,6 +1162,7 @@ export function createPlayer({
     nextOverlay,
     replayOverlay,
     consentOverlay,
+    proxyPromptOverlay,
     controls,
   );
   mount.replaceChildren(root);
@@ -1457,7 +1489,7 @@ export function createPlayer({
     hideWafOverlay();
     hideWafBanner();
     externalReturn = null;
-    loadSource(nextIndex, { auto: false });
+    loadSource(nextIndex, { auto: false, gesture: true });
   }
 
   function showWafOverlay(probe) {
@@ -1676,7 +1708,9 @@ export function createPlayer({
     if (keepResume) captureResumePoint();
     mediaAttempt += 1;
     activeTransport = '';
+    gestureAutoplay = false;
     hideDirectConsent();
+    hideProxyPrompt();
     closeMenus({ quiet: true });
     clearTimeout(idleTimer);
     idleTimer = null;
@@ -1772,10 +1806,6 @@ export function createPlayer({
       root.dataset.state === 'consent' ||
       !consentOverlay.classList.contains('hidden');
     pendingConsent = null;
-    if (consentTimer) {
-      clearTimeout(consentTimer);
-      consentTimer = null;
-    }
     consentOverlay.classList.add('hidden');
     root.classList.remove('is-idle');
     if (root.dataset.state === 'consent') root.dataset.state = 'idle';
@@ -1797,22 +1827,8 @@ export function createPlayer({
     }
   }
 
-  function autoConsentTick() {
-    consentTimer = null;
-    if (!pendingConsent || destroyed) return;
-    if (isPageHidden()) return; // parked; re-armed by handleVisibilityChange on return
-    const resolved = resolvePendingConsent(pendingConsent, sources);
-    hideDirectConsent();
-    if (!resolved) return;
-    loadSource(resolved.index, { auto: true, skipConsent: true });
-  }
-
   function showDirectConsent(index, source, { auto = false, manual = false } = {}) {
     pendingConsent = { source, index, auto, manual };
-    if (consentTimer) {
-      clearTimeout(consentTimer);
-      consentTimer = null;
-    }
     mode = 'video';
     root.classList.remove('is-embed', 'is-failed', 'is-playing');
     root.classList.add('is-idle');
@@ -1825,8 +1841,8 @@ export function createPlayer({
     setMediaSessionState('none');
     const host = directHostLabel(source);
     const chain = manifestPlaybackUrl(source)
-      ? 'if direct playback is blocked, Reelraid retries with a manifest-only proxy (video segments still load straight from the provider) and then with the full proxy'
-      : 'if direct playback is blocked, Reelraid retries through the full proxy';
+      ? 'if direct playback is blocked, Reelraid retries automatically with a manifest-only proxy (video segments still load straight from the provider), then asks before using the full proxy'
+      : 'if direct playback is blocked, Reelraid asks before retrying through the full proxy';
     consentText.textContent = `${source.providerName || 'This source'} offers a direct link${host ? ` from ${host}` : ''}. Direct playback loads the stream straight from the provider — the provider URL becomes visible in your browser and the provider sees your IP — and saves Reelraid server bandwidth. Choose “Use full proxy” to route all media through the Reelraid server instead; ${chain}. This choice applies to all direct-capable sources in this tab and is remembered for this tab.`;
     consentOverlay.classList.remove('hidden');
     try {
@@ -1848,14 +1864,6 @@ export function createPlayer({
         /* focus unsupported */
       }
     }
-    // Auto-failover chains must never stall unattended at the prompt: after a
-    // grace period, continue through the proxy WITHOUT persisting a choice.
-    // In a hidden tab the timer must not fire unseen playback: park it and
-    // re-arm on visibility return (the countdown ticker uses the same pattern).
-    if (auto && !manual) {
-      consentTimer = setTimeout(autoConsentTick, 15000);
-      if (consentTimer && typeof consentTimer.unref === 'function') consentTimer.unref();
-    }
   }
 
   function chooseDirectConsent(choice) {
@@ -1867,7 +1875,96 @@ export function createPlayer({
     writeDirectConsent(directConsent);
     hideDirectConsent();
     if (!resolvedPending) return; // source removed while prompt open — consent stored, nothing to load
-    loadSource(resolvedPending.index, { auto: resolvedPending.auto, manual: resolvedPending.manual, skipConsent: true });
+    loadSource(resolvedPending.index, {
+      auto: resolvedPending.auto,
+      manual: resolvedPending.manual,
+      skipConsent: true,
+      gesture: true,
+    });
+  }
+
+  function hideProxyPrompt({ restoreFocus = true } = {}) {
+    const wasOpen =
+      Boolean(pendingProxyPrompt) ||
+      root.dataset.state === 'proxy-prompt' ||
+      !proxyPromptOverlay.classList.contains('hidden');
+    pendingProxyPrompt = null;
+    proxyPromptOverlay.classList.add('hidden');
+    root.classList.remove('is-idle');
+    if (root.dataset.state === 'proxy-prompt') root.dataset.state = 'idle';
+    const target = proxyPromptReturnFocus;
+    proxyPromptReturnFocus = null;
+    if (
+      restoreFocus &&
+      wasOpen &&
+      target &&
+      typeof target.focus === 'function' &&
+      target.isConnected !== false
+    ) {
+      try {
+        target.focus();
+      } catch {
+        /* element gone */
+      }
+    }
+  }
+
+  function showProxyPrompt(source, index, { reason = '', attemptedTransport = '' } = {}) {
+    pendingProxyPrompt = { source, index, reason, attemptedTransport };
+    mode = 'video';
+    root.classList.remove('is-embed', 'is-failed', 'is-playing');
+    root.classList.add('is-idle');
+    root.dataset.state = 'proxy-prompt';
+    iframe.classList.add('hidden');
+    setLoading(false);
+    showBigPlay(false);
+    hideEndOverlays();
+    setMediaSessionState('none');
+    const provider = source?.providerName || 'This source';
+    const attempted = attemptedTransport === 'manifest' ? 'manifest-only proxy' : 'direct link';
+    const detail = reason || 'unavailable';
+    proxyPromptTitle.textContent = `Use the full proxy for ${provider}?`;
+    proxyPromptText.textContent = `${provider}'s ${attempted} failed (${detail}). Reelraid can retry this source through its full proxy, which routes all video segments through the Reelraid server (using server bandwidth and hiding the provider URL from your browser).`;
+    proxyPromptOverlay.classList.remove('hidden');
+    try {
+      const active = document.activeElement;
+      const inOverlay = Boolean(
+        active &&
+          (active === proxyPromptOverlay ||
+            (typeof proxyPromptOverlay.contains === 'function' && proxyPromptOverlay.contains(active))),
+      );
+      proxyPromptReturnFocus =
+        active && active !== document.body && !inOverlay ? active : root;
+    } catch {
+      proxyPromptReturnFocus = null;
+    }
+    if (!isPageHidden()) {
+      try {
+        proxyPromptUseBtn.focus();
+      } catch {
+        /* focus unsupported */
+      }
+    }
+  }
+
+  function useFullProxy() {
+    if (destroyed || !pendingProxyPrompt) return;
+    const pending = pendingProxyPrompt;
+    const resolved = resolvePendingConsent(pending, sources);
+    hideProxyPrompt();
+    if (!resolved) return;
+    const key = fallbackKeyFor(resolved.source);
+    if (key) proxyFallback.add(key);
+    loadSource(resolved.index, { auto: false, skipConsent: true, gesture: true });
+  }
+
+  function cancelProxyPrompt() {
+    if (destroyed || !pendingProxyPrompt) return;
+    const pending = pendingProxyPrompt;
+    const resolved = resolvePendingConsent(pending, sources);
+    hideProxyPrompt();
+    if (!resolved) return;
+    failoverFrom(resolved.index, resolved.source, pending.reason);
   }
 
   function fallbackStateFor(source) {
@@ -1879,46 +1976,15 @@ export function createPlayer({
     };
   }
 
-  function failCurrent(reason) {
-    if (destroyed || currentIndex < 0) return;
-    const failedSource = currentSource;
-    // Codec rejections are transport-independent: retrying through the proxy
-    // cannot make this browser decode the track, so fail over immediately.
-    const codecReason = isCodecFailureReason(reason);
-    const attemptedTransport = activeTransport;
-    const fallbackState = fallbackStateFor(failedSource);
-    const nextTransport = codecReason
-      ? ''
-      : fallbackTransportAfter(failedSource, attemptedTransport, fallbackState);
-    if (nextTransport) {
-      const key = fallbackKeyFor(failedSource);
-      const provider = failedSource?.providerName || 'Source';
-      const detail = reason || 'unavailable';
-      // Clear the current transport before loadSource recomputes it so a
-      // duplicate failCurrent from the same attempt cannot re-fire.
-      activeTransport = '';
-      if (nextTransport === 'manifest') {
-        if (key) manifestFallback.add(key);
-        toast(`${provider} direct link failed (${detail}) — retrying via manifest-only proxy`, 'warn', 3600);
-        loadSource(currentIndex, { auto: true, skipConsent: true });
-        return;
-      }
-      if (nextTransport === 'proxy') {
-        if (key) proxyFallback.add(key);
-        const via = attemptedTransport === 'manifest' ? 'manifest-only proxy' : 'direct link';
-        toast(`${provider} ${via} failed (${detail}) — retrying through the full proxy`, 'warn', 3600);
-        loadSource(currentIndex, { auto: true, skipConsent: true });
-        return;
-      }
-    }
-    failed.add(currentIndex);
+  function failoverFrom(index, failedSource, reason) {
+    failed.add(index);
     teardownMedia({ keepResume: true });
 
     // Try every other untried source, starting after the current one.
     const n = sources.length;
     let nextIndex = -1;
     for (let step = 1; step < n; step++) {
-      const i = (currentIndex + step) % n;
+      const i = (index + step) % n;
       if (!failed.has(i)) {
         nextIndex = i;
         break;
@@ -1962,7 +2028,43 @@ export function createPlayer({
     if (nextIndex < 0 && typeof onAllFailed === 'function') onAllFailed([...failed]);
   }
 
-  function tryNextFailed() {
+  function failCurrent(reason) {
+    if (destroyed || currentIndex < 0) return;
+    const failedSource = currentSource;
+    // Codec rejections are transport-independent: retrying through the proxy
+    // cannot make this browser decode the track, so fail over immediately.
+    const codecReason = isCodecFailureReason(reason);
+    const attemptedTransport = activeTransport;
+    const fallbackState = fallbackStateFor(failedSource);
+    const nextTransport = codecReason
+      ? ''
+      : fallbackTransportAfter(failedSource, attemptedTransport, fallbackState);
+    if (nextTransport) {
+      const key = fallbackKeyFor(failedSource);
+      const provider = failedSource?.providerName || 'Source';
+      const detail = reason || 'unavailable';
+      // Clear the current transport before loadSource recomputes it so a
+      // duplicate failCurrent from the same attempt cannot re-fire.
+      activeTransport = '';
+      if (nextTransport === 'manifest') {
+        if (key) manifestFallback.add(key);
+        toast(`${provider} direct link failed (${detail}) — retrying via manifest-only proxy`, 'warn', 3600);
+        loadSource(currentIndex, { auto: true, skipConsent: true });
+        return;
+      }
+      if (nextTransport === 'proxy') {
+        // Never silently switch to the full proxy: stop and ask the viewer.
+        // Do not mark the source failed or advance failover until they cancel.
+        const index = currentIndex;
+        teardownMedia({ keepResume: true });
+        showProxyPrompt(failedSource, index, { reason: detail, attemptedTransport });
+        return;
+      }
+    }
+    failoverFrom(currentIndex, failedSource, reason);
+  }
+
+  function tryNextFailed({ gesture = false } = {}) {
     if (destroyed || failNextIndex < 0 || failNextIndex >= sources.length) return;
     const index = failNextIndex;
     failNextIndex = -1;
@@ -1973,7 +2075,7 @@ export function createPlayer({
     }
     failOverlay.classList.add('hidden');
     root.classList.remove('is-failed');
-    loadSource(index, { auto: true });
+    loadSource(index, { auto: true, gesture });
   }
 
   function applyResumeIfNeeded() {
@@ -2087,15 +2189,28 @@ export function createPlayer({
     ) {
       return;
     }
+    const gesture = gestureAutoplay;
+    gestureAutoplay = false;
     autoplayTried = true;
     // Data-saver / slow-connection viewers get the big-play button instead of
-    // an immediate stream download they may not have asked for yet.
-    if (baseSaver().skipAutoplay) {
+    // an immediate stream download they may not have asked for yet — unless
+    // they just picked a source themselves.
+    if (!gesture && baseSaver().skipAutoplay) {
       showBigPlay(true);
       updatePlayButton();
       syncStallWatchdog();
       return;
     }
+    attemptPlayback();
+  }
+
+  // Selecting/retrying a source is a viewer gesture: start playback right away
+  // instead of waiting for a second Play click or a computed canplay/autoplay tick.
+  function startGestureAutoplay() {
+    if (!gestureAutoplay || destroyed) return;
+    if (!video.getAttribute('src')) return;
+    gestureAutoplay = false;
+    autoplayTried = true;
     attemptPlayback();
   }
 
@@ -2548,7 +2663,7 @@ export function createPlayer({
         active: currentSource?.id === entry.source.id,
         onSelect: () => {
           const index = sources.indexOf(entry.source);
-          if (index >= 0 && index !== currentIndex) selectSource(index);
+          if (index >= 0 && index !== currentIndex) selectSource(index, { gesture: true });
         },
       });
     }
@@ -2571,7 +2686,7 @@ export function createPlayer({
       if (pick < 0 && current.language) pick = matches.find((i) => sources[i].language === current.language) ?? -1;
     }
     if (pick < 0) pick = matches[0];
-    selectSource(pick);
+    selectSource(pick, { gesture: true });
   }
 
   function selectHlsLevel(index) {
@@ -2694,10 +2809,11 @@ export function createPlayer({
     idleTimer = null;
   }
 
-  function loadSource(index, { auto = false, manual = false, skipConsent = false, preserveFallback = false } = {}) {
+  function loadSource(index, { auto = false, manual = false, skipConsent = false, preserveFallback = false, gesture = false } = {}) {
     if (destroyed || index < 0 || index >= sources.length) return;
     // Embed-to-embed switches navigate the iframe straight to the next URL (no intermediate about:blank).
     teardownMedia({ blankEmbed: sources[index]?.mode !== 'embed' });
+    gestureAutoplay = Boolean(gesture);
     currentIndex = index;
     currentSource = sources[index];
     failed.delete(index);
@@ -2718,11 +2834,13 @@ export function createPlayer({
 
     // Direct links are never fetched before the viewer explicitly approves them.
     if (!skipConsent && needsDirectConsent(currentSource, directConsent)) {
+      gestureAutoplay = false;
       showDirectConsent(index, currentSource, { auto, manual });
       return;
     }
 
     if (currentSource.mode === 'embed') {
+      gestureAutoplay = false;
       mode = 'embed';
       setMediaSessionState('none');
       video.classList.add('hidden');
@@ -2755,8 +2873,8 @@ export function createPlayer({
     let loadingText = auto ? `Trying ${currentSource.providerName}…` : 'Loading stream…';
     if (state.proxyFallback && transport === 'proxy') {
       loadingText = state.manifestFallback
-        ? 'Manifest-only proxy failed — retrying through the full proxy…'
-        : 'Direct link failed — retrying through the full proxy…';
+        ? 'Manifest-only proxy failed — using the full proxy…'
+        : 'Direct link failed — using the full proxy…';
     } else if (state.manifestFallback && transport === 'manifest') {
       loadingText = 'Direct link failed — retrying via manifest-only proxy…';
     }
@@ -2866,10 +2984,12 @@ export function createPlayer({
         return true;
       };
       if (window.Hls && startHls(window.Hls)) {
-        // hls.js already loaded this tab: nothing more to do.
+        // hls.js already loaded this tab: attachMedia set the video src synchronously.
+        startGestureAutoplay();
       } else if (nativeHls) {
         if (!isSafeMediaUrl(playbackUrl)) { failCurrent('unsafe source URL'); return; }
         video.src = playbackUrl;
+        startGestureAutoplay();
       } else {
         // Lazy path: hls.js (625 KB) downloads only when an HLS source needs it,
         // never on browse pages and never for MP4/native-HLS playback.
@@ -2878,6 +2998,7 @@ export function createPlayer({
         loadHlsLibrary().then((Hls) => {
           if (destroyed || mediaAttempt !== attemptAt || currentSource !== attemptSource) return;
           if (!startHls(Hls)) failCurrent('HLS is not supported in this browser');
+          else startGestureAutoplay();
         });
       }
     } else if (currentSource.kind === 'dash') {
@@ -2944,7 +3065,9 @@ export function createPlayer({
         return true;
       };
       if (window.dashjs && startDash(window.dashjs)) {
-        // dash.js already loaded this tab: nothing more to do.
+        // dash.js attaches MediaSource asynchronously; startGestureAutoplay()
+        // leaves the gesture pending for STREAM_ACTIVATED → tryAutoplay().
+        startGestureAutoplay();
       } else {
         // Lazy path: dash.js (~800 KB) downloads only when a DASH source needs
         // it, never on browse pages and never for HLS/progressive playback.
@@ -2953,15 +3076,17 @@ export function createPlayer({
         loadDashLibrary().then((DashJs) => {
           if (destroyed || mediaAttempt !== attemptAt || currentSource !== attemptSource) return;
           if (!startDash(DashJs)) failCurrent('DASH is not supported in this browser');
+          else startGestureAutoplay();
         });
       }
     } else {
       if (!isSafeMediaUrl(playbackUrl)) { failCurrent('unsafe source URL'); return; }
       video.src = playbackUrl;
+      startGestureAutoplay();
     }
   }
 
-  function selectSource(index) {
+  function selectSource(index, { gesture = false } = {}) {
     if (destroyed || index < 0 || index >= sources.length) return;
     failed.delete(index);
     const key = fallbackKeyFor(sources[index]);
@@ -2969,10 +3094,10 @@ export function createPlayer({
       proxyFallback.delete(key);
       manifestFallback.delete(key);
     }
-    loadSource(index, { manual: true });
+    loadSource(index, { manual: true, gesture });
   }
 
-  function retryAll() {
+  function retryAll({ gesture = false } = {}) {
     const target = currentIndex >= 0 && currentIndex < sources.length ? currentIndex : preferredStart;
     failed.clear();
     proxyFallback.clear();
@@ -2984,7 +3109,7 @@ export function createPlayer({
     // and load without re-prompting this attempt, so it can't loop.
     const hadPending = Boolean(pendingConsent);
     hideDirectConsent();
-    loadSource(target, { skipConsent: hadPending });
+    loadSource(target, { skipConsent: hadPending, gesture });
   }
 
   function startOver() {
@@ -3233,8 +3358,8 @@ export function createPlayer({
   function togglePlay() {
     if (mode !== 'video' || root.classList.contains('is-failed') || root.classList.contains('is-ended')) return;
     const state = root.dataset.state;
-    if (state === 'idle' || state === 'consent' || state === 'embed') return;
-    if (!currentSource || currentSource.mode === 'embed' || pendingConsent) return;
+    if (state === 'idle' || state === 'consent' || state === 'proxy-prompt' || state === 'embed') return;
+    if (!currentSource || currentSource.mode === 'embed' || pendingConsent || pendingProxyPrompt) return;
     // Nothing loaded yet (e.g. consent dismissed with Escape): ignore playback keys/clicks.
     if (!hls && !dash && !video.getAttribute('src')) return;
     if (video.paused) {
@@ -3410,6 +3535,26 @@ export function createPlayer({
         }
         return;
       }
+      if (pendingProxyPrompt) {
+        // Full-proxy fallback modal: Escape cancels and continues failover;
+        // playback keys stay inert behind the prompt.
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          cancelProxyPrompt();
+        } else if (e.key === 'Tab') {
+          const first = proxyPromptUseBtn;
+          const last = proxyPromptCancelBtn;
+          const activeEl = document.activeElement;
+          if (e.shiftKey && activeEl === first) {
+            e.preventDefault();
+            last.focus();
+          } else if (!e.shiftKey && activeEl === last) {
+            e.preventDefault();
+            first.focus();
+          }
+        }
+        return;
+      }
       const active = document.activeElement;
       if (active && active.tagName === 'BUTTON' && (e.key === ' ' || e.key === 'Enter')) return; // let focused buttons work natively
       if (mode === 'embed') {
@@ -3497,17 +3642,8 @@ export function createPlayer({
       }
       // The up-next countdown must not keep waking a hidden tab (L20).
       stopCountdown();
-      if (consentTimer) {
-        clearTimeout(consentTimer);
-        consentTimer = null;
-      }
       syncStallWatchdog();
       return;
-    }
-    // A parked auto-consent prompt gets a fresh grace period now that the tab is visible.
-    if (pendingConsent?.auto && !pendingConsent.manual && !consentTimer) {
-      consentTimer = setTimeout(autoConsentTick, 15000);
-      if (consentTimer && typeof consentTimer.unref === 'function') consentTimer.unref();
     }
     if (pendingHlsError) {
       const pending = pendingHlsError;
@@ -3545,6 +3681,7 @@ export function createPlayer({
       !root.classList.contains('is-failed') &&
       !root.classList.contains('is-ended') &&
       !pendingConsent &&
+      !pendingProxyPrompt &&
       video.paused;
     wasPlayingWhenHidden = false;
     hlsNetworkErrors = 0;
@@ -3559,6 +3696,7 @@ export function createPlayer({
       currentSource?.mode !== 'embed' &&
       !autoplayTried &&
       !pendingConsent &&
+      !pendingProxyPrompt &&
       root.dataset.state === 'loading' &&
       video.paused &&
       !video.ended &&
@@ -3833,6 +3971,8 @@ export function createPlayer({
       teardownMediaSession();
       destroyed = true;
       hideDirectConsent({ restoreFocus: false });
+      hideProxyPrompt({ restoreFocus: false });
+      gestureAutoplay = false;
       externalReturn = null;
       if (externalReturnTimer) {
         clearTimeout(externalReturnTimer);
