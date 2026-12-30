@@ -700,3 +700,23 @@ Running log of changes shipped each session.
 
 - Cinemeta browser smoke used the live network and seeded local titles matching the live catalog ids (not part of the offline test suite); committed tests remain offline/deterministic with a Cinemeta-like catalog fixture.
 - No push/deploy.
+
+## 2026-12-30 — Stremio home row custom genre menus, All default, expandable multiline rows
+
+### What changed
+
+- **Custom row menus + All default (`public/js/stremio.js`, `public/js/views.js`)** — exported `CATALOG_ALL_GENRE = 'All'` and `catalogGenreChoices(catalog)`: every genre row menu lists **All** first; optional genre extras use `''` (bare unfiltered request), while required extras use a declared `All` or optimistically `genre=All` with `fallbackGenre` = first declared genre. Required optimistic-All rows retry with fallback on an empty/failed non-aborted response, record the row in module-level `stremioAllUnsupported` for the SPA session, remove **All** from that row's menu, and default to fallback on later visits (empty cached optimistic-All pages are also skipped/retried). Replaced the row's native `<select>` with shared `createMenuSelect` (`.menu-select` styling), closing open menus before home repaints.
+- **Expandable multiline rows (`public/js/views.js`, `public/js/ui.js`, `public/css/app.css`)** — `rowSection` accepts `titleAction` and wraps the title in `.row-title-wrap`; each Stremio row adds a `>` `.row-expand-btn` (rotates to down when expanded, `aria-expanded`/label updated). Collapsed rows hide `.row-stremio-more`; clicking the arrow toggles `.row.is-expanded`, wrapping `.row-track` cards multiline and hiding horizontal arrows; **Load more** appears below the cards. Load more appends deduped cards directly to the existing `.row-track` (no `paintStremioOutput` rebuild), preserving DOM nodes, expansion and page/row scroll, updates cache/state, and syncs button visibility.
+- **Cache-hit state fix** — `buildStremioOutput` now hydrates row state (`items`/`hasMore`/`nextSkip`) from cached first pages so expand/Load more work on fresh cache hits; a `paged` flag stops stale first-page refreshes from truncating rows already loaded with **Load more**.
+- **Release query + docs/tests** — bumped `?v=20261230-3` to `?v=20261230-4` across `public/index.html` and `public/js/*.js`; updated `AGENTS.md`, `README.md`, `architecture.md`, `known-issues.md`; added `catalogGenreChoices` unit coverage in `tests/stremio.test.mjs` and home-row menu/expand/multiline/cache-hydration assertions in `tests/views.test.mjs`.
+
+### Verification
+
+- `npm test` **251/251 pass**; `git diff --check` clean.
+- Live Playwright AIO Metadata smoke (`/tmp/opencode/check-stremio-aio.mjs`, v4.3.2, live manifest): 6 movie/series rows render with no `/api/home`/`/api/list` traffic; every row uses `.menu-select` (no native select) defaulting to **All**; required `tvdb.trending` optimistically requests `/genre=All.json` and renders cards while optional `tmdb.top`/`tmdb.top_rated` request bare URLs; opening the menu shows All first/selected, picking Action filters with `/genre=Action.json`, picking All returns to the bare page; collapsed rows hide all 6 Load more buttons; expanding wraps 20 cards into 5 card lines, hides arrows, shows **Load more**, keeps page scroll; Load more appends 20 more cards (20→40) with the original first card DOM node preserved, row stays expanded/scroll steady, requests `skip=20`; collapsing restores horizontal track and hides Load more; 390px mobile checks fit with no overflow; zero page errors. Screenshots: `/tmp/opencode/stremio-aio-desktop.png`, `/tmp/opencode/stremio-aio-mobile.png`.
+- Live Playwright Cinemeta regression smoke (`/tmp/opencode/check-stremio-cinemeta.mjs`) passed; targeted fallback smoke (`/tmp/opencode/check-cinemeta-all-fallback.mjs`) confirmed required `New` rows try `genre=All` once, fall back to `genre=2026`, remove **All** from the menu and render cards, zero page errors.
+
+### Decisions / open follow-ups
+
+- Optional genre extras omit `genre` for All instead of sending synthetic `genre=All`; required extras prefer a declared `All` and otherwise probe optimistic `All` once per SPA session before removing it from the menu.
+- No push/deploy.

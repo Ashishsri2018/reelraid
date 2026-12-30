@@ -1783,6 +1783,41 @@ export function catalogGenreOptions(catalog) {
   return options.slice(0, CATALOG_EXTRA_MAX_OPTIONS);
 }
 
+export const CATALOG_ALL_GENRE = 'All';
+
+/**
+ * Builds the home-row genre menu model. Every catalog with a genre extra gets an
+ * `All` choice first. Optional extras use an omitted genre (`value: ''`) so the
+ * addon serves its unfiltered catalog without relying on a synthetic `genre=All`
+ * value (Cinemeta returns empty for that). Required extras default to a declared
+ * `All` option when present, otherwise optimistically `All` with `fallbackGenre`
+ * for callers to retry when the addon rejects or returns nothing for it.
+ */
+export function catalogGenreChoices(catalog) {
+  const declared = catalogGenreOptions(catalog);
+  const allIndex = declared.findIndex((genre) => genre.trim().toLowerCase() === 'all');
+  const declaredAll = allIndex >= 0 ? declared[allIndex] : '';
+  const genres = declared.filter((_, index) => index !== allIndex).slice(0, CATALOG_EXTRA_MAX_OPTIONS);
+  const requiresGenre = Boolean(catalog?.requiresGenre);
+  if (!requiresGenre) {
+    return {
+      options: [{ value: '', label: 'All' }, ...genres.map((genre) => ({ value: genre, label: genre }))],
+      defaultValue: '',
+      allValue: '',
+      fallbackGenre: '',
+      optimisticAll: false,
+    };
+  }
+  const allValue = declaredAll || CATALOG_ALL_GENRE;
+  return {
+    options: [{ value: allValue, label: 'All' }, ...genres.map((genre) => ({ value: genre, label: genre }))],
+    defaultValue: allValue,
+    allValue,
+    fallbackGenre: genres[0] || '',
+    optimisticAll: !declaredAll,
+  };
+}
+
 /**
  * Picks home-page catalog rows across active addons that actually declare the `catalog`
  * resource, skipping required-extra catalogs and bounding total rows. Catalog `types` come
@@ -1795,8 +1830,8 @@ export function selectStremioCatalogs(addons) {
     const catalogTypes = Array.isArray(addon.catalog?.types) ? addon.catalog.types : addon.types;
     for (const catalog of addon.catalogs) {
       // Skip catalogs that need extras Reelraid cannot supply (e.g. lastVideosIds).
-      // A genre-only requirement is NOT skipped here: home attaches the catalog's
-      // first declared genre (or the viewer's pick) so `year` rows still render.
+      // A genre-only requirement is NOT skipped here: home attaches All (falling
+      // back to the first declared genre) or the viewer's pick so rows still render.
       if (catalog.unsupportedRequired) continue;
       if (catalog.requiredExtra && !catalog.requiresGenre) continue;
       if (Array.isArray(catalogTypes) && !catalogTypes.includes(catalog.type)) continue;

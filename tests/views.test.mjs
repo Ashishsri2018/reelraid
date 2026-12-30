@@ -266,13 +266,48 @@ test('watch Stremio cards expose a per-addon reload control that refetches and r
   assert.match(css, /\.source-addon-reload\.is-busy svg\s*\{[^}]*animation:\s*spin/);
 });
 
-test('home Stremio rows expose genre/search controls and Load more pagination', () => {
+test('home Stremio rows reuse custom menus, expand to multiline and hide Load more until expanded', () => {
   assert.match(views, /row-stremio-controls/);
   assert.match(views, /row-stremio-search/);
   assert.match(views, /row-stremio-more/);
   assert.match(views, /loadMoreStremioRow/);
   assert.match(views, /fetchAddonMeta/);
   assert.match(views, /isGenericStremioId/);
+
+  const homeStart = views.indexOf('export function homeView');
+  const homeEnd = views.indexOf('/* ---------------------------------- browse', homeStart);
+  assert.ok(homeStart >= 0 && homeEnd > homeStart, 'homeView block exists');
+  const home = views.slice(homeStart, homeEnd);
+  assert.match(views, /catalogGenreChoices/);
+  assert.match(home, /createMenuSelect\(\{\s*className:\s*'row-stremio-genre'/);
+  assert.doesNotMatch(home, /h\(\s*'select',\s*\{\s*class:\s*'select row-stremio-genre'/);
+  assert.match(home, /choices\.options\.filter/);
+  assert.match(home, /stremioAllUnsupported/);
+  assert.match(home, /fetchRowCatalog/);
+  assert.match(home, /genre:\s*choices\.fallbackGenre/);
+  assert.match(home, /syncStremioRowExpanded/);
+  assert.match(home, /titleAction:\s*expandBtn/);
+  assert.match(home, /class:\s*'row-expand-btn icon-btn'/);
+  assert.match(home, /'aria-expanded':\s*'false'/);
+  assert.match(home, /class:\s*'btn btn-ghost btn-sm row-stremio-more hidden'/);
+  assert.match(home, /entry\.moreBtn\.classList\.toggle\('hidden',\s*!\(expanded && st\?\.hasMore\)\)/);
+  assert.match(home, /current\.track\.appendChild\(stremioHomeCard/);
+  assert.match(home, /if \(st && !st\.items && Array\.isArray\(res\.items\)\)/);
+  assert.match(home, /if \(st && !st\.paged\)/);
+  assert.match(home, /st\.paged = true/);
+
+  const ui = fs.readFileSync(new URL('../public/js/ui.js', import.meta.url), 'utf8');
+  assert.match(ui, /titleAction = null/);
+  assert.match(ui, /class: 'row-title-wrap'/);
+  assert.match(ui, /titleAction,/);
+
+  const css = fs.readFileSync(new URL('../public/css/app.css', import.meta.url), 'utf8');
+  assert.match(css, /\.row-title-wrap\s*\{/);
+  assert.match(css, /\.row-expand-btn\s*\{/);
+  assert.match(css, /\.row-expand-btn\[aria-expanded='true'\] svg\s*\{[^}]*transform:\s*rotate\(90deg\)/);
+  assert.match(css, /\.row-stremio-controls \.menu-select\s*\{/);
+  assert.match(css, /\.row\.is-expanded \.row-wrap \.row-arrow\s*\{[^}]*display:\s*none/);
+  assert.match(css, /\.row\.is-expanded \.row-track\s*\{[^}]*flex-wrap:\s*wrap[^}]*overflow-x:\s*visible/);
 });
 
 test('title detail shows cast names and caps long seasons to a scrollable first 10 episodes', () => {

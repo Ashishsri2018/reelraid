@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {
+  CATALOG_ALL_GENRE,
   STREMIO_CATALOG_BODY_LIMIT,
   STREMIO_CATALOG_FETCH_CONCURRENCY,
   STREMIO_ENRICH_BATCH_SIZE,
@@ -23,6 +24,7 @@ import {
   addonSupportsStream,
   anySignal,
   baseFromManifestUrl,
+  catalogGenreChoices,
   catalogGenreOptions,
   catalogMeta,
   catalogUrl,
@@ -2138,6 +2140,47 @@ test('catalog extras: genre/search/skip URL building and unsupported-required de
   assert.deepEqual(catalogGenreOptions(rows[0].catalog), ['Drama', 'Comedy']);
   assert.equal(rows[1].catalog.requiresGenre, true);
   assert.equal(rows[1].catalog.genreOptions[0], '2024');
+});
+
+test('catalogGenreChoices puts All first, uses bare extras when optional and an optimistic fallback when required', () => {
+  assert.equal(CATALOG_ALL_GENRE, 'All');
+
+  const optional = catalogGenreChoices({ requiresGenre: false, genreOptions: ['Action', 'Drama'] });
+  assert.deepEqual(optional.options, [
+    { value: '', label: 'All' },
+    { value: 'Action', label: 'Action' },
+    { value: 'Drama', label: 'Drama' },
+  ]);
+  assert.equal(optional.defaultValue, '');
+  assert.equal(optional.allValue, '');
+  assert.equal(optional.fallbackGenre, '');
+  assert.equal(optional.optimisticAll, false);
+
+  const optimistic = catalogGenreChoices({ requiresGenre: true, genreOptions: ['Action', 'Drama'] });
+  assert.deepEqual(optimistic.options, [
+    { value: 'All', label: 'All' },
+    { value: 'Action', label: 'Action' },
+    { value: 'Drama', label: 'Drama' },
+  ]);
+  assert.equal(optimistic.defaultValue, 'All');
+  assert.equal(optimistic.allValue, 'All');
+  assert.equal(optimistic.fallbackGenre, 'Action');
+  assert.equal(optimistic.optimisticAll, true);
+
+  const declaredAll = catalogGenreChoices({ requiresGenre: true, genreOptions: ['all', 'Comedy'] });
+  assert.deepEqual(declaredAll.options, [
+    { value: 'all', label: 'All' },
+    { value: 'Comedy', label: 'Comedy' },
+  ]);
+  assert.equal(declaredAll.defaultValue, 'all');
+  assert.equal(declaredAll.fallbackGenre, 'Comedy');
+  assert.equal(declaredAll.optimisticAll, false);
+
+  const legacyOnly = catalogGenreChoices({ requiresGenre: true, genreOptions: [] });
+  assert.deepEqual(legacyOnly.options, [{ value: 'All', label: 'All' }]);
+  assert.equal(legacyOnly.defaultValue, 'All');
+  assert.equal(legacyOnly.fallbackGenre, '');
+  assert.equal(legacyOnly.optimisticAll, true);
 });
 
 test('fetchCatalogPage sends extras, refuses bare genre-required fetches, and pages with skip', async () => {

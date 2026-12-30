@@ -739,7 +739,7 @@ export function cardEl(
   return h('div', { class: 'card-wrap' }, anchor, removeBtn);
 }
 
-export function rowSection(title, items, { seeAllHref = null, renderItem = null } = {}) {
+export function rowSection(title, items, { seeAllHref = null, renderItem = null, titleAction = null } = {}) {
   const track = h('div', { class: 'row-track' });
   for (const item of items) track.appendChild(renderItem ? renderItem(item) : cardEl(item));
 
@@ -778,7 +778,12 @@ export function rowSection(title, items, { seeAllHref = null, renderItem = null 
     h(
       'div',
       { class: 'row-head' },
-      h('h2', { class: 'row-title' }, title),
+      h(
+        'div',
+        { class: 'row-title-wrap' },
+        h('h2', { class: 'row-title' }, title),
+        titleAction,
+      ),
       seeAllHref ? h('a', { class: 'row-more', href: seeAllHref, 'data-link': '' }, 'See all', icon('chevronRight', 16)) : null,
     ),
     h('div', { class: 'row-wrap' }, prev, track, next),
