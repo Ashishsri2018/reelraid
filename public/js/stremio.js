@@ -535,13 +535,31 @@ export function normalizeCatalogExtras(cat) {
   return { extras: out, unsupportedRequired };
 }
 
+// Home catalogs must map to a local movie/series title. Stremio addons (notably
+// AIO Metadata's MAL rows) also declare `anime` catalog types whose items carry
+// their own movie/series meta type; `anime.movie`/`anime.series` cover search-style
+// catalogs while non-title types (person, collection, Trakt…) stay unsupported.
+const SUPPORTED_CATALOG_TYPES = new Set(['movie', 'series', 'anime', 'anime.movie', 'anime.series']);
+
+function catalogMediaType(type) {
+  return type === 'series' || type === 'anime.series' ? 'series' : 'movie';
+}
+
+function catalogTypeLabel(type) {
+  if (type === 'series') return 'Series';
+  if (type === 'anime') return 'Anime';
+  if (type === 'anime.series') return 'Anime Series';
+  if (type === 'anime.movie') return 'Anime Movies';
+  return 'Movies';
+}
+
 function normalizeCatalogs(raw, types) {
   const out = [];
   for (const cat of Array.isArray(raw) ? raw : []) {
     if (out.length >= STREMIO_MAX_CATALOGS_PER_ADDON) break;
     if (!cat || typeof cat !== 'object') continue;
     const type = cleanText(cat.type, 20).toLowerCase();
-    if (type !== 'movie' && type !== 'series') continue;
+    if (!SUPPORTED_CATALOG_TYPES.has(type)) continue;
     if (!types.includes(type)) continue;
     const id = cleanText(cat.id, 120);
     if (!id) continue;
@@ -652,9 +670,9 @@ export function cleanStoredAddons(value) {
     for (const cat of Array.isArray(item.catalogs) ? item.catalogs : []) {
       if (catalogs.length >= STREMIO_MAX_CATALOGS_PER_ADDON) break;
       if (!cat || typeof cat !== 'object') continue;
-      const type = cat.type === 'movie' || cat.type === 'series' ? cat.type : '';
+      const type = cleanText(cat.type, 20).toLowerCase();
       const cid = cleanText(cat.id, 120);
-      if (!type || !cid || !catalogTypes.includes(type)) continue;
+      if (!SUPPORTED_CATALOG_TYPES.has(type) || !cid || !catalogTypes.includes(type)) continue;
       // Repair extras from the stored row (or a raw manifest-shaped row) so rows
       // stored before extras were persisted regain genre/pagination support.
       const stored = normalizeCatalogExtras({
@@ -1638,11 +1656,28 @@ export async function enrichStremioSources(
 /** Normalizes one catalog meta into a card-ready item that can be resolved server-side. */
 export function catalogMeta(raw, fallbackType = 'movie') {
   if (!raw || typeof raw !== 'object') return null;
-  const type = raw.type === 'series' || raw.type === 'movie' ? raw.type : fallbackType === 'series' ? 'series' : 'movie';
+  const rawType = typeof raw.type === 'string' ? raw.type.trim().toLowerCase() : '';
+  const type =
+    rawType === 'series' || rawType === 'anime.series'
+      ? 'series'
+      : rawType === 'movie' || rawType === 'anime.movie'
+        ? 'movie'
+        : fallbackType === 'series' || fallbackType === 'anime.series'
+          ? 'series'
+          : 'movie';
   const id = cleanText(raw.id, 120);
   const name = cleanText(raw.name || raw.title, 140);
   if (!name) return null;
-  const imdbId = IMDB_ID_RE.test(id) ? id : IMDB_ID_RE.test(String(raw.imdb_id || '')) ? String(raw.imdb_id) : '';
+  let imdbId = IMDB_ID_RE.test(id) ? id : '';
+  if (!imdbId) {
+    for (const candidate of [raw.imdb_id, raw._imdbId]) {
+      const value = String(candidate || '').trim();
+      if (IMDB_ID_RE.test(value)) {
+        imdbId = value;
+        break;
+      }
+    }
+  }
   let tmdbId = null;
   const fromId = /^tmdb:(\d+)$/.exec(id);
   const safeTmdb = (v) => {
@@ -1652,7 +1687,7 @@ export function catalogMeta(raw, fallbackType = 'movie') {
   if (fromId) tmdbId = safeTmdb(fromId[1]);
   if (tmdbId === null) {
     // Try each known field; a malformed moviedb_id must not mask a valid tmdb_id (L33).
-    for (const candidate of [raw.moviedb_id, raw.tmdb_id]) {
+    for (const candidate of [raw.moviedb_id, raw.tmdb_id, raw._tmdbId]) {
       tmdbId = safeTmdb(candidate);
       if (tmdbId !== null) break;
       const m = /^tmdb:(\d+)$/.exec(String(candidate ?? ''));
@@ -1730,7 +1765,7 @@ export async function fetchCatalogPage(
       fetchImpl,
       retryDelaysMs,
     });
-    const { items, hasMore } = catalogItemsFromPayload(payload, catalog.type);
+    const { items, hasMore } = catalogItemsFromPayload(payload, catalogMediaType(catalog.type));
     return { ok: true, items, hasMore: hasMore || items.length >= STREMIO_MAX_CATALOG_ITEMS, nextSkip: skip + items.length };
   } catch (err) {
     return {
@@ -1836,11 +1871,10 @@ export function selectStremioCatalogs(addons) {
       if (catalog.requiredExtra && !catalog.requiresGenre) continue;
       if (Array.isArray(catalogTypes) && !catalogTypes.includes(catalog.type)) continue;
       if (rows.length >= STREMIO_MAX_CATALOG_ROWS) return rows;
-      const typeLabel = catalog.type === 'series' ? 'Series' : 'Movies';
       rows.push({
         addon,
         catalog,
-        title: `${addon.name} · ${catalog.name} · ${typeLabel}`,
+        title: `${addon.name} · ${catalog.name} · ${catalogTypeLabel(catalog.type)}`,
       });
     }
   }

@@ -334,6 +334,111 @@ test('normalizeManifest builds the stored addon shape and drops unsupported reso
   assert.throws(() => normalizeManifest({ name: 'No Id' }, 'https://addon.example/manifest.json'), (err) => err.code === 'bad_manifest');
 });
 
+test('normalizeManifest accepts anime catalogs and selectStremioCatalogs labels them while skipping required-extra rows', () => {
+  const manifest = normalizeManifest(
+    {
+      id: 'org.aio',
+      name: 'AIO',
+      types: ['movie', 'series', 'anime', 'anime.movie', 'anime.series', 'person'],
+      resources: ['catalog', 'stream'],
+      catalogs: [
+        {
+          type: 'anime',
+          id: 'mal.top_movies',
+          name: 'MAL Top Movies',
+          extra: [{ name: 'genre', options: ['None'] }, { name: 'skip' }],
+        },
+        {
+          type: 'anime',
+          id: 'mal.top_series',
+          name: 'MAL Top Series',
+          extra: [{ name: 'genre', options: ['None'] }, { name: 'skip' }],
+        },
+        {
+          type: 'anime.series',
+          id: 'search.anime_series',
+          name: 'Anime Series Search',
+          extra: [{ name: 'search', isRequired: true }],
+        },
+        {
+          type: 'anime.movie',
+          id: 'search.anime_movie',
+          name: 'Anime Movies Search',
+          extra: [{ name: 'search', isRequired: true }],
+        },
+        { type: 'person', id: 'people', name: 'People' },
+      ],
+    },
+    'https://aio.example/manifest.json',
+  );
+  assert.deepEqual(
+    manifest.catalogs.map((c) => [c.type, c.id]),
+    [
+      ['anime', 'mal.top_movies'],
+      ['anime', 'mal.top_series'],
+      ['anime.series', 'search.anime_series'],
+      ['anime.movie', 'search.anime_movie'],
+    ],
+    'anime types are kept; non-title person catalogs are dropped',
+  );
+  const rows = selectStremioCatalogs([{ ...manifest, enabled: true }]);
+  assert.deepEqual(
+    rows.map((r) => r.title),
+    ['AIO · MAL Top Movies · Anime', 'AIO · MAL Top Series · Anime'],
+    'optional-genre anime rows render; required-search anime rows are skipped',
+  );
+  assert.equal(rows[0].catalog.requiresGenre, false);
+  assert.deepEqual(catalogGenreChoices(rows[0].catalog).options, [
+    { value: '', label: 'All' },
+    { value: 'None', label: 'None' },
+  ]);
+
+  const scoped = normalizeManifest(
+    {
+      id: 'org.scoped-anime',
+      name: 'Scoped Anime',
+      types: ['anime'],
+      resources: [{ name: 'catalog', types: ['movie'] }],
+      catalogs: [{ type: 'anime', id: 'mal.top_movies', name: 'MAL Top Movies' }],
+    },
+    'https://scoped-anime.example/manifest.json',
+  );
+  assert.deepEqual(scoped.catalogs, [], 'catalog resource types still filter anime catalogs out');
+  assert.equal(selectStremioCatalogs([{ ...scoped, enabled: true }]).length, 0);
+});
+
+test('cleanStoredAddons preserves stored anime catalog types and repairs legacy rows', () => {
+  const cleaned = cleanStoredAddons([
+    {
+      url: 'https://aio.example/manifest.json',
+      id: 'org.aio',
+      name: 'AIO',
+      types: ['movie', 'series', 'anime', 'anime.movie', 'anime.series'],
+      resources: ['catalog'],
+      catalog: { types: ['movie', 'series', 'anime', 'anime.movie', 'anime.series'], idPrefixes: [] },
+      catalogs: [
+        {
+          type: 'anime',
+          id: 'mal.top_movies',
+          name: 'MAL Top Movies',
+          extra: [{ name: 'genre', options: ['None'] }, { name: 'skip' }],
+        },
+        { type: 'anime.series', id: 'search.anime_series', name: 'Anime Series Search', extraRequired: ['search'] },
+        { type: 'person', id: 'people', name: 'People' },
+      ],
+      enabled: true,
+    },
+  ]);
+  assert.equal(cleaned.length, 1);
+  assert.deepEqual(cleaned[0].catalogs.map((c) => c.type), ['anime', 'anime.series']);
+  assert.deepEqual(cleaned[0].catalogs[0].extras, [
+    { name: 'genre', options: ['None'], required: false },
+    { name: 'skip', required: false },
+  ]);
+  assert.equal(cleaned[0].catalogs[1].requiredExtra, true);
+  assert.equal(cleaned[0].enabled, true);
+});
+
 test('cleanStoredAddons repairs fields, deduplicates by URL and caps stored entries', () => {
   const clean = cleanStoredAddons([
     {
@@ -1995,6 +2100,76 @@ test('catalogMeta normalizes ids, years, posters and ratings for cards', () => {
   assert.equal(catalogMeta({ id: 'tt1234567' }, 'movie'), null);
   assert.equal(catalogMeta({ name: 'No Id' }, 'movie'), null);
   assert.equal(catalogMeta(null, 'movie'), null);
+
+  // Anime catalog items carry their media type plus AIO's private `_tmdbId`/`_imdbId` aliases.
+  const anime = catalogMeta(
+    {
+      id: 'mal:39486',
+      type: 'movie',
+      name: 'Gintama: The Very Final',
+      imdb_id: 'tt10766468',
+      _tmdbId: '732203',
+    },
+    'anime',
+  );
+  assert.equal(anime.type, 'movie');
+  assert.equal(anime.imdbId, 'tt10766468');
+  assert.equal(anime.tmdbId, 732203);
+  assert.equal(anime.genericId, undefined);
+  const privateIds = catalogMeta(
+    { id: 'mal:61952', type: 'movie', name: 'The Legend of Hei 2', _imdbId: 'tt1234567', _tmdbId: '55' },
+    'anime',
+  );
+  assert.equal(privateIds.imdbId, 'tt1234567');
+  assert.equal(privateIds.tmdbId, 55);
+  const animeSeries = catalogMeta({ id: 'mal:999', type: 'anime.series', name: 'Anime Show' }, 'anime');
+  assert.equal(animeSeries.type, 'series');
+  const animeFallback = catalogMeta({ id: 'kitsu:7', name: 'Kitsu Show' }, 'anime.series');
+  assert.equal(animeFallback.type, 'series');
+  assert.equal(animeFallback.genericId, 'kitsu:7');
+});
+
+test('fetchCatalogPage requests anime catalogs and keeps per-item movie/series types', async () => {
+  const addon = streamAddon();
+  const calls = [];
+  const res = await fetchCatalogPage(
+    addon,
+    { type: 'anime', id: 'mal.top_movies', name: 'MAL Top Movies' },
+    {
+      fetchImpl: async (url) => {
+        calls.push(url);
+        return jsonResponse({
+          metas: [
+            { id: 'mal:39486', type: 'movie', name: 'Gintama', imdb_id: 'tt10766468', _tmdbId: '732203' },
+            { id: 'mal:52991', type: 'series', name: 'Frieren' },
+          ],
+        });
+      },
+    },
+  );
+  assert.equal(calls[0], 'https://addon.example/catalog/anime/mal.top_movies.json');
+  assert.equal(res.ok, true);
+  assert.deepEqual(
+    res.items.map((i) => [i.id, i.type, i.imdbId, i.tmdbId]),
+    [
+      ['mal:39486', 'movie', 'tt10766468', 732203],
+      ['mal:52991', 'series', '', null],
+    ],
+  );
+
+  const fallbackCalls = [];
+  const fallback = await fetchCatalogPage(
+    addon,
+    { type: 'anime.series', id: 'top' },
+    {
+      fetchImpl: async (url) => {
+        fallbackCalls.push(url);
+        return jsonResponse({ metas: [{ id: 'mal:7', name: 'No Type' }] });
+      },
+    },
+  );
+  assert.equal(fallbackCalls[0], 'https://addon.example/catalog/anime.series/top.json');
+  assert.equal(fallback.items[0].type, 'series');
 });
 
 test('fetchCatalogPage fetches one page, converts up to 20 unique metas and reports failures', async () => {

@@ -1,10 +1,10 @@
-import { api, sendProgressBeacon } from './api.js?v=20261230-4';
+import { api, sendProgressBeacon } from './api.js?v=20261230-5';
 // player.js (92 KB) is loaded lazily by the watch view only — see ensurePlayer.
 // Download helpers live in ui.js so syncUnderbar does not need the player module.
 let playerModulePromise = null;
 function loadPlayerModule() {
   if (!playerModulePromise) {
-    playerModulePromise = import('./player.js?v=20261230-4').catch((err) => {
+    playerModulePromise = import('./player.js?v=20261230-5').catch((err) => {
       playerModulePromise = null;
       throw err;
     });
@@ -19,7 +19,7 @@ import {
   toggleFavoriteProvider,
   languageLabel,
   subtitleLanguageSummary,
-} from './prefs.js?v=20261230-4';
+} from './prefs.js?v=20261230-5';
 import {
   h,
   icon,
@@ -42,7 +42,7 @@ import {
   resumeTarget,
   watchTargetFor,
   progressLabel,
-} from './ui.js?v=20261230-4';
+} from './ui.js?v=20261230-5';
 import {
   STREMIO_CATALOG_FETCH_CONCURRENCY,
   STREMIO_MAX_CATALOG_ITEMS,
@@ -58,8 +58,8 @@ import {
   planStremioStreams,
   selectStremioCatalogs,
   stremioProviderId,
-} from './stremio.js?v=20261230-4';
-import { createKeyedSwrCache, createSwrCache } from './swr-cache.js?v=20261230-4';
+} from './stremio.js?v=20261230-5';
+import { createKeyedSwrCache, createSwrCache } from './swr-cache.js?v=20261230-5';
 
 /* Home data is identical across returns to `/`; cache the last response so
  * navigating back from a title paints immediately instead of refetching
@@ -701,34 +701,39 @@ export function homeView(el, ctx) {
 
   async function openStremioItem(item, node) {
     if (disposed || node.classList.contains('is-loading')) return;
-    const payload = { type: item.type, ...(item.genericId ? { genericId: item.genericId } : {}) };
+    const genericId = item.genericId || (isGenericStremioId(item.id) ? item.id : '');
+    const payload = { type: item.type, ...(genericId ? { genericId } : {}) };
     if (item.imdbId) payload.imdbId = item.imdbId;
     if (item.tmdbId) payload.tmdbId = item.tmdbId;
-    if (!payload.imdbId && !payload.tmdbId && !payload.genericId) {
-      // Generic ids (mal:/kitsu:/tvdb:) try the source addon's meta endpoint first.
+    if (!payload.imdbId && !payload.tmdbId && genericId) {
+      // Generic ids (mal:/kitsu:/tvdb:) try the source addon's meta endpoint first;
+      // if that yields no IMDb/TMDB ids, the server still handles tvdb: ids.
       if (isGenericStremioId(item.id) && item.addonBase) {
         node.classList.add('is-loading');
         node.setAttribute('aria-busy', 'true');
+        let meta = null;
         try {
-          const meta = await fetchAddonMeta(
+          meta = await fetchAddonMeta(
             { base: item.addonBase },
             item.type,
             item.id,
             { signal: ac.signal },
           );
+        } catch (err) {
+          if (disposed || err?.name === 'AbortError') return;
+          console.warn('[stremio] addon meta lookup failed', err?.message || err);
+        } finally {
           node.classList.remove('is-loading');
           node.removeAttribute('aria-busy');
-          if (disposed) return;
-          if (meta.ok && meta.item && (meta.item.imdbId || meta.item.tmdbId)) {
-            openStremioItem(meta.item, node);
-            return;
-          }
-        } catch {
-          node.classList.remove('is-loading');
-          node.removeAttribute('aria-busy');
-          if (disposed) return;
+        }
+        if (disposed) return;
+        if (meta?.ok && meta.item && (meta.item.imdbId || meta.item.tmdbId)) {
+          openStremioItem(meta.item, node);
+          return;
         }
       }
+    }
+    if (!payload.imdbId && !payload.tmdbId && !payload.genericId) {
       setStremioNote(`“${item.title}” has no IMDb or TMDB id in the catalog, so it cannot be matched.`);
       return;
     }

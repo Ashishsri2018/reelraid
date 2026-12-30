@@ -720,3 +720,21 @@ Running log of changes shipped each session.
 
 - Optional genre extras omit `genre` for All instead of sending synthetic `genre=All`; required extras prefer a declared `All` and otherwise probe optimistic `All` once per SPA session before removing it from the menu.
 - No push/deploy.
+
+## 2026-12-30 — Stremio anime catalog support (AIO Metadata MAL rows)
+
+### What changed
+
+- **Anime catalog types (`public/js/stremio.js`)** — accepted catalog types `movie`, `series`, `anime`, `anime.movie`, `anime.series` in manifest normalization and stored-addon repair (non-title types such as `person`/`collection`/`Trakt` stay dropped); `selectStremioCatalogs` labels `anime` rows `Anime` (`anime.movie`/`anime.series` labelled accordingly), and `fetchCatalogPage` derives a movie/series fallback from the catalog type while each item keeps its meta `type`. `catalogMeta` normalizes `anime.*` item types and reads AIO's `_tmdbId`/`_imdbId` fields alongside standard ids.
+- **Generic-id meta fallback fix (`public/js/views.js`)** — `openStremioItem` now actually tries the source addon `/meta/<type>/<id>` endpoint when an item has a generic id (e.g. `mal:`/`kitsu:`/`tvdb:`) and no IMDb/TMDB ids, re-enters resolution with returned ids, and still falls back to posting `genericId` to the server (`tvdb:` series) when meta yields none. Unexpected meta errors are logged instead of swallowed.
+- **Tests/docs/release** — added anime manifest/stored-addon/catalog-meta/catalog-fetch coverage in `tests/stremio.test.mjs` and generic-meta-fallback source assertions in `tests/views.test.mjs`; documented supported catalog types and the Settings Refresh requirement for existing stored addons in `README.md`, `architecture.md`, `known-issues.md`, `AGENTS.md`; bumped `?v=20261230-4` → `?v=20261230-5`.
+
+### Verification
+
+- `npm test` **254/254 pass**; `git diff --check` clean.
+- Live Playwright AIO Metadata smoke (`/tmp/opencode/check-stremio-aio-anime.mjs`, v4.3.2): 8 rows render (six movie/series + `AIO · MAL Top Movies · Anime` / `AIO · MAL Top Series · Anime`), anime rows request `/catalog/anime/...`, cards keep `Movie`/`Series` meta labels, custom All-first menus/expand/pagination/mobile/no-home-traffic checks all pass; zero page errors.
+
+### Decisions / open follow-ups
+
+- AIO's search anime catalogs (`anime.movie`/`anime.series`) are normalized but still skipped on home because they require `search`; search/calendar/similar movie/series catalogs remain skipped as before. `showInHome` is not honored (TVDB Trending with `showInHome: false` continues to render).
+- Existing stored AIO addons do not automatically gain the two anime catalogs (older normalization dropped them); click **Refresh** on the addon in Settings. No push/deploy.
