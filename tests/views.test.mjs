@@ -335,5 +335,10 @@ test('title detail shows cast names and caps long seasons to a scrollable first 
   assert.match(css, /\.detail-cast\s*\{/);
   assert.match(css, /\.ep-list\s*\{[^}]*position:\s*relative/);
   assert.match(css, /\.ep-list\.is-scrollable\s*\{[^}]*overflow-y:\s*auto[^}]*scrollbar-gutter:\s*stable/);
+  assert.doesNotMatch(
+    css,
+    /\.ep-list\.is-scrollable\s*\{[^}]*overscroll-behavior:\s*contain/,
+    'episode list scroll chains to the title page',
+  );
   assert.match(css, /\.ep-card\s*\{[^}]*flex:\s*0 0 auto/);
 });

@@ -2070,7 +2070,8 @@ textarea.input {
 .ep-list.is-scrollable {
   overflow-y: auto;
   padding-right: 6px;
-  overscroll-behavior: contain;
+  /* Keep scroll chaining at the default auto: once the episode list reaches an
+     edge, wheel/touch must continue scrolling the title page instead of trapping it. */
   scrollbar-width: thin;
   scrollbar-color: var(--surface-3) transparent;
   scrollbar-gutter: stable;

@@ -13,7 +13,7 @@ Caveats around the seeded free embed providers and the hosting setup. Each was o
 ## Title pages
 
 - **Cast names come from TMDB details only.** Titles without a TMDB id (for example Stremio-only imports) have no cast metadata and omit the cast line. Existing databases add `titles.cast_members` on startup and clear `detail_synced_at` once for TMDB rows so the next detail visit refetches credits; if TMDB is unreachable or the title is never opened, the line stays hidden until a successful detail refresh.
-- **Long seasons scroll inside the episode list.** Seasons with more than 10 episodes render the first 10 rows and scroll the rest inside the same `.ep-list` container; the max-height is measured from the 10th card and recalculated by `ResizeObserver` when the layout changes or the season switches. Seasons with 10 or fewer episodes render without an inner scrollbar. When scrollable the list is keyboard-focusable (`tabindex="0"`, `role="region"`, labeled for the first 10 episodes).
+- **Long seasons scroll inside the episode list.** Seasons with more than 10 episodes render the first 10 rows and scroll the rest inside the same `.ep-list` container; the max-height is measured from the 10th card and recalculated by `ResizeObserver` when the layout changes or the season switches. Seasons with 10 or fewer episodes render without an inner scrollbar. When scrollable the list is keyboard-focusable (`tabindex="0"`, `role="region"`, labeled for the first 10 episodes). The list keeps default overscroll chaining (no `overscroll-behavior: contain`) so wheel/touch scrolling reaches the rest of the title page once the episodes hit an edge.
 
 ## Viewer preferences, failover and controls
 

@@ -774,3 +774,19 @@ Running log of changes shipped each session.
 
 - Placeholder filtering is limited to `None`; catalogs declaring empty options or only `All` also hide the menu because fewer than two choices remain.
 - Smoke scripts are manual/live-network only and stay out of `npm test`. Not pushed (commit only, per request).
+
+## 2026-12-30 — Title page scroll chaining past episode list
+
+### What changed
+
+- **Episode list CSS (`public/css/app.css`)** — removed `overscroll-behavior: contain` from `.ep-list.is-scrollable` (left default auto with a comment). Wheel/touch scrolling inside the scrollable 10-row episode preview now chains to the title page once the list reaches its top/bottom edge instead of trapping the page.
+- **Tests/docs** — added a `tests/views.test.mjs` assertion that the scrollable episode list does not use `overscroll-behavior: contain`; documented scroll chaining in `architecture.md` and `known-issues.md`.
+
+### Verification
+
+- Playwright scroll reproduction (seeded 20-episode series on local server): before the change, wheeling inside `.ep-list` scrolled the list to its end and then left `window.scrollY` frozen at 500; after the change, wheel input continues scrolling the title page once the list hits its edge.
+- `node --no-warnings --test tests/views.test.mjs` passes.
+
+### Decisions / open follow-ups
+
+- Preserved the existing first-10-episodes inner scroll preview; only the scroll trap was removed. Not pushed.
