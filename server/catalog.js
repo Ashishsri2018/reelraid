@@ -132,7 +132,7 @@ export function upsertTitle(t) {
        poster_path = COALESCE(excluded.poster_path, titles.poster_path),
        backdrop_path = COALESCE(excluded.backdrop_path, titles.backdrop_path),
        trailer_key = COALESCE(excluded.trailer_key, titles.trailer_key),
-       status = excluded.status,
+       status = COALESCE(excluded.status, titles.status),
        popularity = excluded.popularity,
        seasons_count = CASE WHEN excluded.seasons_count > 0 THEN excluded.seasons_count ELSE titles.seasons_count END`,
     t.id,
@@ -374,12 +374,13 @@ export async function getHome() {
 /* Browse, search, genres                                              */
 /* ------------------------------------------------------------------ */
 
+// Final id tiebreak keeps offset pagination stable over equal sort keys.
 const SORTS = new Map([
-  ['popular', 'popularity DESC, rating DESC, title COLLATE NOCASE ASC'],
-  ['rating', 'rating DESC, votes DESC'],
-  ['newest', 'added_at DESC'],
-  ['release', 'release_date DESC NULLS LAST, popularity DESC'],
-  ['title', 'title COLLATE NOCASE ASC'],
+  ['popular', 'popularity DESC, rating DESC, title COLLATE NOCASE ASC, id ASC'],
+  ['rating', 'rating DESC, votes DESC, id ASC'],
+  ['newest', 'added_at DESC, id ASC'],
+  ['release', 'release_date DESC NULLS LAST, popularity DESC, id ASC'],
+  ['title', 'title COLLATE NOCASE ASC, id ASC'],
 ]);
 
 function likePattern(q) {
@@ -401,7 +402,7 @@ export function browse({ type, genre, sort = 'popular', q = '', page = 1, perPag
     params.push(...ANIME_COLLECTION_KEYS);
   }
   if (genre) {
-    where.push('EXISTS (SELECT 1 FROM json_each(titles.genres) je WHERE je.value = ?)');
+    where.push('EXISTS (SELECT 1 FROM json_each(titles.genres) je WHERE lower(je.value) = lower(?))');
     params.push(genre);
   }
   const query = String(q || '').trim().slice(0, 80);
@@ -543,12 +544,12 @@ export async function ensureDetail(row, { force = false } = {}) {
   // request; transient failures only suppress retries for a few minutes.
   if (!force && recentMiss(detailMisses, row.id)) return row;
   const inFlightKey = row.id;
-  if (!force && detailInFlight.has(inFlightKey)) return detailInFlight.get(inFlightKey);
+  // Register/check in-flight regardless of force: a concurrent force+normal
+  // pair must share one fetch (last-finisher would stamp stale data fresh).
+  if (detailInFlight.has(inFlightKey)) return detailInFlight.get(inFlightKey);
   const job = ensureDetailInner(row, { force });
-  if (!force) {
-    detailInFlight.set(inFlightKey, job);
-    job.finally(() => detailInFlight.delete(inFlightKey)).catch(() => {});
-  }
+  detailInFlight.set(inFlightKey, job);
+  job.finally(() => detailInFlight.delete(inFlightKey)).catch(() => {});
   return job;
 }
 
@@ -560,8 +561,10 @@ async function ensureDetailInner(row, { force = false } = {}) {
     const updated = upsertTitle(mapTmdb(raw, row.type));
     transaction(() => {
       if (row.type === 'series' && Array.isArray(raw.seasons)) {
+        const incomingSeasons = [];
         for (const s of raw.seasons) {
-          if (!Number.isInteger(Number(s.season_number))) continue;
+          if (s?.season_number == null || !Number.isInteger(Number(s.season_number)) || Number(s.season_number) < 0) continue;
+          incomingSeasons.push(Number(s.season_number));
           run(
             `INSERT INTO seasons (title_id, season, name, overview, air_date, episode_count, poster_path, synced_at)
              VALUES (?,?,?,?,?,?,?,0)
@@ -579,6 +582,12 @@ async function ensureDetailInner(row, { force = false } = {}) {
             Number(s.episode_count) || 0,
             s.poster_path || null,
           );
+        }
+        // TMDB removed/renumbered seasons: drop stale season+episode rows.
+        if (incomingSeasons.length) {
+          const marks = incomingSeasons.map(() => '?').join(',');
+          run(`DELETE FROM episodes WHERE title_id = ? AND season NOT IN (${marks})`, updated.id, ...incomingSeasons);
+          run(`DELETE FROM seasons WHERE title_id = ? AND season NOT IN (${marks})`, updated.id, ...incomingSeasons);
         }
       }
       run('UPDATE titles SET detail_synced_at = ? WHERE id = ?', Date.now(), updated.id);
@@ -603,14 +612,12 @@ export async function ensureSeason(titleRow, season, { force = false } = {}) {
   const fresh = seasonRow && seasonRow.synced_at && Date.now() - seasonRow.synced_at < config.seasonTtlMs;
   if (fresh && !force) return listEpisodes(titleRow, season);
   if (!force && recentMiss(seasonMisses, `${titleRow.id}:${season}`)) return listEpisodes(titleRow, season);
-  if (!force && seasonInFlight.has(`${titleRow.id}:${season}`)) {
+  if (seasonInFlight.has(`${titleRow.id}:${season}`)) {
     return seasonInFlight.get(`${titleRow.id}:${season}`);
   }
   const job = ensureSeasonInner(titleRow, season, { force });
-  if (!force) {
-    seasonInFlight.set(`${titleRow.id}:${season}`, job);
-    job.finally(() => seasonInFlight.delete(`${titleRow.id}:${season}`)).catch(() => {});
-  }
+  seasonInFlight.set(`${titleRow.id}:${season}`, job);
+  job.finally(() => seasonInFlight.delete(`${titleRow.id}:${season}`)).catch(() => {});
   return job;
 }
 
@@ -621,6 +628,8 @@ async function ensureSeasonInner(titleRow, season, { force = false } = {}) {
 
   try {
     const raw = await tmdb.season(titleRow.tmdb_id, season);
+    // Malformed 200 (no episodes array) must not wipe the season/counts.
+    if (!raw || !Array.isArray(raw.episodes)) throw new Error('TMDB returned a malformed season payload.');
     const mapped = mapTmdbSeason(raw, titleRow.id, season);
     transaction(() => {
       run(
@@ -644,6 +653,18 @@ async function ensureSeasonInner(titleRow, season, { force = false } = {}) {
         mapped.season.poster_path,
         Date.now(),
       );
+      // Delete rows TMDB no longer lists for this season (removed/renumbered).
+      const keepEps = mapped.episodes.filter((ep) => ep.episode > 0).map((ep) => ep.episode);
+      if (keepEps.length) {
+        run(
+          `DELETE FROM episodes WHERE title_id = ? AND season = ? AND episode NOT IN (${keepEps.map(() => '?').join(',')})`,
+          titleRow.id,
+          season,
+          ...keepEps,
+        );
+      } else {
+        run('DELETE FROM episodes WHERE title_id = ? AND season = ?', titleRow.id, season);
+      }
       for (const ep of mapped.episodes) {
         if (!ep.episode) continue;
         run(
@@ -675,11 +696,13 @@ async function ensureSeasonInner(titleRow, season, { force = false } = {}) {
 }
 
 function nextEpisodeRef(titleRow, season, episode, seasons) {
+  // listSeasons() emits camelCase episodeCount; accept snake_case too.
+  const countOf = (s) => Number(s.episodeCount ?? s.episode_count) || 0;
   const same = seasons.find((s) => s.season === season);
-  if (same && (same.episode_count || 0) > 0 && episode + 1 <= same.episode_count) {
+  if (same && countOf(same) > 0 && episode + 1 <= countOf(same)) {
     return { season, episode: episode + 1 };
   }
-  if (same && (same.episode_count || 0) === 0) {
+  if (!same || countOf(same) === 0) {
     const nextEp = get(
       'SELECT episode FROM episodes WHERE title_id = ? AND season = ? AND episode > ? ORDER BY episode ASC LIMIT 1',
       titleRow.id,
@@ -688,10 +711,18 @@ function nextEpisodeRef(titleRow, season, episode, seasons) {
     );
     if (nextEp) return { season, episode: nextEp.episode };
   }
-  const later = seasons
-    .filter((s) => s.season !== 0 && s.season > season && (s.episode_count || 0) > 0)
-    .sort((a, b) => a.season - b.season)[0];
-  if (later) return { season: later.season, episode: 1 };
+  const laterSeasons = seasons
+    .filter((s) => s.season !== 0 && s.season > season)
+    .sort((a, b) => a.season - b.season);
+  for (const later of laterSeasons) {
+    if (countOf(later) > 0) return { season: later.season, episode: 1 };
+    const firstEp = get(
+      'SELECT episode FROM episodes WHERE title_id = ? AND season = ? ORDER BY episode ASC LIMIT 1',
+      titleRow.id,
+      later.season,
+    );
+    if (firstEp) return { season: later.season, episode: firstEp.episode };
+  }
   return null;
 }
 
@@ -774,7 +805,7 @@ export async function getTitleDetail(key, { clientId: cid } = {}) {
   if (row.type === 'series') {
     seasons = listSeasons(row.id);
   }
-  const progress = latestProgress(cid, row, seasons);
+  let progress = latestProgress(cid, row, seasons);
 
   if (row.type === 'series') {
     const withEpisodes = seasons.filter((s) => s.season !== 0 || s.episodeCount > 0);
@@ -787,6 +818,10 @@ export async function getTitleDetail(key, { clientId: cid } = {}) {
     if (preferred) {
       initialSeason = preferred.season;
       episodes = await ensureSeason(row, initialSeason);
+      // ensureSeason may have corrected stub counts/episodes: refresh the
+      // snapshot so the payload doesn't carry pre-fetch stale values.
+      seasons = listSeasons(row.id);
+      progress = latestProgress(cid, row, seasons);
     }
   }
 
@@ -830,11 +865,23 @@ export function getWatchlist(cid) {
 }
 
 export function getContinueWatching(cid, limit = 12) {
+  // Rank by distinct title recency first (a fixed row LIMIT let one
+  // many-episode show push every other title out of the window), then load
+  // full per-title history for the candidate titles only.
+  const candidateIds = all(
+    `SELECT title_id FROM progress WHERE client_id = ?
+     GROUP BY title_id ORDER BY MAX(updated_at) DESC LIMIT ?`,
+    cid,
+    Math.min(Math.max(limit * 6, 60), 300),
+  ).map((r) => r.title_id);
+  if (!candidateIds.length) return [];
   const rows = all(
     `SELECT p.season, p.episode, p.position, p.duration, p.updated_at, t.*
      FROM progress p JOIN titles t ON t.id = p.title_id
-     WHERE p.client_id = ? ORDER BY p.updated_at DESC LIMIT 60`,
+     WHERE p.client_id = ? AND p.title_id IN (${candidateIds.map(() => '?').join(',')})
+     ORDER BY p.updated_at DESC`,
     cid,
+    ...candidateIds,
   );
   // Group by title so a just-finished episode can fall through to an existing
   // later-episode progress row (or the next episode at 0%) without listing the
@@ -907,7 +954,15 @@ export function getContinueWatching(cid, limit = 12) {
       cursor = next;
       next = nextEpisodeRef(latest, cursor.season, cursor.episode, seasons);
     }
-    if (!next) continue;
+    if (!next) {
+      // Season structure unknown (detail never synced): keep the finished
+      // entry visible instead of silently dropping the series from CW.
+      if (!seasons.length) {
+        out.push(entryFor(latest, progressOf(latest)));
+        if (out.length >= limit) break;
+      }
+      continue;
+    }
 
     const nextRow = group.find((row) => row.season === next.season && row.episode === next.episode);
     const progress = nextRow
@@ -979,6 +1034,14 @@ export function addReport(cid, input) {
   const episodeRaw = row.type === 'series' ? toInt(input.episode, null) : null;
   const season = seasonRaw !== null && seasonRaw >= 0 && seasonRaw <= MAX_SEASON ? seasonRaw : null;
   const episode = episodeRaw !== null && episodeRaw >= 1 && episodeRaw <= MAX_EPISODE ? episodeRaw : null;
+  // Supplied-but-invalid season/episode is a client bug: 400 like saveProgress
+  // instead of silently storing a null-scoped report. Absent stays null.
+  const suppliedInvalid =
+    (input.season !== undefined && input.season !== null && input.season !== '' && season === null) ||
+    (input.episode !== undefined && input.episode !== null && input.episode !== '' && episode === null);
+  if (row.type === 'series' && suppliedInvalid) {
+    throw new ApiError(400, 'bad_request', 'Report season/episode are invalid.');
+  }
   const providerId = input.providerId ? String(input.providerId).slice(0, 60) : null;
   const info = run(
     'INSERT INTO reports (client_id, title_id, season, episode, provider_id, note, created_at) VALUES (?,?,?,?,?,?,?)',
@@ -1032,32 +1095,44 @@ export async function importTmdb(type, tmdbId) {
   const raw = await tmdb.detail(apiType, id);
   const mapped = mapTmdb(raw, type);
   if (!mapped) throw new ApiError(502, 'tmdb_error', 'TMDB returned an unexpected payload.');
-  const row = upsertTitle(mapped);
-  // Stamp the detail sync that this fetch just performed; force-refetching
-  // here would burn a second TMDB call per import (M1).
-  run('UPDATE titles SET detail_synced_at = ? WHERE id = ?', Date.now(), row.id);
-  if (type === 'series' && Array.isArray(raw?.seasons)) {
-    for (const s of raw.seasons) {
-      if (!Number.isInteger(Number(s?.season_number))) continue;
-      run(
-        `INSERT INTO seasons (title_id, season, name, overview, air_date, episode_count, poster_path, synced_at)
-         VALUES (?,?,?,?,?,?,?,0)
-         ON CONFLICT(title_id, season) DO UPDATE SET
-           name = excluded.name,
-           overview = CASE WHEN excluded.overview != '' THEN excluded.overview ELSE seasons.overview END,
-           air_date = COALESCE(excluded.air_date, seasons.air_date),
-           episode_count = CASE WHEN excluded.episode_count > 0 THEN excluded.episode_count ELSE seasons.episode_count END,
-           poster_path = COALESCE(excluded.poster_path, seasons.poster_path)`,
-        row.id,
-        Number(s.season_number),
-        s.name || `Season ${s.season_number}`,
-        s.overview || '',
-        s.air_date || null,
-        Number(s.episode_count) || 0,
-        s.poster_path || null,
-      );
+  // Atomic: upsert + season stubs + fresh stamp commit together, so a
+  // mid-loop failure cannot leave a "fresh" title with partial seasons.
+  const row = transaction(() => {
+    const saved = upsertTitle(mapped);
+    if (type === 'series' && Array.isArray(raw?.seasons)) {
+      const incomingSeasons = [];
+      for (const s of raw.seasons) {
+        if (s?.season_number == null || !Number.isInteger(Number(s.season_number)) || Number(s.season_number) < 0) continue;
+        incomingSeasons.push(Number(s.season_number));
+        run(
+          `INSERT INTO seasons (title_id, season, name, overview, air_date, episode_count, poster_path, synced_at)
+           VALUES (?,?,?,?,?,?,?,0)
+           ON CONFLICT(title_id, season) DO UPDATE SET
+             name = excluded.name,
+             overview = CASE WHEN excluded.overview != '' THEN excluded.overview ELSE seasons.overview END,
+             air_date = COALESCE(excluded.air_date, seasons.air_date),
+             episode_count = CASE WHEN excluded.episode_count > 0 THEN excluded.episode_count ELSE seasons.episode_count END,
+             poster_path = COALESCE(excluded.poster_path, seasons.poster_path)`,
+          saved.id,
+          Number(s.season_number),
+          s.name || `Season ${s.season_number}`,
+          s.overview || '',
+          s.air_date || null,
+          Number(s.episode_count) || 0,
+          s.poster_path || null,
+        );
+      }
+      if (incomingSeasons.length) {
+        const marks = incomingSeasons.map(() => '?').join(',');
+        run(`DELETE FROM episodes WHERE title_id = ? AND season NOT IN (${marks})`, saved.id, ...incomingSeasons);
+        run(`DELETE FROM seasons WHERE title_id = ? AND season NOT IN (${marks})`, saved.id, ...incomingSeasons);
+      }
     }
-  }
+    // Stamp the detail sync that this fetch just performed; force-refetching
+    // here would burn a second TMDB call per import (M1).
+    run('UPDATE titles SET detail_synced_at = ? WHERE id = ?', Date.now(), saved.id);
+    return saved;
+  });
   return getTitleDetail(row.slug);
 }
 
@@ -1135,12 +1210,13 @@ export async function resolveStremioTitle({ type, imdbId = '', tmdbId = null, ge
   }
   if (!imdb && tmdbNum === null && tvdbNum === null) throw new ApiError(400, 'bad_request', 'Provide imdbId, tmdbId or tvdbId.');
 
+  // Every candidate row (local/meta-cache/imported) must agree with a supplied
+  // IMDb id; a stale/wrong tmdb id must not silently open a different title.
+  const imdbMismatch = (r) => Boolean(imdb && r?.imdb_id && String(r.imdb_id).toLowerCase() !== imdb);
   let row = null;
   if (tmdbNum !== null) {
     row = get('SELECT * FROM titles WHERE id = ?', `tmdb:${type}:${tmdbNum}`);
-    // When both ids are supplied and disagree, the IMDb id wins: a catalog meta with a
-    // stale/wrong tmdb id must not silently open a different title.
-    if (row && !(imdb && row.imdb_id && row.imdb_id.toLowerCase() !== imdb)) {
+    if (row && !imdbMismatch(row)) {
       return stremioTitlePayload(row);
     }
     if (row) row = null;
@@ -1151,14 +1227,16 @@ export async function resolveStremioTitle({ type, imdbId = '', tmdbId = null, ge
     const cached = getMeta(`stremio_imdb:${type}:${imdb}`)?.value;
     if (cached) {
       row = getTitleRow(cached);
-      if (row) return stremioTitlePayload(row);
+      if (row && !imdbMismatch(row)) return stremioTitlePayload(row);
+      row = null;
     }
   }
   if (tmdbNum !== null) {
     const cached = getMeta(`stremio_tmdb:${type}:${tmdbNum}`)?.value;
     if (cached) {
       row = getTitleRow(cached);
-      if (row) return stremioTitlePayload(row);
+      if (row && !imdbMismatch(row)) return stremioTitlePayload(row);
+      row = null;
     }
   }
   if (tvdbNum !== null) {
@@ -1178,6 +1256,7 @@ export async function resolveStremioTitle({ type, imdbId = '', tmdbId = null, ge
   }
 
   let resolvedId = tmdbNum;
+  let resolvedViaImdb = false;
   try {
     if (resolvedId === null && imdb) {
       const found = await tmdb.find(imdb);
@@ -1185,6 +1264,7 @@ export async function resolveStremioTitle({ type, imdbId = '', tmdbId = null, ge
       const hit = Array.isArray(results) ? results.find((r) => Number.isInteger(Number(r?.id)) && Number(r.id) > 0) : null;
       if (!hit) throw new ApiError(404, 'not_found', 'That Stremio title has no matching TMDB entry.');
       resolvedId = Number(hit.id);
+      resolvedViaImdb = true;
     } else if (resolvedId === null && tvdbNum !== null) {
       if (type !== 'series') throw new ApiError(400, 'bad_request', 'tvdb ids only resolve for series.');
       const found = await tmdb.findTvdb(tvdbNum);
@@ -1196,6 +1276,21 @@ export async function resolveStremioTitle({ type, imdbId = '', tmdbId = null, ge
     const imported = await importTmdb(type, resolvedId);
     row = getTitleRow(imported.id);
     if (!row) throw new ApiError(502, 'tmdb_error', 'TMDB import did not produce a title.');
+    if (imdbMismatch(row)) {
+      // Imported by tmdb id but TMDB says it is a different IMDb title: IMDb
+      // wins — resolve by IMDb instead of returning/caching the wrong title.
+      if (!resolvedViaImdb && imdb) {
+        const found = await tmdb.find(imdb);
+        const results = type === 'series' ? found?.tv_results : found?.movie_results;
+        const hit = Array.isArray(results) ? results.find((r) => Number.isInteger(Number(r?.id)) && Number(r.id) > 0) : null;
+        if (!hit) throw new ApiError(404, 'not_found', 'That Stremio title has no matching TMDB entry.');
+        resolvedViaImdb = true;
+        const reimported = await importTmdb(type, Number(hit.id));
+        row = getTitleRow(reimported.id);
+        if (!row) throw new ApiError(502, 'tmdb_error', 'TMDB import did not produce a title.');
+      }
+      if (imdbMismatch(row)) throw new ApiError(404, 'not_found', 'That Stremio title has no matching TMDB entry.');
+    }
   } catch (err) {
     let mapped = err;
     if (err instanceof TmdbError) {
@@ -1208,7 +1303,7 @@ export async function resolveStremioTitle({ type, imdbId = '', tmdbId = null, ge
     if (mapped instanceof ApiError && mapped.status === 404) rememberStremioMiss(missKeys);
     throw mapped;
   }
-  if (imdb) setMeta(`stremio_imdb:${type}:${imdb}`, row.slug);
+  if (imdb && !imdbMismatch(row)) setMeta(`stremio_imdb:${type}:${imdb}`, row.slug);
   if (row.tmdb_id) setMeta(`stremio_tmdb:${type}:${row.tmdb_id}`, row.slug);
   if (tvdbNum !== null) setMeta(`stremio_tvdb:${type}:${tvdbNum}`, row.slug);
   return stremioTitlePayload(row);

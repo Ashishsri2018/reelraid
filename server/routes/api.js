@@ -30,14 +30,15 @@ function rateLimitHit(key, limit) {
     return Math.max(1, Math.ceil((RATE_WINDOW_MS - (now - kept[0])) / 1000));
   }
   kept.push(now);
-  // Evict expired/oldest buckets instead of clearing everything: a flood of source
-  // IPs must not reset every other client's limits.
+  // Evict expired buckets only: a flood of source IPs must not reset every
+  // other client's limits. When full of live buckets, refuse new keys (429)
+  // rather than evicting a live bucket back to a full budget.
   if (!RATE_LIMITS.has(key) && RATE_LIMITS.size > 2048) {
     for (const [entryKey, stamps] of RATE_LIMITS) {
       if (!stamps.length || now - stamps[stamps.length - 1] >= RATE_WINDOW_MS) RATE_LIMITS.delete(entryKey);
       if (RATE_LIMITS.size <= 2048) break;
     }
-    while (RATE_LIMITS.size > 2048) RATE_LIMITS.delete(RATE_LIMITS.keys().next().value);
+    if (RATE_LIMITS.size > 2048 && !RATE_LIMITS.has(key)) return 60;
   }
   RATE_LIMITS.set(key, kept);
   return 0;

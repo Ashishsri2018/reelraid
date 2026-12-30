@@ -732,6 +732,34 @@ test('continue watching advances a finished series episode and drops finales and
   assert.deepEqual((await s.get('/api/list')).json.continue, []);
 });
 
+test('continue watching advances across seasons (episodeCount field regression)', async () => {
+  const s = new Session(srv.base);
+  await s.get('/api/list');
+  // Add a second season to Caminandes directly in the DB.
+  const db = new DatabaseSync(path.join(srv.dataDir, 'reelraid.db'));
+  try {
+    db.prepare(
+      `INSERT INTO seasons (title_id, season, name, overview, air_date, episode_count, poster_path, synced_at)
+       VALUES ('tmdb:series:7102', 2, 'Season 2', '', '2017-01-01', 1, NULL, ?)`,
+    ).run(Date.now());
+    db.prepare(
+      `INSERT INTO episodes (title_id, season, episode, name, overview, air_date, runtime, still_path, rating)
+       VALUES ('tmdb:series:7102', 2, 1, 'Return', '', '2017-01-01', 3, NULL, NULL)`,
+    ).run();
+  } finally {
+    db.close();
+  }
+
+  await s.post('/api/progress', { titleId: 'caminandes-2013', season: 1, episode: 3, position: 1000, duration: 1000 });
+  const list = (await s.get('/api/list')).json;
+  const entry = list.continue.find((i) => i.slug === 'caminandes-2013');
+  assert.ok(entry, 'finished S1 finale must advance to S2E1, not drop out');
+  assert.deepEqual({ season: entry.progress.season, episode: entry.progress.episode }, { season: 2, episode: 1 });
+
+  const detail = (await s.get('/api/titles/caminandes-2013')).json;
+  assert.deepEqual(detail.progress.next, { season: 2, episode: 1 });
+});
+
 test('reports accept movie and series feedback and validate the payload', async () => {
   const s = new Session(srv.base);
   await s.get('/api/list');

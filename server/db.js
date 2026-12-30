@@ -250,8 +250,8 @@ let inTransaction = false;
 export function transaction(fn) {
   if (inTransaction) throw new Error('transaction() must not be nested');
   inTransaction = true;
-  db.exec('BEGIN IMMEDIATE');
   try {
+    db.exec('BEGIN IMMEDIATE');
     const result = fn();
     if (result && typeof result.then === 'function') {
       // Async fn: statements already ran before the first await would COMMIT

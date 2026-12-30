@@ -49,8 +49,10 @@ function round1(n) {
 }
 
 function yearOf(dateStr) {
-  const y = Number.parseInt(String(dateStr || '').slice(0, 4), 10);
-  return Number.isFinite(y) ? y : null;
+  const m = /^(\d{4})/.exec(String(dateStr || ''));
+  if (!m) return null;
+  const y = Number(m[1]);
+  return y >= 1800 && y <= 2100 ? y : null;
 }
 
 function pickTrailer(videos) {
@@ -110,7 +112,7 @@ const GENRE_BY_ID = new Map(GENRES);
 export function mapTmdb(raw, type) {
   if (!raw || typeof raw !== 'object') return null;
   const tmdbId = Number(raw.id);
-  if (!Number.isInteger(tmdbId)) return null;
+  if (!Number.isSafeInteger(tmdbId) || tmdbId <= 0) return null;
   const isMovie = type === 'movie';
   const date = isMovie ? raw.release_date : raw.first_air_date;
   const title = (isMovie ? raw.title : raw.name) || raw.original_title || raw.original_name || 'Untitled';
@@ -138,7 +140,9 @@ export function mapTmdb(raw, type) {
     poster_path: raw.poster_path || null,
     backdrop_path: raw.backdrop_path || null,
     trailer_key: pickTrailer(raw.videos),
-    status: raw.status || 'Released',
+    // Null when absent (list payloads): upsert COALESCE-preserves the detail
+    // status instead of overwriting it with a default. Insert defaults later.
+    status: raw.status || null,
     popularity: Number(raw.popularity) || 0,
     source: 'tmdb',
     seasons_count: isMovie ? 0 : Number(raw.number_of_seasons) || (Array.isArray(raw.seasons) ? raw.seasons.length : 0),
@@ -148,8 +152,10 @@ export function mapTmdb(raw, type) {
 export function mapTmdbSeason(raw, titleId, seasonNumber) {
   const episodes = (Array.isArray(raw?.episodes) ? raw.episodes : []).filter((ep) => ep && typeof ep === 'object').map((ep) => ({
     title_id: titleId,
-    season: Number(ep.season_number ?? seasonNumber),
-    episode: Number(ep.episode_number) || 0,
+    // Episodes belong to the requested season; a missing payload season_number
+    // must not silently coerce to a Season-0 stub.
+    season: seasonNumber,
+    episode: Number.isSafeInteger(Number(ep.episode_number)) && Number(ep.episode_number) > 0 ? Number(ep.episode_number) : 0,
     name: ep.name || `Episode ${ep.episode_number}`,
     overview: ep.overview || '',
     air_date: ep.air_date || null,
@@ -159,7 +165,7 @@ export function mapTmdbSeason(raw, titleId, seasonNumber) {
   }));
   return {
     season: {
-      season: Number(raw?.season_number ?? seasonNumber),
+      season: seasonNumber,
       name: raw?.name || `Season ${seasonNumber}`,
       overview: raw?.overview || '',
       air_date: raw?.air_date || null,
@@ -170,9 +176,13 @@ export function mapTmdbSeason(raw, titleId, seasonNumber) {
   };
 }
 
-/** Safe results extraction: malformed/non-object payloads yield [] instead of throwing (L15). */
+/** List extraction: a 200 with missing/non-array `results` is malformed, not
+ *  an authoritative empty page — throw so callers engage backoff instead of
+ *  wiping the collection and stamping it fresh. */
 function resultsList(r) {
-  if (!r || typeof r !== 'object' || !Array.isArray(r.results)) return [];
+  if (!r || typeof r !== 'object' || !Array.isArray(r.results)) {
+    throw new TmdbError(502, 'TMDB returned a malformed list payload.');
+  }
   return r.results.filter((x) => x && typeof x === 'object');
 }
 
