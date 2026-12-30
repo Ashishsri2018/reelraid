@@ -61,6 +61,30 @@ function pickTrailer(videos) {
   return youtube[0]?.key || null;
 }
 
+function castNames(raw) {
+  const aggregate = Array.isArray(raw?.aggregate_credits?.cast) ? raw.aggregate_credits.cast : [];
+  const credits = Array.isArray(raw?.credits?.cast) ? raw.credits.cast : [];
+  const source = aggregate.length ? aggregate : credits;
+  const sorted = source
+    .map((person, index) => ({ person, index }))
+    .filter(({ person }) => person && typeof person === 'object')
+    .sort((a, b) => {
+      const ao = Number.isFinite(Number(a.person.order)) ? Number(a.person.order) : Number.MAX_SAFE_INTEGER;
+      const bo = Number.isFinite(Number(b.person.order)) ? Number(b.person.order) : Number.MAX_SAFE_INTEGER;
+      return ao - bo || a.index - b.index;
+    });
+  const names = [];
+  const seen = new Set();
+  for (const { person } of sorted) {
+    const name = String(person.name || '').trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    names.push(name);
+    if (names.length >= 10) break;
+  }
+  return names;
+}
+
 function genreNames(raw) {
   if (Array.isArray(raw.genres) && raw.genres.length) {
     return raw.genres.map((g) => g?.name).filter(Boolean);
@@ -110,6 +134,7 @@ export function mapTmdb(raw, type) {
     rating: round1(raw.vote_average),
     votes: Number(raw.vote_count) || 0,
     genres: genreList,
+    cast: castNames(raw),
     poster_path: raw.poster_path || null,
     backdrop_path: raw.backdrop_path || null,
     trailer_key: pickTrailer(raw.videos),
@@ -161,7 +186,9 @@ export const tmdb = {
   topRated: (type) => request(`/${type}/top_rated`).then((r) => resultsList(r)),
   discover: (type, params = {}) => request(`/discover/${type}`, params).then((r) => resultsList(r)),
   detail: (type, id) =>
-    request(`/${type}/${id}`, { append_to_response: 'videos,external_ids' }),
+    request(`/${type}/${id}`, {
+      append_to_response: type === 'tv' ? 'videos,external_ids,aggregate_credits,credits' : 'videos,external_ids,credits',
+    }),
   season: (id, seasonNumber) => request(`/tv/${id}/season/${seasonNumber}`),
   /** Resolves an IMDb id (`tt...`) to TMDB movie/tv results. */
   find: (imdbId) =>

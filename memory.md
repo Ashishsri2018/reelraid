@@ -681,3 +681,22 @@ Running log of changes shipped each session.
 
 - Auto-enable is keyed only to the draft master switch (`stremioMasterInput.checked`); existing addon switches are unchanged until saved.
 - No push/deploy.
+
+## 2026-12-30 — Title page cast line, first-10 scrollable episodes, Cinemeta catalog smoke
+
+### What changed
+
+- **Cast storage/API (`server/db.js`, `tmdb.js`, `catalog.js`)** — added `titles.cast_members TEXT NOT NULL DEFAULT '[]'` (inline migration clears `detail_synced_at` for existing TMDB rows so detail visits backfill); TMDB details append `credits` for movies and `aggregate_credits,credits` for TV; `castNames` keeps up to 10 unique names sorted by billing order (TV prefers `aggregate_credits.cast`, falls back to `credits.cast`); `upsertTitle` preserves existing cast when a list payload has `[]`; `serializeTitle` exposes `cast` (never on card payloads).
+- **Title UI (`public/js/views.js`, `public/css/app.css`)** — renders `.detail-cast` (`Cast` label + comma-separated names) after the overview when non-empty. Long seasons (`> EPISODE_PREVIEW_COUNT = 10`) render all `.ep-card` rows in a single flex column, measure the 10th card (`offsetTop + offsetHeight`) with rAF, set inline `maxHeight` and `.is-scrollable` (`overflow-y: auto`, `scrollbar-gutter: stable`), and expose a labeled focusable region (`tabindex="0"`, `role="region"`). `ResizeObserver` remeasures; season switches/teardown clear limits and disconnect the observer.
+- **Release query + docs/tests** — bumped `?v=20261230-2` to `?v=20261230-3` across `public/index.html` and `public/js/*.js`; updated `README.md`, `architecture.md`, `known-issues.md`; added cast/detail appends/top-10/preserve/card-exclusion coverage in `tests/lazy-catalog.test.mjs`, fixture cast assertions in `tests/api.test.mjs`, and static title-page invariants in `tests/views.test.mjs`.
+
+### Verification
+
+- `npm test` **250/250 pass**; `git diff --check` clean.
+- Playwright title smoke (`/tmp/opencode/check-title-detail.mjs`): 80-episode season scrolls all rows with exact 10-row height (1491px desktop, 933px mobile after resize), 10th/11th boundaries, full scroll to row 80, short season clears limit/ARIA, switching seasons restores preview at top, movie/series cast lines render, zero page errors.
+- Playwright Cinemeta catalog smoke (`/tmp/opencode/check-stremio-cinemeta.mjs`) using live `https://v3-cinemeta.strem.io/manifest.json` (v3.0.14, 8 catalogs): added in Settings with master on (auto-enabled), saved home takeover rendered 6 rows (`Popular`/`New`/`Featured` × Movies/Series), skipped unsupported `lastVideosIds`/`calendarVideosIds`, kept genre-required `New` rows working, exposed genre/search controls, and made no `/api/home`/`/api/list` requests while Stremio rows rendered/returned. Clicking seeded catalog series/movie cards resolved to local titles showing cast lines, and the 15-episode series used the 10-row scroll preview; zero page errors.
+
+### Decisions / open follow-ups
+
+- Cinemeta browser smoke used the live network and seeded local titles matching the live catalog ids (not part of the offline test suite); committed tests remain offline/deterministic with a Cinemeta-like catalog fixture.
+- No push/deploy.

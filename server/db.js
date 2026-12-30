@@ -45,6 +45,7 @@ db.exec(`
     rating REAL NOT NULL DEFAULT 0,
     votes INTEGER NOT NULL DEFAULT 0,
     genres TEXT NOT NULL DEFAULT '[]',
+    cast_members TEXT NOT NULL DEFAULT '[]',
     poster_path TEXT,
     backdrop_path TEXT,
     trailer_key TEXT,
@@ -164,6 +165,13 @@ db.exec(`
   if (!providerCols.has('subtitle_languages')) db.exec("ALTER TABLE providers ADD COLUMN subtitle_languages TEXT NOT NULL DEFAULT '[]'");
   const checkCols = new Set(db.prepare('PRAGMA table_info(stream_checks)').all().map((c) => c.name));
   if (!checkCols.has('codecs')) db.exec('ALTER TABLE stream_checks ADD COLUMN codecs TEXT');
+  const titleCols = new Set(db.prepare('PRAGMA table_info(titles)').all().map((c) => c.name));
+  if (!titleCols.has('cast_members')) {
+    db.exec("ALTER TABLE titles ADD COLUMN cast_members TEXT NOT NULL DEFAULT '[]'");
+    // Existing TMDB rows predate cast storage: clear their detail marker so the next
+    // title visit refetches credits and backfills cast names.
+    db.exec("UPDATE titles SET detail_synced_at = 0 WHERE source = 'tmdb' AND tmdb_id IS NOT NULL");
+  }
 }
 
 // Legacy databases carried a builtin flag and a demo provider kind. Rebuild the table without

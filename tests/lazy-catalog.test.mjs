@@ -7,6 +7,7 @@ import { startTestServer, Session } from './helpers.mjs';
 // repeat Home, browse, genres and anime requests inside the TTL use the cache.
 const hits = [];
 const stremioFindHits = [];
+const detailAppends = [];
 let failMoviePopular = false;
 let mock;
 let srv;
@@ -62,6 +63,56 @@ before(async () => {
       return send(500, { status_message: 'temporary failure' });
     }
     if (pathname === '/movie/top_rated') return send(200, { results: [movie(104, 'TMDB Movie D')] });
+    if (pathname === '/movie/101') {
+      detailAppends.push({ path: pathname, append: url.searchParams.get('append_to_response') });
+      return send(200, {
+        ...movie(101, 'TMDB Movie A'),
+        runtime: 111,
+        credits: {
+          cast: [
+            { name: 'Cast 5', order: 5 },
+            { name: 'Cast 1', order: 0 },
+            { name: 'Cast 12', order: 12 },
+            { name: 'Cast 2', order: 2 },
+            { name: 'Cast 3', order: 3 },
+            { name: 'Cast 4', order: 4 },
+            { name: 'Cast 11', order: 11 },
+            { name: '', order: 1 },
+            { name: 'Cast 6', order: 6 },
+            { name: 'Cast 7', order: 7 },
+            { name: 'Cast 8', order: 8 },
+            { name: 'Cast 9', order: 9 },
+            { name: 'Cast 10', order: 10 },
+            { name: 'Cast 1', order: 13 },
+          ],
+        },
+      });
+    }
+    if (pathname === '/tv/201') {
+      detailAppends.push({ path: pathname, append: url.searchParams.get('append_to_response') });
+      return send(200, {
+        ...show(201, 'TMDB Show A'),
+        number_of_seasons: 1,
+        seasons: [{ season_number: 1, name: 'Season 1', episode_count: 2, air_date: '2024-02-01' }],
+        credits: { cast: [{ name: 'Credits Fallback', order: 0 }] },
+        aggregate_credits: {
+          cast: [
+            { name: 'Show Second', order: 1 },
+            { name: 'Show Lead', order: 0 },
+          ],
+        },
+      });
+    }
+    if (pathname === '/tv/201/season/1') {
+      return send(200, {
+        season_number: 1,
+        name: 'Season 1',
+        episodes: [
+          { season_number: 1, episode_number: 1, name: 'Pilot', air_date: '2024-02-01', runtime: 42, vote_average: 8, overview: 'p' },
+          { season_number: 1, episode_number: 2, name: 'Two', air_date: '2024-02-08', runtime: 42, vote_average: 8, overview: 'q' },
+        ],
+      });
+    }
     if (pathname === '/trending/tv/week') return send(200, { results: [show(201, 'TMDB Show A'), show(202, 'TMDB Show B')] });
     if (pathname === '/tv/popular') return send(200, { results: [show(202, 'TMDB Show B'), show(203, 'TMDB Show C')] });
     if (pathname === '/tv/top_rated') return send(200, { results: [show(204, 'TMDB Show D')] });
@@ -143,6 +194,7 @@ test('home syncs all TMDB collections on cold start and repeat requests hit the 
   assert.deepEqual(homeCold.json.rows.map((r) => r.key), HOME_ROW_KEYS);
   assert.deepEqual(hits.slice().sort(), ALL_TMDB_ENDPOINTS);
   assert.ok(homeCold.json.rows.every((r) => r.items.every((i) => i.source === 'tmdb')));
+  assert.ok(homeCold.json.rows.every((r) => r.items.every((i) => !('cast' in i))));
   assert.deepEqual(homeCold.json.billboard.map((i) => i.title), ['TMDB Movie A', 'TMDB Movie B']);
 
   // Repeat Home inside the TTL does not touch TMDB.
@@ -248,4 +300,29 @@ test('Stremio resolve negative-caches definitive TMDB misses but not transient e
   const flaky2 = await s.post('/api/stremio/resolve', { type: 'movie', imdbId: 'tt0000002' });
   assert.equal(flaky2.status, 502);
   assert.equal(stremioFindHits.filter((x) => x === 'flaky').length, 2, 'transient failure retried');
+});
+
+test('TMDB detail captures top 10 unique cast names and prefers TV aggregate credits', async () => {
+  detailAppends.length = 0;
+  const s = new Session(srv.base);
+
+  const movie = await s.get('/api/titles/tmdb-movie-a-2024-m101');
+  assert.equal(movie.status, 200);
+  assert.deepEqual(movie.json.cast, [
+    'Cast 1', 'Cast 2', 'Cast 3', 'Cast 4', 'Cast 5',
+    'Cast 6', 'Cast 7', 'Cast 8', 'Cast 9', 'Cast 10',
+  ]);
+  assert.deepEqual(detailAppends.find((x) => x.path === '/movie/101'), {
+    path: '/movie/101',
+    append: 'videos,external_ids,credits',
+  });
+
+  const showDetail = await s.get('/api/titles/tmdb-show-a-2024-s201');
+  assert.equal(showDetail.status, 200);
+  assert.deepEqual(showDetail.json.cast, ['Show Lead', 'Show Second']);
+  assert.equal(
+    detailAppends.find((x) => x.path === '/tv/201')?.append,
+    'videos,external_ids,aggregate_credits,credits',
+  );
+  assert.equal(showDetail.json.episodes.length, 2);
 });

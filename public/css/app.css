@@ -1962,6 +1962,23 @@ textarea.input {
   max-width: 720px;
 }
 
+.detail-cast {
+  margin-top: 2px;
+  max-width: 720px;
+  color: #cfd4df;
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+
+.detail-cast-label {
+  margin-right: 8px;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
 .detail-actions {
   display: flex;
   flex-wrap: wrap;
@@ -1989,12 +2006,27 @@ textarea.input {
 /* ---------------------------------- episodes ---------------------------------- */
 
 .ep-list {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 10px;
 }
 
+.ep-list.is-scrollable {
+  overflow-y: auto;
+  padding-right: 6px;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--surface-3) transparent;
+  scrollbar-gutter: stable;
+}
+
+.ep-list.is-scrollable:focus-visible {
+  outline-offset: 4px;
+}
+
 .ep-card {
+  flex: 0 0 auto;
   display: flex;
   align-items: stretch;
   gap: 16px;

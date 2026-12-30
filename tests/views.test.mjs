@@ -274,3 +274,25 @@ test('home Stremio rows expose genre/search controls and Load more pagination', 
   assert.match(views, /fetchAddonMeta/);
   assert.match(views, /isGenericStremioId/);
 });
+
+test('title detail shows cast names and caps long seasons to a scrollable first 10 episodes', () => {
+  const detail = views.slice(views.indexOf('export function detailView'), views.indexOf('/* ---------------------------------- watch'));
+  assert.match(views, /const EPISODE_PREVIEW_COUNT = 10;/);
+  assert.match(detail, /detail\.cast/);
+  assert.match(detail, /class: 'detail-cast'/);
+  assert.match(detail, /class: 'detail-cast-label'/);
+  assert.match(detail, /const cards = listHost\.querySelectorAll\(':scope > \.ep-card'\);/);
+  assert.match(detail, /cards\.length <= EPISODE_PREVIEW_COUNT/);
+  assert.match(detail, /cards\[EPISODE_PREVIEW_COUNT - 1\]/);
+  assert.match(detail, /lastVisible\.offsetTop \+ lastVisible\.offsetHeight/);
+  assert.match(detail, /listHost\.style\.maxHeight = `\$\{maxHeight\}px`;/);
+  assert.match(detail, /new ResizeObserver\(scheduleEpisodeLimit\)/);
+  assert.match(detail, /listHost\.setAttribute\('role', 'region'\)/);
+  assert.match(detail, /listResizeObserver\.disconnect\(\)/);
+
+  const css = fs.readFileSync(new URL('../public/css/app.css', import.meta.url), 'utf8');
+  assert.match(css, /\.detail-cast\s*\{/);
+  assert.match(css, /\.ep-list\s*\{[^}]*position:\s*relative/);
+  assert.match(css, /\.ep-list\.is-scrollable\s*\{[^}]*overflow-y:\s*auto[^}]*scrollbar-gutter:\s*stable/);
+  assert.match(css, /\.ep-card\s*\{[^}]*flex:\s*0 0 auto/);
+});

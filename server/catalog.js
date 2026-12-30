@@ -112,9 +112,9 @@ export function upsertTitle(t) {
   run(
     `INSERT INTO titles (
        id, tmdb_id, imdb_id, type, slug, title, original_title, overview, tagline,
-       release_date, year, runtime, rating, votes, genres, poster_path, backdrop_path,
+       release_date, year, runtime, rating, votes, genres, cast_members, poster_path, backdrop_path,
        trailer_key, status, popularity, source, seasons_count, detail_synced_at, added_at
-     ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+     ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
      ON CONFLICT(id) DO UPDATE SET
        tmdb_id = excluded.tmdb_id,
        imdb_id = COALESCE(excluded.imdb_id, titles.imdb_id),
@@ -128,6 +128,7 @@ export function upsertTitle(t) {
        rating = excluded.rating,
        votes = excluded.votes,
        genres = CASE WHEN excluded.genres != '[]' THEN excluded.genres ELSE titles.genres END,
+       cast_members = CASE WHEN excluded.cast_members != '[]' THEN excluded.cast_members ELSE titles.cast_members END,
        poster_path = COALESCE(excluded.poster_path, titles.poster_path),
        backdrop_path = COALESCE(excluded.backdrop_path, titles.backdrop_path),
        trailer_key = COALESCE(excluded.trailer_key, titles.trailer_key),
@@ -149,6 +150,7 @@ export function upsertTitle(t) {
     Number(t.rating) || 0,
     Number(t.votes) || 0,
     JSON.stringify(t.genres || []),
+    JSON.stringify(Array.isArray(t.cast) ? t.cast : []),
     t.poster_path || null,
     t.backdrop_path || null,
     t.trailer_key || null,
@@ -201,6 +203,7 @@ export function serializeCard(row) {
 }
 
 export function serializeTitle(row) {
+  const cast = parseJson(row.cast_members, []);
   return {
     ...serializeCard(row),
     originalTitle: row.original_title,
@@ -212,6 +215,7 @@ export function serializeTitle(row) {
     tmdbId: row.tmdb_id,
     imdbId: row.imdb_id,
     addedAt: row.added_at,
+    cast: Array.isArray(cast) ? cast.filter((name) => typeof name === 'string' && name).slice(0, 10) : [],
   };
 }
 

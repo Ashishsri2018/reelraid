@@ -354,6 +354,7 @@ test('title detail serves movies and series with seasons and episodes', async ()
   assert.equal(movie.json.runtime, 15);
   assert.ok(movie.json.tagline.length > 0);
   assert.ok(movie.json.genres.includes('Animation'));
+  assert.deepEqual(movie.json.cast, ['Mira Vale', 'Tomas Reed', 'Nadia Frost']);
   assert.equal(movie.json.inWatchlist, false);
   assert.equal(movie.json.progress, null);
   assert.deepEqual(movie.json.seasons, []);
@@ -370,6 +371,7 @@ test('title detail serves movies and series with seasons and episodes', async ()
   const series = await s.get('/api/titles/pioneer-one-2011');
   assert.equal(series.status, 200);
   assert.equal(series.json.type, 'series');
+  assert.deepEqual(series.json.cast, ['Elena Marsh', 'Caleb Stone']);
   assert.equal(series.json.initialSeason, 1);
   assert.deepEqual(
     series.json.seasons.map((x) => ({ season: x.season, name: x.name, episodeCount: x.episodeCount })),

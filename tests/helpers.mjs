@@ -131,6 +131,7 @@ const FIXTURE_TITLES = [
     rating: 8.2,
     votes: 3980,
     genres: ['Animation', 'Fantasy', 'Adventure'],
+    cast: ['Mira Vale', 'Tomas Reed', 'Nadia Frost'],
     popularity: 92,
   },
   {
@@ -236,6 +237,7 @@ const FIXTURE_TITLES = [
     rating: 7.6,
     votes: 540,
     genres: ['Science Fiction', 'Drama', 'Mystery'],
+    cast: ['Elena Marsh', 'Caleb Stone'],
     popularity: 88,
     episodes: [
       {
@@ -319,9 +321,9 @@ export function seedCatalogFixture(dataDir) {
       const insertTitle = db.prepare(
         `INSERT INTO titles (
            id, tmdb_id, imdb_id, type, slug, title, original_title, overview, tagline,
-           release_date, year, runtime, rating, votes, genres, poster_path, backdrop_path,
+           release_date, year, runtime, rating, votes, genres, cast_members, poster_path, backdrop_path,
            trailer_key, status, popularity, source, seasons_count, detail_synced_at, added_at
-         ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 'Released', ?, 'tmdb', ?, ?, ?)`,
+         ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 'Released', ?, 'tmdb', ?, ?, ?)`,
       );
       const insertSeason = db.prepare(
         `INSERT INTO seasons (title_id, season, name, overview, air_date, episode_count, poster_path, synced_at)
@@ -349,6 +351,7 @@ export function seedCatalogFixture(dataDir) {
           t.rating,
           t.votes,
           JSON.stringify(t.genres),
+          JSON.stringify(t.cast || []),
           t.popularity,
           t.type === 'series' ? 1 : 0,
           now,

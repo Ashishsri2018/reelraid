@@ -1,10 +1,10 @@
-import { api, sendProgressBeacon } from './api.js?v=20261230-2';
+import { api, sendProgressBeacon } from './api.js?v=20261230-3';
 // player.js (92 KB) is loaded lazily by the watch view only — see ensurePlayer.
 // Download helpers live in ui.js so syncUnderbar does not need the player module.
 let playerModulePromise = null;
 function loadPlayerModule() {
   if (!playerModulePromise) {
-    playerModulePromise = import('./player.js?v=20261230-2').catch((err) => {
+    playerModulePromise = import('./player.js?v=20261230-3').catch((err) => {
       playerModulePromise = null;
       throw err;
     });
@@ -19,7 +19,7 @@ import {
   toggleFavoriteProvider,
   languageLabel,
   subtitleLanguageSummary,
-} from './prefs.js?v=20261230-2';
+} from './prefs.js?v=20261230-3';
 import {
   h,
   icon,
@@ -41,7 +41,7 @@ import {
   resumeTarget,
   watchTargetFor,
   progressLabel,
-} from './ui.js?v=20261230-2';
+} from './ui.js?v=20261230-3';
 import {
   STREMIO_CATALOG_FETCH_CONCURRENCY,
   activeStremioAddons,
@@ -56,8 +56,8 @@ import {
   planStremioStreams,
   selectStremioCatalogs,
   stremioProviderId,
-} from './stremio.js?v=20261230-2';
-import { createKeyedSwrCache, createSwrCache } from './swr-cache.js?v=20261230-2';
+} from './stremio.js?v=20261230-3';
+import { createKeyedSwrCache, createSwrCache } from './swr-cache.js?v=20261230-3';
 
 /* Home data is identical across returns to `/`; cache the last response so
  * navigating back from a title paints immediately instead of refetching
@@ -1504,6 +1504,8 @@ export function searchView(el, ctx, params = {}) {
 
 /* ---------------------------------- detail ---------------------------------- */
 
+const EPISODE_PREVIEW_COUNT = 10;
+
 export function detailView(el, ctx, params = {}) {
   const slug = String(params.slug || '');
   const ac = new AbortController();
@@ -1569,6 +1571,9 @@ function renderDetail(el, ctx, detail, isDisposed, signal = undefined, registerC
   if (detail.status && !['Released', 'Ended', 'Returning Series'].includes(detail.status)) {
     metaBits.push(detail.status);
   }
+  const castNames = (Array.isArray(detail.cast) ? detail.cast : [])
+    .map((name) => String(name || '').trim())
+    .filter(Boolean);
 
   /* ------------------------------- primary actions ------------------------------- */
 
@@ -1704,6 +1709,14 @@ function renderDetail(el, ctx, detail, isDisposed, signal = undefined, registerC
             )
           : null,
         h('p', { class: 'detail-overview' }, detail.overview || 'No overview yet.'),
+        castNames.length
+          ? h(
+              'p',
+              { class: 'detail-cast' },
+              h('span', { class: 'detail-cast-label' }, 'Cast'),
+              castNames.join(', '),
+            )
+          : null,
         h(
           'div',
           { class: 'detail-actions' },
@@ -1742,6 +1755,48 @@ function buildSeriesSection(detail, isDisposed, signal = undefined) {
   let loadSeq = 0;
 
   const listHost = h('div', { class: 'ep-list' });
+  let limitFrame = 0;
+  let listResizeObserver = null;
+
+  function clearEpisodeLimit() {
+    if (limitFrame) {
+      cancelAnimationFrame(limitFrame);
+      limitFrame = 0;
+    }
+    if (!listHost.classList.contains('is-scrollable') && !listHost.style.maxHeight) return;
+    listHost.classList.remove('is-scrollable');
+    listHost.style.maxHeight = '';
+    listHost.removeAttribute('tabindex');
+    listHost.removeAttribute('role');
+    listHost.removeAttribute('aria-label');
+  }
+
+  function applyEpisodeLimit() {
+    limitFrame = 0;
+    if (isDisposed()) return;
+    const cards = listHost.querySelectorAll(':scope > .ep-card');
+    if (cards.length <= EPISODE_PREVIEW_COUNT) {
+      clearEpisodeLimit();
+      return;
+    }
+    listHost.classList.add('is-scrollable');
+    const lastVisible = cards[EPISODE_PREVIEW_COUNT - 1];
+    const maxHeight = Math.ceil(lastVisible.offsetTop + lastVisible.offsetHeight);
+    if (maxHeight > 0) listHost.style.maxHeight = `${maxHeight}px`;
+    listHost.setAttribute('tabindex', '0');
+    listHost.setAttribute('role', 'region');
+    listHost.setAttribute('aria-label', `Episodes, showing first ${EPISODE_PREVIEW_COUNT} — scroll for more`);
+  }
+
+  function scheduleEpisodeLimit() {
+    if (limitFrame) cancelAnimationFrame(limitFrame);
+    limitFrame = requestAnimationFrame(applyEpisodeLimit);
+  }
+
+  if (typeof ResizeObserver !== 'undefined') {
+    listResizeObserver = new ResizeObserver(scheduleEpisodeLimit);
+    listResizeObserver.observe(listHost);
+  }
 
   async function loadSeason(n) {
     if (!Number.isFinite(n)) return;
@@ -1752,6 +1807,8 @@ function buildSeriesSection(detail, isDisposed, signal = undefined) {
       renderEpisodes();
       return;
     }
+    clearEpisodeLimit();
+    listHost.scrollTop = 0;
     mountKids(listHost, loadingEl('Loading episodes…'));
     try {
       const res = await api.season(detail.slug, n, signal);
@@ -1760,6 +1817,7 @@ function buildSeriesSection(detail, isDisposed, signal = undefined) {
       renderEpisodes();
     } catch (err) {
       if (isDisposed() || seq !== loadSeq) return;
+      clearEpisodeLimit();
       mountKids(listHost, h('p', { class: 'form-error' }, err.message || 'Could not load that season.'));
     }
   }
@@ -1840,11 +1898,14 @@ function buildSeriesSection(detail, isDisposed, signal = undefined) {
   }
 
   function renderEpisodes() {
+    clearEpisodeLimit();
+    listHost.scrollTop = 0;
     if (!episodes.length) {
       mountKids(listHost, h('p', { class: 'muted-note' }, 'No episodes listed for this season yet.'));
       return;
     }
     mountKids(listHost, episodes.map(epRow));
+    scheduleEpisodeLimit();
   }
 
   renderEpisodes();
@@ -1863,6 +1924,14 @@ function buildSeriesSection(detail, isDisposed, signal = undefined) {
     ),
     cleanup: () => {
       if (seasonMenu) seasonMenu.close();
+      if (listResizeObserver) {
+        listResizeObserver.disconnect();
+        listResizeObserver = null;
+      }
+      if (limitFrame) {
+        cancelAnimationFrame(limitFrame);
+        limitFrame = 0;
+      }
     },
   };
 }
