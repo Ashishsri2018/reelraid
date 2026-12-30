@@ -738,3 +738,20 @@ Running log of changes shipped each session.
 
 - AIO's search anime catalogs (`anime.movie`/`anime.series`) are normalized but still skipped on home because they require `search`; search/calendar/similar movie/series catalogs remain skipped as before. `showInHome` is not honored (TVDB Trending with `showInHome: false` continues to render).
 - Existing stored AIO addons do not automatically gain the two anime catalogs (older normalization dropped them); click **Refresh** on the addon in Settings. No push/deploy.
+
+## 2026-12-30 — Generic Stremio ids are fallback-only (AIO MAL card fixes)
+
+### What changed
+
+- **Client (`public/js/views.js`)** — `openStremioItem` builds `type`/`imdbId`/`tmdbId` first and sets `genericId` only when neither IMDb nor TMDB id is present, so AIO MAL cards (`id: "mal:5114"` with `imdb_id: tt1355642`, `_tmdbId: 31911`) no longer post the unsupported wrapper namespace alongside usable ids.
+- **Server (`server/catalog.js`)** — `resolveStremioTitle` still validates the `genericId` shape but only enforces the namespace allowlist (`tvdb:` series only; `mal:`/`kitsu:` → `400 unsupported_id`) when no IMDb/TMDB id was supplied; valid IMDb/TMDB ids take precedence.
+- **Tests/docs/release** — added combined-ID regression cases in `tests/api.test.mjs` and client generic-gating assertion in `tests/views.test.mjs`; documented fallback-only generic semantics in `README.md`, `architecture.md`, `known-issues.md`, `AGENTS.md`; bumped `?v=20261230-5` → `?v=20261230-6`.
+
+### Verification
+
+- `npm test` **254/254 pass**; `git diff --check` clean.
+- Live Playwright AIO FMA repro (`/tmp/opencode/check-click-mal.mjs`): request is now `{"type":"series","imdbId":"tt1355642","tmdbId":31911}` with no `genericId`; against the TMDB-disabled test server the error is `503 tmdb_unavailable` instead of `400 unsupported_id` (with TMDB configured it resolves/imports normally).
+
+### Decisions / open follow-ups
+
+- Genuinely ID-less MAL/Kitsu items still try addon `/meta` then fail with `400 unsupported_id`; title+year TMDB search fallback is not implemented. No push/deploy yet.

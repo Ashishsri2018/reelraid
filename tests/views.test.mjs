@@ -274,6 +274,7 @@ test('home Stremio rows reuse custom menus, expand to multiline and hide Load mo
   assert.match(views, /fetchAddonMeta/);
   assert.match(views, /isGenericStremioId/);
   assert.match(views, /if \(!payload\.imdbId && !payload\.tmdbId && genericId\)/);
+  assert.match(views, /const genericId =\s*!payload\.imdbId && !payload\.tmdbId/);
   assert.match(views, /let meta = null;[\s\S]{0,500}fetchAddonMeta/);
   assert.match(views, /meta\?\.ok && meta\.item && \(meta\.item\.imdbId \|\| meta\.item\.tmdbId\)/);
 

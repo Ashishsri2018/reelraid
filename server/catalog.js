@@ -1113,17 +1113,20 @@ export async function resolveStremioTitle({ type, imdbId = '', tmdbId = null, ge
   const tmdbNum = tmdbId === null || tmdbId === undefined || tmdbId === '' ? null : toInt(tmdbId, null);
   const generic = String(genericId || '').trim().toLowerCase();
   const genericMatch = /^([a-z][a-z0-9-]*):(\d{1,12})$/.exec(generic);
-  const genericNs = genericMatch ? genericMatch[1] : '';
-  const tvdbNum = genericNs === 'tvdb' ? Number(genericMatch[2]) : null;
   if (imdb && !/^tt\d{5,12}$/.test(imdb)) throw new ApiError(400, 'bad_request', 'imdbId must look like tt1234567.');
   if (tmdbNum !== null && tmdbNum <= 0) throw new ApiError(400, 'bad_request', 'tmdbId must be a positive integer.');
   if (generic && !genericMatch) throw new ApiError(400, 'bad_request', 'genericId must look like tvdb:12345.');
-  if (genericMatch && STREMIO_GENERIC_UNSUPPORTED.has(genericNs)) {
+  // A generic id is only a fallback: when an IMDb or TMDB id is supplied, use it
+  // and ignore wrapper namespaces (e.g. mal:5114 + tt1355642) that TMDB cannot map.
+  const useGeneric = !imdb && tmdbNum === null && Boolean(genericMatch);
+  const genericNs = useGeneric ? genericMatch[1] : '';
+  if (useGeneric && STREMIO_GENERIC_UNSUPPORTED.has(genericNs)) {
     throw new ApiError(400, 'unsupported_id', `Stremio ${genericNs}: ids cannot be matched to TMDB titles yet.`);
   }
-  if (genericMatch && genericNs !== 'tvdb') {
+  if (useGeneric && genericNs !== 'tvdb') {
     throw new ApiError(400, 'unsupported_id', `Stremio ${genericNs}: ids are not supported.`);
   }
+  const tvdbNum = useGeneric && genericNs === 'tvdb' ? Number(genericMatch[2]) : null;
   if (tvdbNum !== null && (!Number.isInteger(tvdbNum) || tvdbNum <= 0)) {
     throw new ApiError(400, 'bad_request', 'genericId must look like tvdb:12345.');
   }

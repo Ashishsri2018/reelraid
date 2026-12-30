@@ -813,6 +813,28 @@ test('Stremio resolve maps catalog ids to local titles and validates input', asy
   assert.equal(imdbPreferred.status, 200);
   assert.equal(imdbPreferred.json.slug, 'stremio-local-987654');
 
+  // A wrapper generic id must not veto actionable IMDb/TMDB ids (AIO MAL cards
+  // can post mal:5114 alongside tt1355642/_tmdbId 31911).
+  for (const body of [
+    { type: 'movie', imdbId: 'TT9876543', genericId: 'mal:5114' },
+    { type: 'series', tmdbId: 987655, genericId: 'kitsu:123' },
+  ]) {
+    const res = await s.post('/api/stremio/resolve', body);
+    assert.equal(res.status, 200, JSON.stringify(body));
+  }
+  const combinedImdb = await s.post('/api/stremio/resolve', {
+    type: 'movie',
+    imdbId: 'TT9876543',
+    genericId: 'mal:5114',
+  });
+  assert.equal(combinedImdb.json.slug, 'stremio-local-987654');
+  const combinedTmdb = await s.post('/api/stremio/resolve', {
+    type: 'series',
+    tmdbId: 987655,
+    genericId: 'kitsu:123',
+  });
+  assert.equal(combinedTmdb.json.slug, 'stremio-local-series-987655');
+
   const cached = await s.post('/api/stremio/resolve', { type: 'movie', imdbId: 'tt9876569' });
   assert.equal(cached.status, 200);
   assert.equal(cached.json.slug, 'stremio-cache-987656');
