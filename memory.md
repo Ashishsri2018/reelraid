@@ -1,6 +1,6 @@
 # Memory
 
-Running session log; condensed history. Current contracts: `architecture.md`, `README.md`, `known-issues.md`.
+Running session log; condensed history. Current contracts: `architecture.md`, `README.md`, `configuration.md`, `providers.md`, `api.md`, `known-issues.md`.
 
 ## 2026-12-28
 
@@ -53,6 +53,8 @@ Running session log; condensed history. Current contracts: `architecture.md`, `R
 - **Stremio genre menu rule (`?v=20261230-10`)** — Declared `All` first/selected; else manifest default genre (matching real option) else first declared genre; else no menu (placeholder-only hidden). Optional rows now send selected default/first genre instead of synthetic All/bare; single real option still shows menu; required zero-option keeps hidden `genre=All` fallback. Tests/smokes/docs updated. Commit only.
 - **Docs compaction** — Distilled all repo docs (~380 KB → ~130 KB); added "keep docs concise/short" rule to `AGENTS.md`; no code changes.
 - **Logic-audit fixes (`?v=20261230-10`, batches A–E)** — Fixed all Tier-1/2 findings from `/tmp/opencode/reelraid-logic-audit.md` (report saved there, not in memory): cross-season next-ep, CW distinct-title window, status COALESCE, transaction BEGIN poison, atomic importTmdb, stale season/episode deletion, malformed-TMDB rejection, Stremio mismatch guard, token class b:1 + path-proxy transplant, longest-suffix registrable domain, hop-scoped auth headers, dispatcher fail-closed, deferred pinned-agent destroy, HEAD/gzip/paused-watchdog/concurrency caps, transient check/probe failures uncached, multi-CSP framing, DASH nested BaseURL + SubNumber/%-[format]/`$$`, player battery consolidation + teardown flush + stall-clock split + recovery refill gate + saver uncap/DASH cap + consent cancel paths, admin epoch/refresh sequencing/modal abort, modal trap + menu focus, SWR poisoning/paged-overwrite, cross-tab prefs, scroll/paged browse restore, Stremio generic-id cache key + alt-id-after-enrich + timeout-partial + SRT sidecars + probe HTML rejection + candidate header scoping + LRU promotion. Regression tests added (db.test.mjs, cross-season CW, DASH nested/SubNumber, path-token transplant); codified-behavior tests updated. Deferred niceties: full-widget focus restore beyond tabs/menus, server-side aggregator (rejected in features-gap.md).
+
+- **README rewrite (`2026-12-30`)** — `README.md` rewritten human-friendly/concise (overview, quick start, setup, features, disclaimer); technical sections moved to new `configuration.md` (env/Docker/build), `providers.md` (seeded embeds table, provider fields, stream/WAF checks), `api.md` (catalog, player/prefs, Stremio protocol, signed proxy, admin, API tables, routes/CSP, tests/layout). `AGENTS.md` doc pointers + `.env.example` seed count (23/4 batches) updated. Docs only.
 
 ## Open notes
 
