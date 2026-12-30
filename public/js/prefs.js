@@ -7,7 +7,7 @@ import {
   STREMIO_TIMEOUT_DEFAULT,
   cleanStoredAddons,
   normalizeStremioTimeout,
-} from './stremio.js?v=20261230-9';
+} from './stremio.js?v=20261230-10';
 
 export const PREFS_KEY = 'rr_prefs_v1';
 
@@ -138,14 +138,24 @@ function storageKey(store) {
   return store && (typeof store === 'object' || typeof store === 'function') ? store : null;
 }
 
+function attachPersisted(prefs, persisted) {
+  try {
+    Object.defineProperty(prefs, '_persisted', { value: persisted, enumerable: false, writable: true, configurable: true });
+  } catch {
+    /* frozen prefs object — flag is advisory only */
+  }
+  return prefs;
+}
+
 export function readPrefs(storage) {
   const store = resolveStorage(storage);
   const key = storageKey(store);
   if (key && memoryPrefsByStorage.has(key)) {
-    return normalizePrefs(memoryPrefsByStorage.get(key));
+    // Overlay writes never reached storage: keep _persisted=false visible.
+    return attachPersisted(normalizePrefs(memoryPrefsByStorage.get(key)), false);
   }
   if (!key && unavailableStoragePrefs) {
-    return normalizePrefs(unavailableStoragePrefs);
+    return attachPersisted(normalizePrefs(unavailableStoragePrefs), false);
   }
   if (!store) return normalizePrefs(null);
   try {
@@ -175,8 +185,7 @@ export function writePrefs(prefs, storage) {
     unavailableStoragePrefs = normalized;
   }
   // Non-enumerable so deep-equal/JSON round-trips stay clean (L34).
-  Object.defineProperty(normalized, '_persisted', { value: persisted, enumerable: false, writable: true, configurable: true });
-  return normalized;
+  return attachPersisted(normalized, persisted);
 }
 
 /** True when the last writePrefs/savePrefs actually reached storage. */
@@ -187,6 +196,29 @@ export function prefsPersisted(prefs) {
 export function loadPrefs() {
   return readPrefs();
 }
+
+// Cross-tab sync: storage events fire only in OTHER tabs, so re-broadcasting
+// rr:prefs-changed here cannot loop. Without this a Watch/Home tab keeps stale
+// favorites/addons until remount.
+let prefsStorageListenerBound = false;
+function bindPrefsStorageListener() {
+  if (prefsStorageListenerBound) return;
+  prefsStorageListenerBound = true;
+  try {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+    window.addEventListener('storage', (e) => {
+      if (!e || e.key !== PREFS_KEY) return;
+      try {
+        window.dispatchEvent(new CustomEvent('rr:prefs-changed', { detail: readPrefs() }));
+      } catch {
+        /* broadcast is best-effort */
+      }
+    });
+  } catch {
+    /* storage events unsupported */
+  }
+}
+bindPrefsStorageListener();
 
 /** Merges a partial update, persists it, and broadcasts `rr:prefs-changed` to open views. */
 export function savePrefs(patch) {

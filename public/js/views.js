@@ -1,10 +1,10 @@
-import { api, sendProgressBeacon } from './api.js?v=20261230-9';
+import { api, sendProgressBeacon } from './api.js?v=20261230-10';
 // player.js (92 KB) is loaded lazily by the watch view only — see ensurePlayer.
 // Download helpers live in ui.js so syncUnderbar does not need the player module.
 let playerModulePromise = null;
 function loadPlayerModule() {
   if (!playerModulePromise) {
-    playerModulePromise = import('./player.js?v=20261230-9').catch((err) => {
+    playerModulePromise = import('./player.js?v=20261230-10').catch((err) => {
       playerModulePromise = null;
       throw err;
     });
@@ -19,7 +19,7 @@ import {
   toggleFavoriteProvider,
   languageLabel,
   subtitleLanguageSummary,
-} from './prefs.js?v=20261230-9';
+} from './prefs.js?v=20261230-10';
 import {
   h,
   icon,
@@ -29,6 +29,7 @@ import {
   closeMenuSelects,
   downloadFileName,
   downloadFileTarget,
+  isSafeMediaUrl,
   cardEl,
   rowSection,
   loadingEl,
@@ -42,7 +43,7 @@ import {
   resumeTarget,
   watchTargetFor,
   progressLabel,
-} from './ui.js?v=20261230-9';
+} from './ui.js?v=20261230-10';
 import {
   STREMIO_CATALOG_FETCH_CONCURRENCY,
   STREMIO_MAX_CATALOG_ITEMS,
@@ -58,8 +59,8 @@ import {
   planStremioStreams,
   selectStremioCatalogs,
   stremioProviderId,
-} from './stremio.js?v=20261230-9';
-import { createKeyedSwrCache, createSwrCache } from './swr-cache.js?v=20261230-9';
+} from './stremio.js?v=20261230-10';
+import { createKeyedSwrCache, createSwrCache } from './swr-cache.js?v=20261230-10';
 
 /* Home data is identical across returns to `/`; cache the last response so
  * navigating back from a title paints immediately instead of refetching
@@ -71,13 +72,15 @@ function homeCacheSig(home, list) {
   return `${JSON.stringify(home)}\n${JSON.stringify(list)}`;
 }
 
-/** Applies a mutation to the cached `/api/list` snapshot and refreshes its signature. */
+/** Applies a mutation to the cached `/api/list` snapshot and refreshes its signature.
+ *  Preserves the original fetch timestamp: a local mutation must not make a
+ *  stale snapshot "fresh" again and suppress revalidation. */
 function updateCachedListEntries(mutator) {
   const cached = homeDataCache.peek();
   if (!cached || !cached.value || typeof cached.value !== 'object') return;
   const { home, list } = cached.value;
   if (!list || typeof list !== 'object') return;
-  if (mutator(list)) homeDataCache.set({ home, list }, homeCacheSig(home, list));
+  if (mutator(list)) homeDataCache.set({ home, list }, homeCacheSig(home, list), cached.at);
 }
 
 // Progress writes happen while leaving a watch page (player.destroy flushes a
@@ -86,20 +89,28 @@ function updateCachedListEntries(mutator) {
 // snapshot so returning home never repaints stale Continue Watching entries.
 const PROGRESS_FLUSH_WAIT_MS = 3000;
 const pendingProgressWrites = new Set();
+const pendingFinalProgressWrites = new Set();
 
 function invalidateHomeCache() {
   homeDataCache.clear();
 }
 
-function trackProgressWrite(promise) {
+function trackProgressWrite(promise, isFinal = false) {
+  const bucket = isFinal ? pendingFinalProgressWrites : pendingProgressWrites;
   const tracked = Promise.resolve(promise)
     .catch(() => {})
-    .finally(() => pendingProgressWrites.delete(tracked));
-  pendingProgressWrites.add(tracked);
+    .finally(() => bucket.delete(tracked));
+  bucket.add(tracked);
   return tracked;
 }
 
 async function waitForProgressWrites() {
+  // Final flushes (pause/hide/destroy) are awaited without the cap: rendering
+  // with a pre-save position is worse than waiting for the last write, which
+  // is normally one fast request. Throttled mid-playback saves keep the cap.
+  while (pendingFinalProgressWrites.size) {
+    await Promise.allSettled([...pendingFinalProgressWrites]);
+  }
   if (!pendingProgressWrites.size) return;
   const all = (async () => {
     while (pendingProgressWrites.size) {
@@ -522,7 +533,9 @@ function buildBillboard(slides) {
     if (!pageVisible) return;
     const img = slideEl.querySelector('img[data-src]');
     if (!img) return;
-    img.src = img.getAttribute('data-src');
+    const src = img.getAttribute('data-src');
+    if (!isSafeMediaUrl(src)) return; // data-src bypasses h()'s src guard
+    img.src = src;
     img.removeAttribute('data-src');
     img.loading = 'eager';
   }
@@ -634,6 +647,9 @@ export function homeView(el, ctx) {
   let pageVisible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
   let deferredDefaultHome = false;
   let deferredStremioRows = false;
+  let loadMoreAc = null; // in-flight Load-more abort (hidden-tab quietness)
+  let deferredLoadMoreRow = null; // row whose Load-more was aborted by hiding
+  let loadMoreResumeFn = null; // set by renderStremioHomeRows (closure scope)
   // Per-row catalog extras (cache key -> { genre, search }): viewer picks persist
   // only for this home mount; pagination and expanded-row state live beside the
   // rendered rows so re-renders and Load more keep them.
@@ -648,13 +664,21 @@ export function homeView(el, ctx) {
     pageVisible = nowVisible;
     if (!pageVisible) {
       // Stop queued home catalog fetches while hidden; they restart on return.
+      if (loadMoreAc && !loadMoreAc.signal.aborted) {
+        deferredLoadMoreRow = deferredLoadMoreRow || loadMoreAc.row || null;
+        loadMoreAc.abort();
+      }
       if (stremioFetchAc && !stremioFetchAc.signal.aborted) {
         deferredStremioRows = true;
         stremioFetchAc.abort();
       }
       return;
     }
-    if (deferredStremioRows) renderStremioHomeRows();
+    if (deferredLoadMoreRow && loadMoreResumeFn) {
+      const row = deferredLoadMoreRow;
+      deferredLoadMoreRow = null;
+      loadMoreResumeFn(row);
+    } else if (deferredStremioRows) renderStremioHomeRows();
     else if (deferredDefaultHome) loadDefaultHome();
   }
 
@@ -673,8 +697,15 @@ export function homeView(el, ctx) {
   }
 
   function stremioHomeSig(prefs) {
+    // Include version + catalog list: a same-URL Refresh that changes catalogs
+    // must change the signature or the mounted home never re-renders.
     const addons = prefs.stremioAddons
-      .map((a) => `${a.enabled === true ? '1' : '0'}:${a.url}`)
+      .map((a) => {
+        const cats = (Array.isArray(a.catalogs) ? a.catalogs : [])
+          .map((c) => `${c.type}:${c.id}:${c.name || ''}`)
+          .join(',');
+        return `${a.enabled === true ? '1' : '0'}:${a.url}@${a.version || ''}#${cats}`;
+      })
       .join('\n');
     return `${prefs.stremioEnabled === true ? '1' : '0'}\n${addons}`;
   }
@@ -735,7 +766,9 @@ export function homeView(el, ctx) {
       setStremioNote(`“${item.title}” has no IMDb or TMDB id in the catalog, so it cannot be matched.`);
       return;
     }
-    const cacheKey = `${item.type}:${item.imdbId || ''}:${item.tmdbId ?? ''}`;
+    // Include genericId: tvdb-only items of the same type otherwise collide
+    // on "series::" and the second click opens the first resolved title.
+    const cacheKey = `${item.type}:${payload.imdbId || ''}:${payload.tmdbId ?? ''}:${payload.genericId || ''}`;
     node.classList.add('is-loading');
     node.setAttribute('aria-busy', 'true');
     try {
@@ -820,6 +853,7 @@ export function homeView(el, ctx) {
                 removing = true;
                 try {
                   await api.removeProgress(it.id);
+                  if (disposed) return;
                   continueNodes.get(it.id)?.remove();
                   continueNodes.delete(it.id);
                   toast(`Removed “${it.title}” from Continue Watching.`, 'ok');
@@ -831,6 +865,7 @@ export function homeView(el, ctx) {
                     return cachedList.continue.length !== before;
                   });
                 } catch (err) {
+                  if (disposed || err?.name === 'AbortError') return;
                   toast(err.message || 'Could not remove progress.', 'error');
                 } finally {
                   removing = false;
@@ -911,6 +946,7 @@ export function homeView(el, ctx) {
       if (disposed) return;
       let home;
       let list = { continue: [] };
+      let listOk = true;
       try {
         const [homeRes, listRes] = await Promise.all([
           usePrefetch ? prefetch.home : api.home(ac.signal),
@@ -918,6 +954,7 @@ export function homeView(el, ctx) {
             ? prefetch.list
             : api.list(ac.signal).catch((err) => {
                 if (err?.name !== 'AbortError') console.warn('[home] list fetch failed', err);
+                listOk = false;
                 return { continue: [] };
               }),
         ]);
@@ -934,7 +971,9 @@ export function homeView(el, ctx) {
       }
       if (disposed) return;
       const sig = homeCacheSig(home, list);
-      homeDataCache.set({ home, list }, sig);
+      // A failed list fetch paints degraded (empty CW) but must not be cached
+      // as fresh for 15s — the next visit revalidates instead of hiding CW.
+      if (listOk) homeDataCache.set({ home, list }, sig);
       if (!defaultHomeHasContent || sig !== currentHomeSig) {
         currentHomeSig = sig;
         paintDefaultHome(home, list);
@@ -1172,12 +1211,13 @@ export function homeView(el, ctx) {
       return { sections, failures };
     }
 
+    loadMoreResumeFn = loadMoreStremioRow;
     async function loadMoreStremioRow(row) {
       const baseKey = rowBaseKey(row);
       const st = stremioRowState.get(baseKey);
       if (!st || st.busy || !st.hasMore) return;
       if (!pageVisible) {
-        deferredStremioRows = true;
+        deferredLoadMoreRow = row;
         return;
       }
       st.busy = true;
@@ -1190,10 +1230,25 @@ export function homeView(el, ctx) {
         entry.moreBtn.disabled = true;
         entry.moreBtn.textContent = 'Loading…';
       }
+      // Per-load controller chained to view+reload signals with cleanup on
+      // settle (anySignal's fallback would accumulate listeners on reloadAc).
+      const mine = new AbortController();
+      mine.row = row;
+      loadMoreAc = mine;
+      const chainAbort = () => mine.abort();
+      for (const parent of [ac.signal, reloadAc.signal]) {
+        if (parent.aborted) mine.abort();
+        else parent.addEventListener?.('abort', chainAbort, { once: true });
+      }
+      const unchain = () => {
+        for (const parent of [ac.signal, reloadAc.signal]) {
+          try { parent.removeEventListener?.('abort', chainAbort); } catch { /* ignore */ }
+        }
+        if (loadMoreAc === mine) loadMoreAc = null;
+      };
       try {
-        const signal2 = anySignal([ac.signal, reloadAc.signal]);
         const res = await fetchCatalogPage(row.addon, row.catalog, {
-          signal: signal2,
+          signal: mine.signal,
           extras: { genre: st.genre || '', search: st.search || '', skip: st.nextSkip || 0 },
         });
         if (disposed || reloadAc.signal.aborted) return;
@@ -1233,6 +1288,7 @@ export function homeView(el, ctx) {
           paintStremioOutput();
         }
       } finally {
+        unchain();
         st.busy = false;
         const entry2 = stremioRowSections.get(baseKey);
         if (entry2?.moreBtn) {
@@ -1290,9 +1346,16 @@ export function homeView(el, ctx) {
         for (const { row, key, res } of results) {
           if (!res) continue;
           if (res.ok) {
-            stremioCatalogCache.set(key, res);
-            resultsByKey.set(key, res);
             const st = stremioRowState.get(rowBaseKey(row));
+            if (st?.paged) {
+              // Never overwrite a Load-more-accumulated page with page 1.
+              const cumulative = { ok: true, items: st.items, hasMore: st.hasMore, nextSkip: st.nextSkip };
+              stremioCatalogCache.set(key, cumulative);
+              resultsByKey.set(key, cumulative);
+            } else {
+              stremioCatalogCache.set(key, res);
+              resultsByKey.set(key, res);
+            }
             // Fresh pages replace cache-hydrated first pages, but never truncate
             // a row the viewer already paged with Load more.
             if (st && !st.paged) {
@@ -1357,10 +1420,14 @@ export function browseView(el, ctx, params = {}) {
   const section = BROWSE_SECTIONS[type];
   const noun = section.noun;
   const basePath = section.basePath;
+  const initialPage = (() => {
+    const n = Number(params.page);
+    return Number.isInteger(n) && n >= 1 && n <= 10000 ? n : 1;
+  })();
   const state = {
     genre: String(params.genre || '').trim(),
     sort: SORT_KEYS.has(params.sort) ? params.sort : 'popular',
-    page: 1,
+    page: initialPage,
     pages: 1,
   };
   let disposed = false;
@@ -1406,6 +1473,7 @@ export function browseView(el, ctx, params = {}) {
     const sp = new URLSearchParams();
     if (state.genre) sp.set('genre', state.genre);
     if (state.sort !== 'popular') sp.set('sort', state.sort);
+    if (state.page > 1) sp.set('page', String(state.page));
     const query = sp.toString();
     ctx.setUrl(`${basePath}${query ? `?${query}` : ''}`);
   }
@@ -1463,7 +1531,7 @@ export function browseView(el, ctx, params = {}) {
   }
 
   async function load(reset, targetPage = null) {
-    if (reset) state.page = 1;
+    if (reset) state.page = targetPage ?? 1;
     else if (targetPage !== null && targetPage !== undefined) state.page = targetPage;
     const seq = ++reqSeq;
     if (currentAc) currentAc.abort();
@@ -1487,6 +1555,7 @@ export function browseView(el, ctx, params = {}) {
       if (disposed || seq !== reqSeq) return;
       state.page = data.page;
       state.pages = data.pages;
+      syncUrl();
       countEl.textContent = `${data.total} title${data.total === 1 ? '' : 's'}`;
       const cards = data.items.map((it) => cardEl(it));
       if (reset) {
@@ -1540,7 +1609,7 @@ export function browseView(el, ctx, params = {}) {
   });
 
   (async () => {
-    const [genresRes] = await Promise.allSettled([api.genres(type, genresAc.signal), load(true)]);
+    const [genresRes] = await Promise.allSettled([api.genres(type, genresAc.signal), load(true, initialPage)]);
     if (disposed) return;
     genreData = genresRes.status === 'fulfilled' ? genresRes.value.genres || [] : [];
     renderChips();
@@ -1734,6 +1803,7 @@ function renderDetail(el, ctx, detail, isDisposed, signal = undefined, registerC
     listBtn.disabled = true;
     try {
       const res = await api.toggleWatchlist(detail.id);
+      if (isDisposed()) return;
       inList = Boolean(res.inWatchlist);
       paintListBtn();
       toast(
@@ -1741,6 +1811,7 @@ function renderDetail(el, ctx, detail, isDisposed, signal = undefined, registerC
         'ok',
       );
     } catch (err) {
+      if (isDisposed() || err?.name === 'AbortError') return;
       toast(err.message || 'Could not update My List.', 'error');
     } finally {
       listBtn.disabled = false;
@@ -1872,6 +1943,7 @@ function buildSeriesSection(detail, isDisposed, signal = undefined) {
   let currentSeason = detail.initialSeason ?? seasons[0]?.season ?? 1;
   let episodes = currentSeason === detail.initialSeason ? detail.episodes || [] : [];
   let loadSeq = 0;
+  let seasonLoadAc = null; // per-season-load abort (previous load cancelled on switch)
 
   const listHost = h('div', { class: 'ep-list' });
   let limitFrame = 0;
@@ -1929,8 +2001,16 @@ function buildSeriesSection(detail, isDisposed, signal = undefined) {
     clearEpisodeLimit();
     listHost.scrollTop = 0;
     mountKids(listHost, loadingEl('Loading episodes…'));
+    // Abort the previous season fetch instead of letting parallel loads race;
+    // chain the view signal manually so the listener is removed on settle.
+    try { seasonLoadAc?.abort(); } catch { /* ignore */ }
+    const mine = new AbortController();
+    seasonLoadAc = mine;
+    const onViewAbort = () => mine.abort(signal?.reason);
+    if (signal?.aborted) mine.abort(signal.reason);
+    else signal?.addEventListener?.('abort', onViewAbort, { once: true });
     try {
-      const res = await api.season(detail.slug, n, signal);
+      const res = await api.season(detail.slug, n, mine.signal);
       if (isDisposed() || seq !== loadSeq) return;
       episodes = res.episodes || [];
       renderEpisodes();
@@ -1938,6 +2018,8 @@ function buildSeriesSection(detail, isDisposed, signal = undefined) {
       if (isDisposed() || seq !== loadSeq) return;
       clearEpisodeLimit();
       mountKids(listHost, h('p', { class: 'form-error' }, err.message || 'Could not load that season.'));
+    } finally {
+      try { signal?.removeEventListener?.('abort', onViewAbort); } catch { /* ignore */ }
     }
   }
 
@@ -2840,7 +2922,9 @@ export function watchView(el, ctx, params = {}) {
             },
             icon('refresh', 16),
           );
+          reloadBtn.disabled = reloading;
           reloadBtn.addEventListener('click', () => {
+            if (entry.state === 'pending') return; // already reloading; don't restart the batch
             reloadStremioAddon(entry.addon.url);
           });
           const favBtn = h(
@@ -3130,38 +3214,49 @@ export function watchView(el, ctx, params = {}) {
       (async () => {
         let res;
         try {
-          res = await fetchStreamsFromAddon(addon, {
-            type: plan.type,
-            // Each addon asks for the id prefix it supports (IMDb or TMDB); fall back to
-            // the plan-level id for callers/tests that pass a plain addon. When the
-            // preferred prefix answers with no streams, the addon's other supported
-            // prefixes (streamAltIds) are tried under the same deadline.
-            id: addon.streamId || plan.id,
-            altIds: addon.streamAltIds,
-            signal: controller.signal,
-            // The per-addon controller timer is the single deadline for fetch + enrichment;
-            // disable the default 15 s fetch timer so it cannot cut a 5–180 s pref short.
-            timeoutMs: 0,
-            // Copy so the addon's own dedupe doesn't consume entries before the shared set sees them.
-            seenUrls,
-          });
-          if (res.ok && Array.isArray(res.sources) && res.sources.length) {
-            // Keep the per-addon timer running until proxy signing / page resolution completes.
-            const prepared = await enrichStremioSources(res.sources, { signal: controller.signal });
-            if (!prepared.ok) {
+          // Try each supported id prefix under the same deadline: preferred,
+          // then altIds. Alt fallbacks now also engage when every preferred-id
+          // link dies in enrichment (previously gated on fetch success only).
+          const tryIds = [...new Set([addon.streamId || plan.id, ...(addon.streamAltIds || [])].filter(Boolean))];
+          res = { ok: false, code: 'empty', error: 'Addon returned no streams.' };
+          for (const tryId of tryIds) {
+            if (controller.signal.aborted) {
               res = {
                 ok: false,
-                aborted: prepared.aborted === true,
-                code: prepared.code,
-                error: prepared.error,
+                aborted: controller.signal.reason !== 'stremio-timeout',
+                code: controller.signal.reason === 'stremio-timeout' ? 'timeout' : 'aborted',
+                error: 'Addon request cancelled.',
               };
-            } else {
+              break;
+            }
+            const fetched = await fetchStreamsFromAddon(addon, {
+              type: plan.type,
+              id: tryId,
+              altIds: [],
+              signal: controller.signal,
+              // The per-addon controller timer is the single deadline for fetch + enrichment;
+              // disable the default 15 s fetch timer so it cannot cut a 5–180 s pref short.
+              timeoutMs: 0,
+              // Fresh copy per id so the addon's own dedupe doesn't consume entries before the shared set sees them.
+              seenUrls: new Set(seenUrls),
+            });
+            if (!fetched.ok || !Array.isArray(fetched.sources) || !fetched.sources.length) {
+              res = fetched;
+              continue;
+            }
+            // Keep the per-addon timer running until proxy signing / page resolution completes.
+            const prepared = await enrichStremioSources(fetched.sources, { signal: controller.signal });
+            if (prepared.ok && prepared.sources.length) {
               res = {
-                ...res,
+                ...fetched,
                 sources: prepared.sources,
                 ...(prepared.partialError ? { partialError: prepared.partialError } : {}),
               };
+              break;
             }
+            res = prepared.ok
+              ? { ...fetched, sources: [] }
+              : { ok: false, aborted: prepared.aborted === true, code: prepared.code, error: prepared.error };
           }
         } catch (err) {
           res = { ok: false, error: 'Could not prepare the addon streams.', code: 'error', aborted: false };
@@ -3409,7 +3504,7 @@ export function watchView(el, ctx, params = {}) {
             }
             // In-page saves (including player.destroy during SPA navigation) stay
             // awaitable so the next home/list request sees the updated progress.
-            trackProgressWrite(api.saveProgress(payload));
+            trackProgressWrite(api.saveProgress(payload), meta?.final === true);
           },
           onSourceChange: (idx, changedSource, meta = {}) => {
             activeSourceIndex = idx;

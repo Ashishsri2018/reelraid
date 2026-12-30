@@ -53,7 +53,7 @@ Third-party embed/player/proxy/Stremio/hosting caveats. Shorthand: m-only=manife
 
 ## Shell and asset caching
 
-- Unhashed JS/CSS (/js,/css,/vendor/hls.min.js): no-cache+per-encoding ETag (304 If-None-Match); entry+imports share ?v=20261230-9 (bump per release) so stale lazy modules refresh; favicon/images public max-age=604800; ETag memory size+mtime; gzip/identity differ.
+- Unhashed JS/CSS (/js,/css,/vendor/hls.min.js): no-cache+per-encoding ETag (304 If-None-Match); entry+imports share ?v=20261230-10 (bump per release) so stale lazy modules refresh; favicon/images public max-age=604800; ETag memory size+mtime; gzip/identity differ.
 - Inlined CSS: index.html embeds minified app.css <style> every SPA route; shell ~55 KB raw/~12 KB gzip, no-cache, revalidated each nav; no second blocking CSS/duplicate parse; dist/public/css/app.css emitted for resolvePublicDir().
 - Docker-only minify: npm run build→scripts/build-assets.mjs (esbuild/CSS inline); dev serves sources+request-time CSS; rebuild dist/public.
 
@@ -138,7 +138,7 @@ XFO SAMEORIGIN/CSP frame-ancestors blocks iframe, third-party-set; Reelraid CSP 
 - Per-addon reload: reload aborts that addon fetch/prep, retries same deadline/id fallback; old resolvedFrom||url freed from seen set; success unchanged, stale dropped from picker/seen/player, new append; empty removes links; fail/timeout/superseded keeps old links+status; only that card; hidden clicks defer; streams not catalogs/manifest (Settings Refresh).
 - Live toggles: disable addon/master aborts pending fetch/prep, removes card/menu/links, player.removeSources() dedup resolvedFrom||url; active→next untried local/other or no-source panel; re-enable refetches/recreates player/card; only Settings page; other tabs next watch/home.
 - No torrents/external links/pre-play codecs: Stremio links skip checkStream()/probeEmbed()→decode/403 fail then direct failover (20 s stall, HLS cutoff, m-only/FP rules); behaviorHints.notWebReady ignored; localStorage only, no server/account sync.
-- Subtitles: stream.subtitles[] client-sanitized (≤8/source, HTTPS/loopback)→POST /api/stremio/proxy s:1; proxy fetches 2 MiB/SSRF/provider headers, serves sanitized WebVTT only (tags stripped/SRT→VTT), never media; s:1 rejected DASH path proxy; only strict /api/proxy?t=… survives enrichment; after manifest/native tracks (externalSubtitleTracks), preferred same-origin <track>; .srt dropped client-side, .m3u8 unattached; failure non-blocking.
+- Subtitles: stream.subtitles[] client-sanitized (≤8/source, HTTPS/loopback)→POST /api/stremio/proxy s:1; proxy fetches 2 MiB/SSRF/provider headers, serves sanitized WebVTT only (tags stripped/SRT→VTT), never media; s:1 rejected DASH path proxy; only strict /api/proxy?t=… survives enrichment; after manifest/native tracks (externalSubtitleTracks), preferred same-origin <track>; .srt kept client-side (s:1 converts to VTT, format normalized vtt); .m3u8 sidecars dropped at sanitize (no attach path); failure non-blocking.
 - CSP: connect-src 'self' https:, media-src 'self' blob: https:, img-src 'self' data: https:; strict script/frame (script-src 'self', no unsafe-eval, frame-src https:, frame-ancestors 'self').
 
 ## Client-side scraper plugins + media-proxy egress (feasibility report; approval-gated direct playback shipped, plugins not shipped)

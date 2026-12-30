@@ -588,10 +588,14 @@ test('resolveStremioItem resolves a HubCloud HTML chain through hubcloud.php to 
     calls.map((c) => c.url),
     [root, hub, direct],
   );
+  // Probe header scoping: Referer rides only same-registrable hops; it must
+  // not leak to the cross-domain hub/candidate hosts scraped from page HTML.
+  assert.equal(calls[0].headers.Referer, 'https://hubcloud.mov/');
   for (const call of calls) {
-    assert.equal(call.headers.Referer, 'https://hubcloud.mov/');
     assert.equal(call.headers['User-Agent'], 'Agent/1.0');
   }
+  assert.equal(calls[1].headers.Referer, undefined);
+  assert.equal(calls[2].headers.Referer, undefined);
 });
 
 test('resolveStremioItem prefers direct media links on a HubCloud page over intermediates', async () => {

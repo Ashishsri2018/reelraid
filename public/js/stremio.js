@@ -128,11 +128,12 @@ const UNSUPPORTED_CONTENT_TYPES = new Set([
 export const STREMIO_MAX_SUBTITLES_PER_SOURCE = 8;
 export const STREMIO_SUBTITLE_URL_LIMIT = 8192;
 
-// Subtitle sidecars are only attached as WebVTT text tracks. `.srt` deliberately
-// stays unsupported: browsers cannot render it as a <track> without conversion.
+// Subtitle sidecars attach as WebVTT text tracks. `.srt` is accepted because
+// the subtitle-only proxy converts SRT->VTT server-side (s:1); `.m3u8`
+// sidecars are dropped (nothing attaches them as manifest tracks).
 const SUBTITLE_KINDS = new Map([
   ['.vtt', 'vtt'],
-  ['.m3u8', 'hls'],
+  ['.srt', 'srt'],
 ]);
 const SUBTITLE_LANG_RE = /^[a-z]{2,3}(?:[-_][a-z0-9]{2,8})*$/i;
 
@@ -148,7 +149,7 @@ export function sanitizeStremioSubtitle(raw) {
   const format = dot >= 0 ? SUBTITLE_KINDS.get(segment.slice(dot)) : null;
   if (!format) return null;
   const langRaw = String(raw.lang ?? raw.language ?? '').trim().toLowerCase();
-  const lang = SUBTITLE_LANG_RE.test(langRaw) ? langRaw.replace('_', '-') : '';
+  const lang = SUBTITLE_LANG_RE.test(langRaw) ? langRaw.replaceAll('_', '-') : '';
   const label = cleanText(raw.label ?? raw.name ?? '', 60);
   return { url: parsed.href, lang, ...(label ? { label } : {}), format };
 }
@@ -1273,6 +1274,9 @@ async function fetchAddonJson(
 ) {
   const doFetch = fetchImpl || globalThis.fetch;
   if (typeof doFetch !== 'function') throw new StremioFetchError('Fetch is not available in this browser.', 'network');
+  // Pre-aborted signals must not execute fetches (signal-ignoring fetch impls
+  // would otherwise return ok results for a cancelled operation).
+  if (signal?.aborted) throw mapAddonFetchFailure(new Error('Aborted'), signal, signal);
   const signals = [];
   if (signal) signals.push(signal);
   if (timeoutMs > 0 && typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
@@ -1284,6 +1288,7 @@ async function fetchAddonJson(
     : Array.from(STREMIO_FETCH_RETRY_DELAYS_MS);
   let res;
   for (let attempt = 0; attempt <= delays.length; attempt++) {
+    if (combined?.aborted) throw mapAddonFetchFailure(new Error('Aborted'), signal, combined);
     const attemptUrl = attempt === 0 ? url : retryCacheBustedUrl(url, attempt);
     try {
       res = await doFetch(attemptUrl, {
@@ -1305,6 +1310,10 @@ async function fetchAddonJson(
       }
     }
   }
+  if (signal?.aborted || combined?.aborted) {
+    try { await res?.body?.cancel?.(); } catch { /* ignore */ }
+    throw mapAddonFetchFailure(new Error('Aborted'), signal, combined);
+  }
   if (!res || !res.ok) {
     try {
       await res?.body?.cancel?.();
@@ -1314,7 +1323,11 @@ async function fetchAddonJson(
     throw new StremioFetchError(`Addon answered HTTP ${res?.status ?? 'error'}.`, 'http');
   }
   try {
-    return await readJsonCapped(res, maxBytes);
+    const payload = await readJsonCapped(res, maxBytes);
+    if (signal?.aborted || combined?.aborted) {
+      throw mapAddonFetchFailure(new Error('Aborted'), signal, combined);
+    }
+    return payload;
   } catch (err) {
     if (err instanceof StremioFetchError) throw err;
     throw mapAddonFetchFailure(err, signal, combined);
@@ -1526,6 +1539,13 @@ async function postStremioBatches(bodies, { signal, fetchImpl, endpoint }) {
   await Promise.all(
     Array.from({ length: Math.min(STREMIO_ENRICH_CONCURRENCY, bodies.length) }, () => worker()),
   );
+  // Deadline timeout (not user cancel/reload): keep batches that already
+  // succeeded as partial results instead of discarding every prepared link.
+  const isTimeoutAbort =
+    signal?.aborted && signal.reason === 'stremio-timeout';
+  if (succeeded > 0 && (isTimeoutAbort || fatalFailure?.code === 'timeout')) {
+    return { responses, succeeded, failure: isTimeoutAbort ? enrichmentErrorForAbort(signal) : fatalFailure };
+  }
   if (!fatalFailure && signal?.aborted) throw enrichmentErrorForAbort(signal);
   if (fatalFailure) throw fatalFailure;
   return { responses, succeeded, failure: batchFailure };
@@ -1540,7 +1560,10 @@ export function validatedEnrichedSubtitles(src, serverSubtitles) {
   for (let i = 0; i < original.length; i++) {
     const entry = serverSubtitles[i];
     if (entry && isEnrichedProxyUrl(entry.url)) {
-      signed.push({ ...original[i], url: entry.url, format: entry.format === 'hls' ? 'hls' : original[i].format });
+      // Server 'hls' sidecars have no attach path — drop. 'srt' arrives as
+      // converted WebVTT from the s:1 proxy, so normalize its format to vtt.
+      if (entry.format === 'hls' || original[i].format === 'hls') continue;
+      signed.push({ ...original[i], url: entry.url, format: 'vtt' });
     }
   }
   return signed;
@@ -1696,7 +1719,7 @@ export function catalogMeta(raw, fallbackType = 'movie') {
   if (!name) return null;
   let imdbId = IMDB_ID_RE.test(id) ? id : '';
   if (!imdbId) {
-    for (const candidate of [raw.imdb_id, raw._imdbId]) {
+    for (const candidate of [raw.imdb_id, raw.imdbId, raw._imdbId]) {
       const value = String(candidate || '').trim();
       if (IMDB_ID_RE.test(value)) {
         imdbId = value;
@@ -1713,7 +1736,7 @@ export function catalogMeta(raw, fallbackType = 'movie') {
   if (fromId) tmdbId = safeTmdb(fromId[1]);
   if (tmdbId === null) {
     // Try each known field; a malformed moviedb_id must not mask a valid tmdb_id (L33).
-    for (const candidate of [raw.moviedb_id, raw.tmdb_id, raw._tmdbId]) {
+    for (const candidate of [raw.moviedb_id, raw.tmdb_id, raw.tmdbId, raw._tmdbId]) {
       tmdbId = safeTmdb(candidate);
       if (tmdbId !== null) break;
       const m = /^tmdb:(\d+)$/.exec(String(candidate ?? ''));

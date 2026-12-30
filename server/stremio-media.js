@@ -8,7 +8,7 @@
  */
 import { config } from './config.js';
 import { sanitizeUpstreamHeaders, signProxyToken } from './auth.js';
-import { fetchUpstream, ProxyError } from './proxy.js';
+import { fetchUpstream, ProxyError, headersForHost, registrableDomain } from './proxy.js';
 
 export const STREMIO_PROXY_MAX_ITEMS = 20;
 export const STREMIO_RESOLVE_TIMEOUT_MS = 9000;
@@ -32,7 +32,7 @@ export function sanitizeStremioSubtitleItem(raw) {
   const format = dot >= 0 ? SUBTITLE_EXTENSIONS.get(segment.slice(dot)) : null;
   if (!format) return null;
   const langRaw = String(raw.lang ?? raw.language ?? '').trim().toLowerCase();
-  const lang = SUBTITLE_LANG_RE.test(langRaw) ? langRaw.replace('_', '-') : '';
+  const lang = SUBTITLE_LANG_RE.test(langRaw) ? langRaw.replaceAll('_', '-') : '';
   const label = typeof raw.label === 'string' ? raw.label.trim().replace(/\s+/g, ' ').slice(0, 60) : '';
   return { url: parsed.href, lang, ...(label ? { label } : {}), format };
 }
@@ -321,9 +321,12 @@ function signedMediaResult(target, kind, headers, subtitles = []) {
     result.manifestProxyUrl = signedProxyUrl(target, headers, { manifestOnly: true });
   }
   if (Object.keys(headers).length === 0) result.directUrl = target;
+  let targetHost = '';
+  try { targetHost = new URL(target).hostname.toLowerCase(); } catch { /* ignore */ }
   const signedSubtitles = sanitizeStremioSubtitles(subtitles)
     .map((sub) => ({
-      url: signedProxyUrl(sub.url, headers, { subtitleOnly: true }),
+      // Scope provider headers to the subtitle host's registrable domain.
+      url: signedProxyUrl(sub.url, scopedProbeHeaders(headers, targetHost, new URL(sub.url).hostname.toLowerCase()), { subtitleOnly: true }),
       ...(sub.lang ? { lang: sub.lang } : {}),
       ...(sub.label ? { label: sub.label } : {}),
       format: sub.format,
@@ -381,9 +384,15 @@ async function probeOnce(url, headers, signal, { wantHtml = false } = {}) {
       classifyStremioMedia(finalUrl, { pathHints: !page })?.kind ||
       kindFromDisposition(upstream.headers.get('content-disposition'));
     const isHtml = /^(?:text\/html|application\/xhtml\+xml)\b/i.test(contentType.trim());
-    if (wantHtml && isHtml && !kind) {
+    // An HTML body is a page/interstitial even at a media-looking extension
+    // (.../fake.mp4): never report it playable by extension/hint alone.
+    if (wantHtml && isHtml) {
       const html = await readTextLimited(upstream, RESOLVE_BODY_LIMIT);
       return { kind: null, finalUrl, contentType, html };
+    }
+    if (isHtml) {
+      upstream.body?.cancel().catch(() => {});
+      return { kind: null, finalUrl, contentType, html: null };
     }
     upstream.body?.cancel().catch(() => {});
     return { kind, finalUrl, contentType, html: null };
@@ -472,11 +481,19 @@ function prioritizeIntermediates(list) {
   );
 }
 
-async function firstPlayable(candidates, headers, signal) {
+/** Provider headers (Referer/Origin/auth) must not leak to decoy candidate
+ *  hosts scraped from untrusted hub HTML: scope like proxy hop-scoping. */
+function scopedProbeHeaders(headers, fromHost, toHost) {
+  if (!fromHost || !toHost || fromHost === toHost) return headers;
+  if (registrableDomain(fromHost) === registrableDomain(toHost)) return headers;
+  return headersForHost(headers, fromHost, toHost);
+}
+
+async function firstPlayable(candidates, headers, signal, fromHost = '') {
   for (const candidate of candidates.slice(0, DIRECT_CANDIDATE_LIMIT)) {
     if (signal?.aborted) throw new ResolutionError('Cancelled.');
     try {
-      const probe = await probeOnce(candidate.href, headers, signal, { wantHtml: false });
+      const probe = await probeOnce(candidate.href, scopedProbeHeaders(headers, fromHost, candidate.hostname.toLowerCase()), signal, { wantHtml: false });
       if (probe.kind) return { url: probe.finalUrl, kind: probe.kind };
     } catch (err) {
       if (signal?.aborted) throw err;
@@ -500,7 +517,7 @@ async function resolveHtmlChain(startUrl, headers, signal) {
   if (!root.html) return null;
 
   const lists = candidateLists(root.html, root.finalUrl);
-  const direct = await firstPlayable(lists.direct, headers, signal);
+  const direct = await firstPlayable(lists.direct, headers, signal, new URL(root.finalUrl).hostname.toLowerCase());
   if (direct) return direct;
 
   // One bounded hop through `hubcloud.php` / hosted HubCloud/HubDrive pages.
@@ -508,7 +525,7 @@ async function resolveHtmlChain(startUrl, headers, signal) {
     if (signal?.aborted) throw new ResolutionError('Cancelled.');
     let page;
     try {
-      page = await probeOnce(pageUrl.href, headers, signal, { wantHtml: true });
+      page = await probeOnce(pageUrl.href, scopedProbeHeaders(headers, new URL(root.finalUrl).hostname.toLowerCase(), pageUrl.hostname.toLowerCase()), signal, { wantHtml: true });
     } catch (err) {
       if (signal?.aborted) throw err;
       if (err instanceof ResolutionError || err instanceof ProxyError) continue;
@@ -517,7 +534,7 @@ async function resolveHtmlChain(startUrl, headers, signal) {
     if (page.kind) return { url: page.finalUrl, kind: page.kind };
     if (!page.html) continue;
     const nested = candidateLists(page.html, page.finalUrl);
-    const hit = await firstPlayable(nested.direct, headers, signal);
+    const hit = await firstPlayable(nested.direct, headers, signal, new URL(page.finalUrl).hostname.toLowerCase());
     if (hit) return hit;
   }
   return null;
@@ -531,7 +548,12 @@ function cacheKeyFor(page, headers) {
 async function resolveKnownPage(page, headers, signal) {
   const key = cacheKeyFor(page, headers);
   const cached = resolutionCache.get(key);
-  if (cached && cached.expiresAt > Date.now()) return cached.value;
+  if (cached && cached.expiresAt > Date.now()) {
+    // LRU promotion (expiry unchanged): hot resolved links survive eviction.
+    resolutionCache.delete(key);
+    resolutionCache.set(key, cached);
+    return cached.value;
+  }
   if (cached) resolutionCache.delete(key);
 
   const value = await resolveHtmlChain(page.url, headers, signal);

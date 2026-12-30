@@ -1,5 +1,5 @@
-import { api } from './api.js?v=20261230-9';
-import { h, icon, toast, openModal } from './ui.js?v=20261230-9';
+import { api } from './api.js?v=20261230-10';
+import { h, icon, toast, openModal } from './ui.js?v=20261230-10';
 import {
   DEFAULT_PREFS,
   LANGUAGE_OPTIONS,
@@ -10,7 +10,7 @@ import {
   prefsPersisted,
   savePrefs,
   toggleFavoriteProvider,
-} from './prefs.js?v=20261230-9';
+} from './prefs.js?v=20261230-10';
 import {
   STREMIO_TIMEOUT_DEFAULT,
   STREMIO_TIMEOUT_MAX,
@@ -23,7 +23,7 @@ import {
   refreshStoredAddon,
   stremioConfigureUrl,
   stremioProviderId,
-} from './stremio.js?v=20261230-9';
+} from './stremio.js?v=20261230-10';
 
 function languageOptions(current, { includeOff = false, anyLabel }) {
   const options = [h('option', { value: 'any', selected: current === 'any' }, anyLabel)];
@@ -84,7 +84,19 @@ export function openSettingsModal() {
   let favorites = new Set(saved.favoriteProviders);
   let addons = saved.stremioAddons.map((a) => ({ ...a }));
   let pendingAdd = null;
-  let pendingAddonOps = new Set(); // urls with Refresh/Edit in flight (Settings-scoped)
+  let pendingAddonOps = new Map(); // url -> AbortController for Refresh/Edit in flight (Settings-scoped)
+  function abortPendingAddonOps() {
+    for (const op of pendingAddonOps.values()) {
+      try { op.abort(); } catch { /* ignore */ }
+    }
+    pendingAddonOps.clear();
+  }
+  function clearReplaceEditState() {
+    replaceTargetUrl = null;
+    replaceBtnVisible = false;
+    addBtn.textContent = 'Add';
+    addonUrlInput.value = '';
+  }
   let providers = null;
   let closed = false;
   const providersAc = new AbortController();
@@ -312,6 +324,7 @@ export function openSettingsModal() {
       removeBtn.addEventListener('click', () => {
         if (pendingAddonOps.has(addon.url)) return;
         addons = addons.filter((_, i) => i !== index);
+        if (replaceTargetUrl === addon.url) clearReplaceEditState();
         renderAddons();
       });
       const row = h(
@@ -350,7 +363,7 @@ export function openSettingsModal() {
     if (closed || pendingAddonOps.has(existing.url)) return;
     const key = existing.url;
     const op = new AbortController();
-    pendingAddonOps.add(key);
+    pendingAddonOps.set(key, op);
     renderAddons();
     setAddonStatus(`Refreshing ${existing.name}…`, 'hint');
     try {
@@ -372,7 +385,7 @@ export function openSettingsModal() {
       if (closed || op.signal.aborted) return;
       setAddonStatus(err?.message || `Could not refresh ${existing.name}.`, 'error');
     } finally {
-      pendingAddonOps.delete(key);
+      if (pendingAddonOps.get(key) === op) pendingAddonOps.delete(key);
       if (!closed) renderAddons();
     }
   }
@@ -408,14 +421,14 @@ export function openSettingsModal() {
     }
     if (pendingAddonOps.has(targetUrl)) return true;
     const op = new AbortController();
-    pendingAddonOps.add(targetUrl);
+    pendingAddonOps.set(targetUrl, op);
     renderAddons();
     setAddonStatus('Checking the new manifest…', 'hint');
     try {
       const fresh = await fetchManifest(normalized, { signal: op.signal });
       if (closed || op.signal.aborted) return true;
       const at = addons.findIndex((a) => a.url === targetUrl);
-      if (at < 0) return true;
+      if (at < 0) { clearReplaceEditState(); return true; } // target removed mid-edit: don't wedge in edit mode
       if (addons.some((a, i) => i !== at && a.url === fresh.url)) {
         setAddonStatus('That URL is already configured for another addon.', 'error');
         return true;
@@ -439,7 +452,7 @@ export function openSettingsModal() {
         setAddonStatus(err?.message || 'Could not load that manifest.', 'error');
       }
     } finally {
-      pendingAddonOps.delete(targetUrl);
+      if (pendingAddonOps.get(targetUrl) === op) pendingAddonOps.delete(targetUrl);
       if (!closed) renderAddons();
     }
     return true;
@@ -667,7 +680,7 @@ export function openSettingsModal() {
         pendingAdd.abort();
         pendingAdd = null;
       }
-      pendingAddonOps.clear();
+      abortPendingAddonOps();
       replaceTargetUrl = null;
       replaceBtnVisible = false;
     },
@@ -686,7 +699,7 @@ export function openSettingsModal() {
       pendingAdd.abort();
       pendingAdd = null;
     }
-    pendingAddonOps.clear();
+    abortPendingAddonOps();
     replaceTargetUrl = null;
     replaceBtnVisible = false;
     addBtn.disabled = false;

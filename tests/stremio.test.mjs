@@ -2578,7 +2578,7 @@ test('fetchAddonMeta extracts IMDb/TMDB candidates from generic ids', async () =
   assert.equal(withGeneric.tmdbId, null);
 });
 
-test('source subtitles are sanitized (WebVTT only) and signed during enrichment', async () => {
+test('source subtitles are sanitized (VTT/SRT) and signed during enrichment', async () => {
   const addon = streamAddon();
   const src = sourceFromStream(
     {
@@ -2594,8 +2594,8 @@ test('source subtitles are sanitized (WebVTT only) and signed during enrichment'
     },
     addon,
   );
-  assert.deepEqual(src.subtitles.map((s) => s.lang), ['en', 'es'], 'SRT and dangerous URLs are dropped; duplicates deduped');
-  assert.deepEqual(src.subtitleLanguages, ['en', 'es']);
+  assert.deepEqual(src.subtitles.map((s) => s.lang), ['en', 'fr', 'es'], 'SRT kept (proxy converts to VTT); dangerous URLs dropped; duplicates deduped');
+  assert.deepEqual(src.subtitleLanguages, ['en', 'fr', 'es']);
   assert.equal(sanitizeStreamSubtitles('nope').length, 0);
 
   const calls = [];
@@ -2617,7 +2617,7 @@ test('source subtitles are sanitized (WebVTT only) and signed during enrichment'
     },
   });
   assert.equal(out.ok, true);
-  assert.equal(calls[0][0].subtitles.length, 2, 'only sanitized subtitles are posted for signing');
+  assert.equal(calls[0][0].subtitles.length, 3, 'only sanitized subtitles are posted for signing');
   assert.equal(out.sources[0].subtitles.length, 1, 'only strictly signed subtitle URLs survive (index-aligned)');
   assert.match(out.sources[0].subtitles[0].url, /^\/api\/proxy\?t=/);
   assert.deepEqual(out.sources[0].subtitleLanguages, ['en']);

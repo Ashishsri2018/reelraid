@@ -223,7 +223,7 @@ test('watch episode strip renders thumbnail cards and progress writes refresh Co
   assert.match(views, /function invalidateHomeCache\(\)\s*\{\s*homeDataCache\.clear\(\);/);
   assert.match(watch, /meta\?\.final && watchPageHiding/);
   assert.match(watch, /sendProgressBeacon\(payload\)/);
-  assert.match(watch, /trackProgressWrite\(api\.saveProgress\(payload\)\)/);
+  assert.match(watch, /trackProgressWrite\(api\.saveProgress\(payload\), meta[?][.]final === true\)/);
   assert.match(watch, /removeEventListener\('pagehide', watchPageHideHandler\)[\s\S]{0,260}player\.destroy\(\)/);
   assert.match(views, /await waitForProgressWrites\(\);[\s\S]{0,180}api\.list\(/);
   assert.match(watch, /await waitForProgressWrites\(\);[\s\S]{0,180}api\.title\(/);

@@ -1,7 +1,7 @@
-import { api } from './api.js?v=20261230-9';
-import { loadPrefs } from './prefs.js?v=20261230-9';
-import { activeStremioAddons, selectStremioCatalogs } from './stremio.js?v=20261230-9';
-import { h, icon, closeAllModals, closeMenuSelects } from './ui.js?v=20261230-9';
+import { api } from './api.js?v=20261230-10';
+import { loadPrefs } from './prefs.js?v=20261230-10';
+import { activeStremioAddons, selectStremioCatalogs } from './stremio.js?v=20261230-10';
+import { h, icon, closeAllModals, closeMenuSelects } from './ui.js?v=20261230-10';
 import {
   homeView,
   browseView,
@@ -10,14 +10,14 @@ import {
   watchView,
   listView,
   notFoundView,
-} from './views.js?v=20261230-9';
+} from './views.js?v=20261230-10';
 // Admin (39 KB) and Settings (18 KB) load only when opened — not on every
 // page. Both are pure views/dialogs, so a dynamic import keeps them off the
 // initial bundle without changing behavior.
 let adminModulePromise = null;
 function loadAdminModule() {
   if (!adminModulePromise) {
-    adminModulePromise = import('./admin.js?v=20261230-9').catch((err) => {
+    adminModulePromise = import('./admin.js?v=20261230-10').catch((err) => {
       adminModulePromise = null;
       throw err;
     });
@@ -27,7 +27,7 @@ function loadAdminModule() {
 let settingsModulePromise = null;
 function loadSettingsModule() {
   if (!settingsModulePromise) {
-    settingsModulePromise = import('./settings.js?v=20261230-9').catch((err) => {
+    settingsModulePromise = import('./settings.js?v=20261230-10').catch((err) => {
       settingsModulePromise = null;
       throw err;
     });
@@ -154,11 +154,24 @@ function setSearchInputValue(q) {
   if (shell.searchInput.value !== next) shell.searchInput.value = next;
 }
 
-function render() {
+// Back/forward scroll restoration: track the outgoing page's scroll position
+// (passive listener, no layout reads) and restore it on popstate renders.
+const scrollByUrl = new Map();
+let scrollTrackKey = '';
+let scrollTrackY = 0;
+if (typeof window !== 'undefined') {
+  window.addEventListener('scroll', () => { scrollTrackY = window.scrollY; }, { passive: true });
+}
+
+function render({ restoreScroll = false } = {}) {
   if (!shell) return;
   const seq = ++renderSeq;
   const { path, query } = currentLocation();
   const route = matchRoute(path);
+  const locationKey = `${path}${typeof location !== 'undefined' ? location.search : ''}`;
+  if (scrollTrackKey && scrollTrackKey !== locationKey) {
+    scrollByUrl.set(scrollTrackKey, scrollTrackY);
+  }
 
   if (cleanup) {
     try {
@@ -177,7 +190,7 @@ function render() {
 
   const main = shell.main;
   main.replaceChildren();
-  window.scrollTo(0, 0);
+  if (!restoreScroll) window.scrollTo(0, 0);
 
   const homePrefetch = pendingHomePrefetch;
   pendingHomePrefetch = null;
@@ -227,6 +240,14 @@ function render() {
     );
   }
   cleanup = typeof result === 'function' ? result : null;
+  scrollTrackKey = locationKey;
+  scrollTrackY = 0;
+  if (restoreScroll) {
+    const savedY = scrollByUrl.get(locationKey) || 0;
+    requestAnimationFrame(() => {
+      if (seq === renderSeq && savedY > 0) window.scrollTo(0, savedY);
+    });
+  }
 }
 
 /* ----------------------------------- shell ----------------------------------- */
@@ -476,6 +497,6 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && shell && shell.header.classList.contains('is-open')) closeMobileNav();
 });
 
-window.addEventListener('popstate', () => render());
+window.addEventListener('popstate', () => render({ restoreScroll: true }));
 
 boot();

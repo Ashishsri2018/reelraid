@@ -324,12 +324,29 @@ export function openModal({ title, body, footer, wide = false, onClose }) {
   let closing = false;
   let api = null;
   const onKey = (e) => {
-    if (e.key !== 'Escape') return;
-    // Only the topmost open modal reacts to Escape; stop immediate propagation
+    // Only the topmost open modal reacts; stop immediate propagation
     // so stacked modals close one at a time (top-down).
     let top = null;
     for (const open of openModals) top = open;
     if (top !== api) return;
+    if (e.key === 'Tab') {
+      // Focus trap: aria-modal must not let Tab reach page controls behind.
+      const focusables = [...modal.querySelectorAll(
+        'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])',
+      )].filter((el) => el.offsetParent !== null || el === document.activeElement);
+      if (!focusables.length) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+      return;
+    }
+    if (e.key !== 'Escape') return;
     e.stopPropagation();
     if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
     api.close();
@@ -533,6 +550,14 @@ export function createMenuSelect({
   }
 
   function renderOptions() {
+    // Preserve keyboard focus across live rebuilds (setOptions/setValue while
+    // open): replacing the focused option button drops focus to <body> and
+    // strands arrow-key navigation with aria-expanded still true.
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    const focusedIdx =
+      activeEl && menu.contains(activeEl)
+        ? [...menu.querySelectorAll('.menu-select-option')].indexOf(activeEl)
+        : -1;
     if (!items.length) {
       menu.replaceChildren(h('div', { class: 'menu-select-empty' }, 'No options available'));
       return;
@@ -566,6 +591,10 @@ export function createMenuSelect({
         );
       }),
     );
+    if (focusedIdx >= 0) {
+      const opts = [...menu.querySelectorAll('.menu-select-option:not(:disabled)')];
+      (opts[Math.min(focusedIdx, opts.length - 1)] || opts[0])?.focus?.({ preventScroll: true });
+    }
   }
 
   function chooseIndex(index) {

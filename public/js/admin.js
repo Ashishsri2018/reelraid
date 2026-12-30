@@ -1,9 +1,10 @@
-import { api, getAdminToken, setAdminToken } from './api.js?v=20261230-9';
+import { api, getAdminToken, setAdminToken } from './api.js?v=20261230-10';
 import {
   h,
   icon,
   toast,
   openModal,
+  closeAllModals,
   loadingEl,
   emptyEl,
   fmtRuntime,
@@ -11,7 +12,7 @@ import {
   epCode,
   timeAgo,
   titleHref,
-} from './ui.js?v=20261230-9';
+} from './ui.js?v=20261230-10';
 
 function fmtBytes(bytes) {
   const n = Number(bytes);
@@ -68,8 +69,28 @@ export function adminView(el, ctx) {
     imported: new Map(), // "type:tmdbId" -> slug, survives tab re-renders
   };
 
-  function handle401() {
+  // Auth epoch: bumped on login/sign-out/401 so a slow op started under an
+  // old token cannot clear the NEW token when it completes after re-login.
+  let authEpoch = 0;
+  const adminApi = new Proxy(api.admin, {
+    get(target, prop) {
+      const value = target[prop];
+      if (typeof value !== 'function') return value;
+      return (...args) => {
+        const epoch = authEpoch;
+        return Promise.resolve(value.apply(target, args)).catch((err) => {
+          if (err?.status === 401 && epoch === authEpoch) handle401(epoch);
+          throw err;
+        });
+      };
+    },
+  });
+
+  function handle401(epoch) {
     if (disposed) return;
+    if (epoch !== undefined && epoch !== authEpoch) return; // stale op from a previous login
+    authEpoch++;
+    closeAllModals();
     setAdminToken('');
     renderLogin('Your admin token was rejected. Enter it again.');
   }
@@ -102,9 +123,10 @@ export function adminView(el, ctx) {
       btn.disabled = true;
       errBox.classList.add('hidden');
       try {
-        await api.admin.auth(token, signal);
+        await adminApi.auth(token, signal);
         if (disposed) return;
         setAdminToken(token);
+        authEpoch++;
         await boot();
       } catch (err) {
         if (disposed || err?.name === 'AbortError') return;
@@ -143,9 +165,9 @@ export function adminView(el, ctx) {
     mountKids(el, loadingEl('Loading admin…'));
     try {
       const [overview, providersRes, reportsRes] = await Promise.all([
-        api.admin.overview(signal),
-        api.admin.providers(signal),
-        api.admin.reports(signal),
+        adminApi.overview(signal),
+        adminApi.providers(signal),
+        adminApi.reports(signal),
       ]);
       if (disposed) return;
       state.overview = overview;
@@ -155,8 +177,7 @@ export function adminView(el, ctx) {
     } catch (err) {
       if (disposed || err?.name === 'AbortError') return;
       if (err?.status === 401) {
-        handle401();
-        return;
+                return;
       }
       mountKids(
         el,
@@ -169,16 +190,18 @@ export function adminView(el, ctx) {
     }
   }
 
+  let refreshSeq = 0;
   /** Returns true when fresh data rendered; false leaves callers to re-enable their controls (L37). */
   async function refreshData() {
     if (disposed) return false;
+    const seq = ++refreshSeq;
     try {
       const [overview, providersRes, reportsRes] = await Promise.all([
-        api.admin.overview(signal),
-        api.admin.providers(signal),
-        api.admin.reports(signal),
+        adminApi.overview(signal),
+        adminApi.providers(signal),
+        adminApi.reports(signal),
       ]);
-      if (disposed) return false;
+      if (disposed || seq !== refreshSeq) return false;
       state.overview = overview;
       state.providers = providersRes.providers || [];
       state.reports = reportsRes.reports || [];
@@ -187,8 +210,7 @@ export function adminView(el, ctx) {
     } catch (err) {
       if (disposed || err?.name === 'AbortError') return false;
       if (err?.status === 401) {
-        handle401();
-        return false;
+                return false;
       }
       toast(err.message || 'Could not refresh admin data.', 'error');
       return false;
@@ -203,6 +225,10 @@ export function adminView(el, ctx) {
       boot();
       return;
     }
+    // Preserve keyboard focus across full rebuilds (tab clicks, refreshes):
+    // remember the focused element's focus-key and restore it after mount.
+    const focusedKey =
+      typeof document !== 'undefined' ? document.activeElement?.dataset?.focusKey || null : null;
     const tabs = [
       ['overview', 'Overview', null],
       ['providers', 'Providers', String(ov.providers.total)],
@@ -218,6 +244,7 @@ export function adminView(el, ctx) {
           {
             class: `admin-tab ${state.tab === key ? 'is-active' : ''}`,
             type: 'button',
+            'data-focus-key': `tab-${key}`,
             role: 'tab',
             'aria-selected': state.tab === key ? 'true' : 'false',
             onclick: () => {
@@ -258,6 +285,8 @@ export function adminView(el, ctx) {
               class: 'btn btn-ghost btn-sm',
               type: 'button',
               onclick: () => {
+                authEpoch++;
+                closeAllModals();
                 setAdminToken('');
                 renderLogin();
               },
@@ -270,6 +299,10 @@ export function adminView(el, ctx) {
         h('div', { class: 'admin-panel', role: 'tabpanel' }, panel),
       ),
     );
+    if (focusedKey && typeof document !== 'undefined') {
+      const target = el.querySelector(`[data-focus-key="${focusedKey}"]`);
+      if (target && typeof target.focus === 'function') target.focus({ preventScroll: true });
+    }
   }
 
   /* --------------------------------- overview --------------------------------- */
@@ -359,7 +392,7 @@ export function adminView(el, ctx) {
               syncBtn.disabled = true;
               syncBtn.replaceChildren(icon('refresh', 18), 'Syncing…');
               try {
-                const res = await api.admin.sync(signal);
+                const res = await adminApi.sync(signal);
                 if (disposed) return;
                 toast(`TMDB sync done — ${res.succeeded} collection${res.succeeded === 1 ? '' : 's'} refreshed.`, 'ok');
                 if (!(await refreshData())) {
@@ -369,7 +402,7 @@ export function adminView(el, ctx) {
                 }
               } catch (err) {
                 if (disposed || err?.name === 'AbortError') return;
-                if (err?.status === 401) return handle401();
+                if (err?.status === 401) return;
                 toast(err.message || 'TMDB sync failed.', 'error');
                 if (!disposed) {
                   syncBtn.disabled = false;
@@ -479,7 +512,7 @@ export function adminView(el, ctx) {
       resultEl.className = 'provider-test-result';
       resultEl.textContent = 'Testing…';
       try {
-        const res = await api.admin.testProviderById(p.id, signal);
+        const res = await adminApi.testProviderById(p.id, signal);
         if (disposed) return;
         const lines = (res.results || []).map(
           (r) => `${r.target}: ${r.ok ? 'OK' : 'FAILED'} — ${r.detail || ''}`,
@@ -489,8 +522,7 @@ export function adminView(el, ctx) {
       } catch (err) {
         if (disposed || err?.name === 'AbortError') return;
         if (err?.status === 401) {
-          handle401();
-          return;
+                    return;
         }
         resultEl.className = 'provider-test-result is-err';
         resultEl.textContent = err.message || 'Test failed.';
@@ -515,7 +547,7 @@ export function adminView(el, ctx) {
       if (toggleBtn.disabled) return;
       toggleBtn.disabled = true;
       try {
-        await api.admin.saveProvider({ id: p.id, enabled: !p.enabled }, signal);
+        await adminApi.saveProvider({ id: p.id, enabled: !p.enabled }, signal);
         if (disposed) return;
         toast(`${p.name} ${p.enabled ? 'disabled' : 'enabled'}.`, 'ok');
         if (!(await refreshData())) {
@@ -525,8 +557,7 @@ export function adminView(el, ctx) {
       } catch (err) {
         if (disposed || err?.name === 'AbortError') return;
         if (err?.status === 401) {
-          handle401();
-          return;
+                    return;
         }
         toast(err.message || 'Could not update provider.', 'error');
         if (!disposed) toggleBtn.disabled = false;
@@ -590,6 +621,7 @@ export function adminView(el, ctx) {
   }
 
   function openDeleteModal(p) {
+    const modalAc = new AbortController();
     const modal = openModal({
       title: `Delete “${p.name}”?`,
       body: h(
@@ -604,9 +636,12 @@ export function adminView(el, ctx) {
           {
             class: 'btn btn-danger',
             type: 'button',
-            onclick: async () => {
+            onclick: async (e) => {
+              const btn = e.currentTarget;
+              if (!btn || btn.disabled) return;
+              btn.disabled = true;
               try {
-                await api.admin.deleteProvider(p.id, signal);
+                await adminApi.deleteProvider(p.id, modalAc.signal);
                 if (disposed) return;
                 modal.close();
                 toast(`Deleted provider “${p.name}”.`, 'ok');
@@ -615,10 +650,10 @@ export function adminView(el, ctx) {
                 if (disposed || err?.name === 'AbortError') return;
                 if (err?.status === 401) {
                   modal.close();
-                  handle401();
-                  return;
+                                    return;
                 }
                 toast(err.message || 'Could not delete provider.', 'error');
+                btn.disabled = false;
               }
             },
           },
@@ -626,6 +661,7 @@ export function adminView(el, ctx) {
           'Delete provider',
         ),
       ],
+      onClose: () => modalAc.abort(),
     });
   }
 
@@ -798,11 +834,15 @@ export function adminView(el, ctx) {
       saveBtn,
     ];
 
+    const modalAc = new AbortController();
     const modal = openModal({
       title: isEdit ? `Edit provider — ${existing.name}` : 'Add provider',
       body: form,
       footer,
       wide: true,
+      // Cancel/Escape aborts in-flight test/save instead of letting the
+      // mutation land (and toast/refresh) over whatever is on screen now.
+      onClose: () => modalAc.abort(),
     });
 
     if (testBtn) {
@@ -815,7 +855,7 @@ export function adminView(el, ctx) {
         try {
           const payload = buildPayload();
           if (!payload.name) payload.name = 'Draft test';
-          const res = await api.admin.testProvider(payload, signal);
+          const res = await adminApi.testProvider(payload, modalAc.signal);
           if (disposed) return;
           const lines = (res.results || []).map(
             (r) => `${r.target}: ${r.ok ? 'OK' : 'FAILED'} — ${r.detail || ''}${r.url ? ` (${r.url})` : ''}`,
@@ -826,8 +866,7 @@ export function adminView(el, ctx) {
           if (disposed || err?.name === 'AbortError') return;
           if (err?.status === 401) {
             modal.close();
-            handle401();
-            return;
+                        return;
           }
           resultBox.className = 'provider-test-result is-err';
           resultBox.textContent = err.message || 'Test failed.';
@@ -842,7 +881,7 @@ export function adminView(el, ctx) {
       saveBtn.disabled = true;
       errBox.classList.add('hidden');
       try {
-        await api.admin.saveProvider(buildPayload(), signal);
+        await adminApi.saveProvider(buildPayload(), modalAc.signal);
         if (disposed) return;
         modal.close();
         toast(isEdit ? `Saved “${nameInput.value.trim() || existing.name}”.` : `Added “${nameInput.value.trim()}”.`, 'ok');
@@ -854,8 +893,7 @@ export function adminView(el, ctx) {
         if (disposed || err?.name === 'AbortError') return;
         if (err?.status === 401) {
           modal.close();
-          handle401();
-          return;
+                    return;
         }
         errBox.textContent = err.message || 'Could not save provider.';
         errBox.classList.remove('hidden');
@@ -942,7 +980,7 @@ export function adminView(el, ctx) {
       if (resolveBtn.disabled) return;
       resolveBtn.disabled = true;
       try {
-        await api.admin.resolveReport(r.id, signal);
+        await adminApi.resolveReport(r.id, signal);
         if (disposed) return;
         toast(`Report #${r.id} resolved.`, 'ok');
         if (!(await refreshData())) {
@@ -952,8 +990,7 @@ export function adminView(el, ctx) {
       } catch (err) {
         if (disposed || err?.name === 'AbortError') return;
         if (err?.status === 401) {
-          handle401();
-          return;
+                    return;
         }
         toast(err.message || 'Could not resolve report.', 'error');
         if (!disposed) resolveBtn.disabled = false;
@@ -1062,7 +1099,7 @@ export function adminView(el, ctx) {
               importBtn.disabled = true;
               importBtn.textContent = 'Importing…';
               try {
-                const res = await api.admin.importTitle({ type: item.type, tmdbId: item.tmdbId }, signal);
+                const res = await adminApi.importTitle({ type: item.type, tmdbId: item.tmdbId }, signal);
                 if (disposed) return;
                 toast(`Imported “${res.title?.title || item.title}”.`, 'ok');
                 if (res.title?.slug) state.imported.set(key, res.title.slug);
@@ -1074,8 +1111,7 @@ export function adminView(el, ctx) {
               } catch (err) {
                 if (disposed || err?.name === 'AbortError') return;
                 if (err?.status === 401) {
-                  handle401();
-                  return;
+                                    return;
                 }
                 toast(err.message || 'Import failed.', 'error');
                 if (disposed) return;
@@ -1116,15 +1152,14 @@ export function adminView(el, ctx) {
       searchBtn.disabled = true;
       mountKids(resultsHost, loadingEl('Searching TMDB…'));
       try {
-        const res = await api.admin.tmdbSearch(q, signal);
+        const res = await adminApi.tmdbSearch(q, signal);
         if (disposed) return;
         state.tmdbResults = res.items || [];
         renderTmdbResults();
       } catch (err) {
         if (disposed || err?.name === 'AbortError') return;
         if (err?.status === 401) {
-          handle401();
-          return;
+                    return;
         }
         mountKids(resultsHost, h('p', { class: 'form-error' }, err.message || 'TMDB search failed.'));
       } finally {

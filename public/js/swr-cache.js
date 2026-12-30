@@ -7,7 +7,7 @@ function normalizeFreshMs(freshMs) {
 
 function hit(entry, now, lifetime) {
   if (!entry) return null;
-  return { value: entry.value, sig: entry.sig, fresh: now - entry.at <= lifetime };
+  return { value: entry.value, sig: entry.sig, fresh: now - entry.at <= lifetime, at: entry.at };
 }
 
 /** Single-value SWR cache: peek paints stale data immediately, caller revalidates when `fresh` is false. */
