@@ -8,7 +8,7 @@
 ## Verdict
 Partially feasible, narrowly—proven for small subset.
 - Plugins: runtime (sandboxed worker, bundled, default-off) buildable; CORS-open: Archive/Brellor, Wikimedia/Jyniq (`origin=*`); CORS fails: Vidy/Rynara, Cinejoy/Fendrix, VidRock/Evyrith, Vidlink/Haylox. JS can't spoof forbidden headers; only egress-IP/browser-session gates fixable; none tested IP-bound qualify.
-- Avoid proxy: feasible, measured. Direct playback (0 server bytes): Archive MP4, Unified HLS, Wikimedia WebM/OGV, Pixeldrain; CDP egress 0 vs 4.3–4.6 MB proxied. Recommend direct-first + same-source fallback (empty-header, then cached CORS/range/no-header probe). 17 seeded embeds: 0.
+- Avoid proxy: feasible, measured. Direct playback (0 server bytes): Archive MP4, Unified HLS, Wikimedia WebM/OGV, Pixeldrain; CDP egress 0 vs 4.3–4.6 MB proxied. Recommend direct-first + same-source fallback (empty-header, then cached CORS/range/no-header probe). 23 seeded embeds: 0.
 
 No visitor-IP rescue proven; one egress can't measure cross-IP affinity (§8).
 
@@ -37,7 +37,7 @@ Headless Chrome + Playwright-core live page.
 - 4.4 Direct playback (0 proxy): BBB MP4 ✓ 3 s, seek 300 s ✓ state 4; Brellor Night… (5753 s) plays; seek 120 s stalled ~16 s at state 1 (not CORS); HLS Tears ✓ ACAO *; Wikimedia WebM origin=* ✓ state 4; Pixeldrain Range 206/ACAO */Content-Range ✓. Tier D real; A–C fail pre-IP.
 
 ## 5. Reducing data usage
-Today: 17 embeds (+admin) 0; demo/admin + Stremio direct/resolved 100% `/api/proxy` (×2 in+out); probes <1% (posters direct).
+Today: 23 embeds (+admin) 0; demo/admin + Stremio direct/resolved 100% `/api/proxy` (×2 in+out); probes <1% (posters direct).
 CDP A/B (300 s MP4 seek / 4 s HLS): BBB MP4 direct 0, upstream 4.37 MB, proxied 4.31 MB; Tears 0/4.70 MB upstream, 4.60 MB proxied; HLS 0/10.01 MB upstream, 0.83 MB proxied 4 s. Window undercounts proxied; trust CDP (206 headers overstated). 720p ≈0.7 GB/h, 1080p ≈1.8–2.7 GB/h → proxied egress/viewer-hour (+ingress); direct-first ≈0.
 Curl eligibility: archive.org *+302 dn*.archive.org+Range ✓; demo.unified-streaming HLS/themoviedb/mux control ACAO *; pixeldrain 206/ACAO */Content-Range ✓; vidrock/vidy/cinejoy/vidlink/api.wecollege no ACAO+Cloudflare.
 Options:

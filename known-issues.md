@@ -5,8 +5,8 @@ Third-party embed/player/proxy/Stremio/hosting caveats. Shorthand: m-only=manife
 ## Embed providers — general behavior
 
 - Probes advisory (WAF/captcha/XFO/frame-ancestors); /api/titles/:slug/sources template+probe; may fail, probe≠playback.
-- {tmdb}: 17 seeded need TMDB; non-TMDB skip (needs a TMDB id); admin {id}/{title}/{type}/{imdb} no TMDB; missing=template value missing; no demo.
-- Admin domains edit/disable; default_embed_providers_v1 (12), default_embed_providers_v2 (3 captcha), default_embed_providers_v3 (vidprime, anyembed) once/DB; edits/deletes persist.
+- {tmdb}: 23 seeded need TMDB; non-TMDB skip (needs a TMDB id); admin {id}/{title}/{type}/{imdb} no TMDB; missing=template value missing; no demo.
+- Admin domains edit/disable; default_embed_providers_v1 (12), v2 (3 captcha), v3 (vidprime, anyembed), v4 (cinesrc, mappletv, anthra, atlantic; captcha: vidgold, 1embed) once/DB; edits/deletes persist.
 - Autoplay/click vary; ads/geo vary.
 
 ## Title pages
@@ -17,7 +17,7 @@ Third-party embed/player/proxy/Stremio/hosting caveats. Shorthand: m-only=manife
 ## Viewer preferences, failover and controls
 
 - Auto-failover/overlay/Try next/again direct <video> only; embeds manual. Favorites first; star all provider sources; res/lang tiebreak.
-- Seeded embeds untagged (17 ''/[]; admin language/subtitleLanguages, unprobed); prefs miss until Admin→Providers tags; ! badge.
+- Seeded embeds untagged (23 ''/[]; admin language/subtitleLanguages, unprobed); prefs miss until Admin→Providers tags; ! badge.
 - Menus right-aligned ≤460px multiline; season truncated; clampMenuLeft; scroll min(420px,68vh).
 - Res Auto/1080/720/480/360 exact; embed Auto→notice; hls currentLevel Auto/height; Safari/iOS→Auto+alt direct labels; Auto/unlabeled cap 12; resume on switch.
 - Subs Off+HLS (hls.js/native <track>)+signed WebVTT; subtitleLanguage init off/manifest/native addtrack, sidecar>manifest, Off clears; manual same-player only; embeds own/none.
@@ -93,6 +93,12 @@ Third-party embed/player/proxy/Stremio/hosting caveats. Shorthand: m-only=manife
 |multiembed|frame_blocked (403 CF challenge, XFO SAMEORIGIN); unreadable→overlay Open new tab; URL ?video_id={tmdb}&tmdb=1 (+&s={season}&e={episode}); redirects streamingnow.mov.|
 |vidprime|free/no key, vidsrc.pm redirect; movie/series HLS headless Chrome 2026-12-28, no captcha/framing; 1399 S2E5+S1E1 502 via vidprime.top/api/vidora/v1/tv/1399/...?source=vjej; alt source may load.|
 |anyembed|free/no key, player.smashystream.com redirect; autoplay movie/series HLS headless Chrome 2026-12-28, no captcha/framing (550→2:15:06; 1399 S2E5→54:09) via api.anyembed.xyz/api/proxy?url=...; in-frame Tap to continue overlay+source list.|
+|cinesrc|free/no key; 1080p movie/series HLS headless Chrome 2026-12-30, no captcha/framing; series `/embed/tv/{tmdb}-{season}-{episode}` (dashed; slashed path 404); ads/trackers.|
+|mappletv|free/no key; mapple.rip→mapple.fun; movie/series HLS headless Chrome 2026-12-30, no captcha/framing; keep `%23` encoded in theme; ads/trackers.|
+|anthra|free/no key; 720p movie/series HLS headless Chrome 2026-12-30, no captcha, `frame-ancestors *` (old drop outdated).|
+|atlantic|free/no key; 720p movie/series HLS headless Chrome 2026-12-30, no captcha/framing; paused until click; UI brand "Vidora".|
+|vidgold|free/no key; in-frame Cloudflare Turnstile challenge (`player.vidgold.net/embed/...`); captcha-gated, solve in-frame/new tab.|
+|1embed|free/no key; Cloudflare Turnstile, `frame-ancestors *`; use `1embed.lol` (`1embed.cc` NXDOMAIN); captcha-gated.|
 
 ## "Ads-only" and other rejected providers
 
@@ -102,7 +108,7 @@ Third-party embed/player/proxy/Stremio/hosting caveats. Shorthand: m-only=manife
 
 Dropped after failed video tests:
 
-- vidfast.pro/vidsrc.cc Cloudflare 403/1020 (unsolvable); vidrock.ru/vidsrcme.ru timeout/ad redirect; superembed.stream XFO/frame-ancestors+404; vidsrc.to 200 empty shell; embed.su/111movies.com TLS/DNS; rivestream.org/moviesapi.club NXDOMAIN; player.videasy.net DNS→videasy.to no video; embedwave.cc broken cipher (Cipher module could not be loaded)+403/404; vidzen.fun/www.nontongo.win 403+XFO SAMEORIGIN; player.anthra.to 404/API fail; vidapi.xyz 403 no player; vidgold.net/play4u.org/1embed.cc no video; viduki.net/videm.buzz homepage 404/403.
+- vidfast.pro/vidsrc.cc Cloudflare 403/1020 (unsolvable); vidrock.ru/vidsrcme.ru timeout/ad redirect; superembed.stream XFO/frame-ancestors+404; vidsrc.to 200 empty shell; embed.su/111movies.com TLS/DNS; rivestream.org/moviesapi.club NXDOMAIN; player.videasy.net DNS→videasy.to no video; embedwave.cc broken cipher (Cipher module could not be loaded)+403/404; vidzen.fun/www.nontongo.win 403+XFO SAMEORIGIN; vidapi.xyz 403 no player; bare vidgold.net/play4u.org/1embed.cc no video; viduki.net/videm.buzz homepage 404/403.
 
 ## Direct-stream extraction (not shipped)
 
@@ -142,7 +148,7 @@ XFO SAMEORIGIN/CSP frame-ancestors blocks iframe, third-party-set; Reelraid CSP 
 
 ## Hosting
 
-- Render free ephemeral: disk wiped restart/sleep; DB re-seeds (17 embeds, no demo); admin providers/imports/watchlist/progress/reports lost; sleeps ~15 min, wake ~1 min.
+- Render free ephemeral: disk wiped restart/sleep; DB re-seeds (23 embeds, no demo); admin providers/imports/watchlist/progress/reports lost; sleeps ~15 min, wake ~1 min.
 - 5 GB/month egress: proxied video+HLS/DASH segments count; direct+m-only segments off budget (manifests only); FP fallback counts.
 - Cold boot waits TMDB: /api/home runs full TMDB collection sync (9 endpoints parallel) if configured; no TMDB→empty-catalog guidance until import/Stremio catalog.
 - DASH VOD-only single-Period: live/dynamic, multi-period, DRM (ContentProtection), DOCTYPE rejected (dash_unsupported/not_dash)→failover; SegmentTemplate $Time$ via dash.js; >1 Period SegmentTimeline not; <BaseURL>/refs unproxyable (cross-host needs crossHost token/PROXY_ALLOW_HOSTS; private/non-http)→dash_unsupported, no live upstream URLs; m-only rewrites absolute direct (public cross-host ok), credentialed/private/non-http→FP prompt.

@@ -16,6 +16,9 @@ const ALLOWED_PLACEHOLDERS = new Set(['tmdb', 'imdb', 'season', 'episode', 'type
  * X-Frame-Options: SAMEORIGIN so its Cloudflare check can only be solved in a new tab.
  * The v3 batch was checked in headless Chrome on 2026-12-28 against TMDB 550 / 693134 / 94605 /
  * 66732 and series 1399 S2E5: both play HLS with no captcha and allow framing.
+ * The v4 batch was checked in headless Chrome on 2026-12-30 against TMDB 550 / 1399 S1E1:
+ * the first four play HLS without a captcha and allow framing; VidGold and 1Embed are
+ * Turnstile captcha-gated, so they sit after the non-captcha providers in the batch.
  */
 const CORE_EMBED_PROVIDERS = [
   {
@@ -173,13 +176,75 @@ const V3_EMBED_PROVIDERS = [
   },
 ];
 
-export const DEFAULT_EMBED_PROVIDERS = [...CORE_EMBED_PROVIDERS, ...CAPTCHA_EMBED_PROVIDERS, ...V3_EMBED_PROVIDERS];
+/**
+ * Free embed players added in the v4 seed batch (2026-12-30 sweep). Non-captcha providers first,
+ * then Turnstile-gated ones. Kept in their own batch so existing databases pick them up without
+ * touching earlier rows.
+ */
+const V4_EMBED_PROVIDERS = [
+  {
+    id: 'cinesrc',
+    name: 'CineSRC',
+    priority: 180,
+    movie_url: 'https://cinesrc.st/embed/movie/{tmdb}',
+    series_url: 'https://cinesrc.st/embed/tv/{tmdb}-{season}-{episode}',
+    note: 'Free embed player, no key, TMDB ids. Plays 1080p HLS in Chrome (movie + series), no captcha, framing allowed; series path uses dashes.',
+  },
+  {
+    id: 'mappletv',
+    name: 'MappleTV',
+    priority: 190,
+    movie_url: 'https://mapple.rip/watch/movie/{tmdb}?autoPlay=true&theme=%239900ff',
+    series_url: 'https://mapple.rip/watch/tv/{tmdb}-{season}-{episode}?nextButton=true&autoPlay=true&theme=%239900ff',
+    note: 'Free embed player, no key, TMDB ids. mapple.rip redirects to mapple.fun. Plays HLS in Chrome (movie + series), no captcha, framing allowed; keep %23 encoded in theme.',
+  },
+  {
+    id: 'anthra',
+    name: 'Anthra',
+    priority: 200,
+    movie_url: 'https://player.anthra.to/movie/{tmdb}',
+    series_url: 'https://player.anthra.to/tv/{tmdb}/{season}/{episode}',
+    note: 'Free embed player, no key, TMDB ids. Plays HLS in Chrome (movie + series), no captcha, frame-ancestors *.',
+  },
+  {
+    id: 'atlantic',
+    name: 'Atlantic',
+    priority: 210,
+    movie_url: 'https://embed.atlantic.st/embed/movie/{tmdb}',
+    series_url: 'https://embed.atlantic.st/embed/tv/{tmdb}/{season}/{episode}',
+    note: 'Free embed player, no key, TMDB ids. Loads HLS in Chrome (movie + series), no captcha, framing allowed; needs a click before video starts.',
+  },
+  {
+    id: 'vidgold',
+    name: 'VidGold',
+    priority: 220,
+    movie_url: 'https://player.vidgold.net/embed/movie/{tmdb}',
+    series_url: 'https://player.vidgold.net/embed/tv/{tmdb}/{season}/{episode}',
+    note: 'Free embed player, no key, TMDB ids. Cloudflare Turnstile challenge in-frame; solve it in-frame or in a new tab.',
+  },
+  {
+    id: '1embed',
+    name: '1Embed',
+    priority: 230,
+    movie_url: 'https://1embed.lol/movie/{tmdb}',
+    series_url: 'https://1embed.lol/tv/{tmdb}/{season}/{episode}',
+    note: 'Free embed player, no key, TMDB ids. Cloudflare Turnstile challenge; frame-ancestors *, solve it in-frame or in a new tab.',
+  },
+];
+
+export const DEFAULT_EMBED_PROVIDERS = [
+  ...CORE_EMBED_PROVIDERS,
+  ...CAPTCHA_EMBED_PROVIDERS,
+  ...V3_EMBED_PROVIDERS,
+  ...V4_EMBED_PROVIDERS,
+];
 
 // Separate markers let new batches seed into existing databases without reviving deleted rows.
 const EMBED_SEED_BATCHES = [
   { marker: 'default_embed_providers_v1', providers: CORE_EMBED_PROVIDERS },
   { marker: 'default_embed_providers_v2', providers: CAPTCHA_EMBED_PROVIDERS },
   { marker: 'default_embed_providers_v3', providers: V3_EMBED_PROVIDERS },
+  { marker: 'default_embed_providers_v4', providers: V4_EMBED_PROVIDERS },
 ];
 
 function seedDefaultEmbedProviders() {

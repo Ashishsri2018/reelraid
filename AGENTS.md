@@ -32,7 +32,7 @@ Reelraid — self-hosted movie/series streaming site. Rules only: see `architect
 - DASH: unencrypted static single-Period VOD only; reject unsupported manifests/unsafe/non-proxyable refs (never expose live upstream URLs). Never widen `/api/proxy/p/:token/*splat` template/path-confinement. Keep `scheduleWhilePaused: false` permanent, hidden fatal errors deferred.
 - `m: 1` (manifest-only) / `s: 1` (subtitle-only) tokens: reject both on path proxy; `resolvePathProxyTarget` rejects `m` + strict; client strictly validates `manifestProxyUrl` (HLS/DASH only, distinct signed URL); subtitle tokens serve only sanitized WebVTT (≤2 MiB, SSRF-guarded, never media/cache/tail); raw addon subtitle URLs never survive.
 - Embed WAF/framing probes advisory/cached in `embed_checks`; `/api/titles/:slug/sources` probe-free unless `?embedProbe=1`; probes never hide/block a source.
-- Seeded embed batches insert once/DB via markers `default_embed_providers_v1/v2/v3`; never update existing DBs from edited batches or revive admin-deleted rows. Add providers via new batch/marker + update tests, README table, `known-issues.md`.
+- Seeded embed batches insert once/DB via markers `default_embed_providers_v1/v2/v3/v4`; never update existing DBs from edited batches or revive admin-deleted rows. Add providers via new batch/marker + update tests, README table, `known-issues.md`.
 - Proxy: expire every upstream URL via HMAC token; SSRF guard on DNS/IPs/redirects. HLS rewrites signed + same-site/`PROXY_ALLOW_HOSTS` only (except `m` direct rewrites under public-target validation). Cache budgets follow `PROXY_CACHE_MB`.
 
 ## Stremio
@@ -59,5 +59,5 @@ Reelraid — self-hosted movie/series streaming site. Rules only: see `architect
 ## Tests
 
 - `tests/helpers.mjs` spawns real server free port/temp `DATA_DIR`, TMDB disabled, fixed admin token; API/admin tests HTTP. Proxy/WAF tests stub `fetch` or local servers — offline/deterministic.
-- Tests assert seeded provider count/order (17 embeds), template URL shapes, validation messages, source resolution. Provider seed/validation changes usually need tests, README, `known-issues.md`.
+- Tests assert seeded provider count/order (23 embeds), template URL shapes, validation messages, source resolution. Provider seed/validation changes usually need tests, README, `known-issues.md`.
 - `tests/prefs.test.mjs` loads `public/js/prefs.js` directly under `node:test`; safe outside browser (guarded `window`/`localStorage`).

@@ -60,9 +60,9 @@ test('default embed providers are seeded once as editable embed rows in priority
   assert.equal(list[0].language, '');
   assert.deepEqual(list[0].subtitleLanguages, []);
   const embeds = list.filter((p) => p.kind === 'embed');
-  assert.equal(embeds.length, 17);
+  assert.equal(embeds.length, 23);
   assert.deepEqual(embeds.map((p) => p.id), DEFAULT_EMBED_PROVIDERS.map((p) => p.id));
-  assert.deepEqual(embeds.map((p) => p.priority), [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170]);
+  assert.deepEqual(embeds.map((p) => p.priority), [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190, 200, 210, 220, 230]);
   for (const p of embeds) {
     assert.equal(p.enabled, true);
     assert.equal(Object.hasOwn(p, 'builtin'), false);
@@ -156,10 +156,10 @@ test('provider language metadata validates, persists, stays private where needed
   deleteProvider('lang-hidden');
 });
 
-test('movie sources resolve to seventeen embed iframe URLs in priority order', async () => {
+test('movie sources resolve to twenty-three embed iframe URLs in priority order', async () => {
   const { sources, skipped } = await resolveSources(movieRow);
   assert.deepEqual(skipped, []);
-  assert.equal(sources.length, 17);
+  assert.equal(sources.length, 23);
   assert.ok(sources.every((s) => s.mode === 'embed' && s.kind === 'embed' && s.label === 'External player' && s.quality === 'Auto' && s.verified === 'embed'));
   assert.deepEqual(
     sources.map((s) => [s.providerId, s.url]),
@@ -181,17 +181,23 @@ test('movie sources resolve to seventeen embed iframe URLs in priority order', a
       ['multiembed', 'https://multiembed.mov/?video_id=550&tmdb=1'],
       ['vidprime', 'https://vidprime.top/movie/550'],
       ['anyembed', 'https://anyembed.xyz/embed/tmdb-movie-550'],
+      ['cinesrc', 'https://cinesrc.st/embed/movie/550'],
+      ['mappletv', 'https://mapple.rip/watch/movie/550?autoPlay=true&theme=%239900ff'],
+      ['anthra', 'https://player.anthra.to/movie/550'],
+      ['atlantic', 'https://embed.atlantic.st/embed/movie/550'],
+      ['vidgold', 'https://player.vidgold.net/embed/movie/550'],
+      ['1embed', 'https://1embed.lol/movie/550'],
     ],
   );
   assert.deepEqual(sources.map((s) => s.id), DEFAULT_EMBED_PROVIDERS.map((p) => `${p.id}:embed`));
   // Names come from the database rows, not hard-coded in resolveSources.
-  assert.deepEqual(sources.map((s) => s.providerName), ['VidFast', 'VidNest', 'VidRift', 'VidCine', 'Cinezo', 'VidCore', 'Vidy', 'Videm', 'VidBolt', 'VidSrc', 'VidLink', '2Embed', 'AutoEmbed', 'VixSrc', 'MultiEmbed', 'VidPrime', 'AnyEmbed']);
+  assert.deepEqual(sources.map((s) => s.providerName), ['VidFast', 'VidNest', 'VidRift', 'VidCine', 'Cinezo', 'VidCore', 'Vidy', 'Videm', 'VidBolt', 'VidSrc', 'VidLink', '2Embed', 'AutoEmbed', 'VixSrc', 'MultiEmbed', 'VidPrime', 'AnyEmbed', 'CineSRC', 'MappleTV', 'Anthra', 'Atlantic', 'VidGold', '1Embed']);
 });
 
 test('series sources substitute season and episode into every embed template', async () => {
   const { sources, skipped } = await resolveSources(seriesRow, { season: 2, episode: 5 });
   assert.deepEqual(skipped, []);
-  assert.equal(sources.length, 17);
+  assert.equal(sources.length, 23);
   const byId = Object.fromEntries(sources.map((s) => [s.providerId, s.url]));
   assert.equal(byId.vidfast, 'https://vidfast.vc/tv/1399/2/5');
   assert.equal(byId.vidnest, 'https://vidnest.fun/tv/1399/2/5');
@@ -210,6 +216,12 @@ test('series sources substitute season and episode into every embed template', a
   assert.equal(byId.multiembed, 'https://multiembed.mov/?video_id=1399&tmdb=1&s=2&e=5');
   assert.equal(byId.vidprime, 'https://vidprime.top/tv/1399/2/5');
   assert.equal(byId.anyembed, 'https://anyembed.xyz/embed/tmdb-tv-1399-2-5');
+  assert.equal(byId.cinesrc, 'https://cinesrc.st/embed/tv/1399-2-5');
+  assert.equal(byId.mappletv, 'https://mapple.rip/watch/tv/1399-2-5?nextButton=true&autoPlay=true&theme=%239900ff');
+  assert.equal(byId.anthra, 'https://player.anthra.to/tv/1399/2/5');
+  assert.equal(byId.atlantic, 'https://embed.atlantic.st/embed/tv/1399/2/5');
+  assert.equal(byId.vidgold, 'https://player.vidgold.net/embed/tv/1399/2/5');
+  assert.equal(byId['1embed'], 'https://1embed.lol/tv/1399/2/5');
 });
 
 test('seeded providers stay editable and are not recreated after an admin deletes them', async () => {
@@ -226,7 +238,7 @@ test('seeded providers stay editable and are not recreated after an admin delete
   seedProviders();
   assert.equal(getProvider('vidy'), null);
   const { sources } = await resolveSources(movieRow);
-  assert.equal(sources.length, 16);
+  assert.equal(sources.length, 22);
   assert.ok(!sources.some((s) => s.providerId === 'vidy'));
 });
 
@@ -243,12 +255,12 @@ test('custom embed providers join resolution by priority and titles without a TM
   const { sources } = await resolveSources(movieRow);
   assert.equal(sources[0].providerId, 'priority-zero');
   assert.equal(sources[0].url, 'https://zero.example.com/550');
-  assert.equal(sources.length, 17); // 16 remaining seeded + custom
+  assert.equal(sources.length, 23); // 22 remaining seeded + custom
   deleteProvider('priority-zero');
 
   const noId = await resolveSources({ id: 'tmdb:movie:999999', tmdb_id: null, type: 'movie', slug: 'no-tmdb-id', source: 'tmdb' });
   assert.deepEqual(noId.sources, []);
-  assert.equal(noId.skipped.length, 16);
+  assert.equal(noId.skipped.length, 22);
   assert.ok(noId.skipped.every((s) => s.reason === 'needs a TMDB id'));
 });
 
@@ -490,7 +502,7 @@ test('captcha provider batch seeds once into existing databases without reviving
   assert.equal(v2.value, '3');
   assert.deepEqual(
     listProviders().map((p) => p.id),
-    ['autoembed', 'vidfast', 'vidnest', 'vidrift', 'vidcine', 'cinezo', 'vidcore', 'videm', 'vidbolt', 'vidsrc', 'vidlink', 'vixsrc', 'multiembed', 'vidprime', 'anyembed'],
+    ['autoembed', 'vidfast', 'vidnest', 'vidrift', 'vidcine', 'cinezo', 'vidcore', 'videm', 'vidbolt', 'vidsrc', 'vidlink', 'vixsrc', 'multiembed', 'vidprime', 'anyembed', 'cinesrc', 'mappletv', 'anthra', 'atlantic', 'vidgold', '1embed'],
   );
   assert.equal(getProvider('autoembed').name, 'My AutoEmbed');
   assert.equal(getProvider('autoembed').priority, 7);
@@ -595,5 +607,92 @@ test('v3 provider batch seeds once into existing databases without reviving dele
     movieUrl: 'https://vidsrc.sh/embed/movie/{tmdb}',
     seriesUrl: 'https://vidsrc.sh/embed/tv/{tmdb}/{season}/{episode}',
     priority: 100,
+  });
+});
+
+test('v4 provider batch seeds once into existing databases without reviving deleted rows', async () => {
+  // Simulate a database that ran the v1-v3 seeds before the v4 batch existed.
+  const { run, get } = await import('../server/db.js');
+  const v4Ids = ['cinesrc', 'mappletv', 'anthra', 'atlantic', 'vidgold', '1embed'];
+  run("DELETE FROM meta WHERE key = 'default_embed_providers_v4'");
+  run(`DELETE FROM providers WHERE id IN (${v4Ids.map(() => '?').join(', ')})`, ...v4Ids);
+  assert.equal(get("SELECT value FROM meta WHERE key = 'default_embed_providers_v1'").value, '12');
+  assert.equal(get("SELECT value FROM meta WHERE key = 'default_embed_providers_v2'").value, '3');
+  assert.equal(get("SELECT value FROM meta WHERE key = 'default_embed_providers_v3'").value, '2');
+  assert.equal(get("SELECT value FROM meta WHERE key = 'default_embed_providers_v4'"), null);
+
+  // An admin-created provider with a colliding id keeps its version via OR IGNORE.
+  saveProvider({
+    id: '1embed',
+    name: 'My 1Embed',
+    kind: 'embed',
+    movieUrl: 'https://custom-1embed.example.com/{tmdb}',
+    priority: 9,
+  });
+  // A v1 row an admin deleted must stay deleted when the v4 batch runs.
+  deleteProvider('vidlink');
+
+  seedProviders();
+  const v4 = get("SELECT value FROM meta WHERE key = 'default_embed_providers_v4'");
+  assert.equal(v4.value, '6');
+  const ids = listProviders().map((p) => p.id);
+  for (const id of v4Ids) assert.ok(ids.includes(id), id);
+  assert.ok(!ids.includes('vidlink'));
+  // Non-captcha v4 providers rank ahead of the captcha-gated ones.
+  assert.deepEqual(
+    listProviders().filter((p) => v4Ids.includes(p.id)).map((p) => [p.id, p.priority]),
+    [
+      ['1embed', 9],
+      ['cinesrc', 180],
+      ['mappletv', 190],
+      ['anthra', 200],
+      ['atlantic', 210],
+      ['vidgold', 220],
+    ],
+  );
+
+  assert.equal(getProvider('1embed').name, 'My 1Embed');
+  assert.equal(getProvider('1embed').priority, 9);
+  assert.equal(getProvider('1embed').movieUrl, 'https://custom-1embed.example.com/{tmdb}');
+  assert.equal(getProvider('cinesrc').movieUrl, 'https://cinesrc.st/embed/movie/{tmdb}');
+  assert.equal(getProvider('cinesrc').seriesUrl, 'https://cinesrc.st/embed/tv/{tmdb}-{season}-{episode}');
+  assert.equal(getProvider('mappletv').seriesUrl, 'https://mapple.rip/watch/tv/{tmdb}-{season}-{episode}?nextButton=true&autoPlay=true&theme=%239900ff');
+  assert.equal(getProvider('vidgold').priority, 220);
+  assert.equal(getProvider('vidlink'), null);
+  // Earlier batch results are untouched by the v4 seed.
+  assert.equal(getProvider('vidy'), null);
+  assert.equal(getProvider('vixsrc').priority, 140);
+
+  // A second seed with the v4 marker in place changes nothing, even if a v4 row was deleted.
+  deleteProvider('cinesrc');
+  seedProviders();
+  assert.equal(getProvider('cinesrc'), null);
+  assert.equal(getProvider('1embed').name, 'My 1Embed');
+
+  // Restore the shared fixtures for any later tests.
+  deleteProvider('1embed');
+  saveProvider({
+    id: '1embed',
+    name: '1Embed',
+    kind: 'embed',
+    movieUrl: 'https://1embed.lol/movie/{tmdb}',
+    seriesUrl: 'https://1embed.lol/tv/{tmdb}/{season}/{episode}',
+    priority: 230,
+  });
+  saveProvider({
+    id: 'cinesrc',
+    name: 'CineSRC',
+    kind: 'embed',
+    movieUrl: 'https://cinesrc.st/embed/movie/{tmdb}',
+    seriesUrl: 'https://cinesrc.st/embed/tv/{tmdb}-{season}-{episode}',
+    priority: 180,
+  });
+  saveProvider({
+    id: 'vidlink',
+    name: 'VidLink',
+    kind: 'embed',
+    movieUrl: 'https://vidlink.pro/movie/{tmdb}',
+    seriesUrl: 'https://vidlink.pro/tv/{tmdb}/{season}/{episode}',
+    priority: 110,
   });
 });

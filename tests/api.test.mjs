@@ -431,7 +431,7 @@ test('movie sources resolve to the seeded embed providers with TMDB ids', async 
   assert.equal(res.json.season, null);
   assert.equal(res.json.episode, null);
   assert.deepEqual(res.json.skipped, []);
-  assert.equal(res.json.sources.length, 17);
+  assert.equal(res.json.sources.length, 23);
   assert.ok(
     res.json.sources.every(
       (x) =>
@@ -448,16 +448,16 @@ test('movie sources resolve to the seeded embed providers with TMDB ids', async 
   assert.equal(res.json.sources[0].providerId, 'vidfast');
   assert.equal(res.json.sources[0].providerName, 'VidFast');
   assert.equal(res.json.sources[0].url, 'https://vidfast.vc/movie/7002');
-  assert.equal(res.json.sources.at(-1).providerId, 'anyembed');
-  assert.equal(res.json.sources.at(-1).url, 'https://anyembed.xyz/embed/tmdb-movie-7002');
+  assert.equal(res.json.sources.at(-1).providerId, '1embed');
+  assert.equal(res.json.sources.at(-1).url, 'https://1embed.lol/movie/7002');
 });
 
 test('public providers endpoint lists enabled providers with language metadata and no private fields', async () => {
   const s = new Session(srv.base);
   const res = await s.get('/api/providers');
   assert.equal(res.status, 200);
-  assert.equal(res.json.providers.length, 17);
-  assert.deepEqual(res.json.providers.map((p) => p.id), ['vidfast', 'vidnest', 'vidrift', 'vidcine', 'cinezo', 'vidcore', 'vidy', 'videm', 'vidbolt', 'vidsrc', 'vidlink', '2embed', 'autoembed', 'vixsrc', 'multiembed', 'vidprime', 'anyembed']);
+  assert.equal(res.json.providers.length, 23);
+  assert.deepEqual(res.json.providers.map((p) => p.id), ['vidfast', 'vidnest', 'vidrift', 'vidcine', 'cinezo', 'vidcore', 'vidy', 'videm', 'vidbolt', 'vidsrc', 'vidlink', '2embed', 'autoembed', 'vixsrc', 'multiembed', 'vidprime', 'anyembed', 'cinesrc', 'mappletv', 'anthra', 'atlantic', 'vidgold', '1embed']);
   for (const p of res.json.providers) {
     assert.deepEqual(Object.keys(p).sort(), ['id', 'kind', 'language', 'name', 'priority', 'subtitleLanguages']);
     assert.ok(!('movieUrl' in p) && !('seriesUrl' in p) && !('headers' in p) && !('note' in p));
@@ -489,23 +489,23 @@ test('series sources require season and episode and resolve per episode', async 
   assert.equal(ep1.status, 200);
   assert.equal(ep1.json.season, 1);
   assert.equal(ep1.json.episode, 1);
-  assert.equal(ep1.json.sources.length, 17);
+  assert.equal(ep1.json.sources.length, 23);
   assert.equal(ep1.json.sources[0].url, 'https://vidfast.vc/tv/7101/1/1');
-  assert.equal(ep1.json.sources.at(-1).url, 'https://anyembed.xyz/embed/tmdb-tv-7101-1-1');
+  assert.equal(ep1.json.sources.at(-1).url, 'https://1embed.lol/tv/7101/1/1');
 
   const ep2 = await s.get('/api/titles/pioneer-one-2011/sources?season=1&episode=2');
   assert.equal(ep2.status, 200);
-  assert.equal(ep2.json.sources.length, 17);
+  assert.equal(ep2.json.sources.length, 23);
   assert.equal(ep2.json.sources[0].url, 'https://vidfast.vc/tv/7101/1/2');
 
   const ep99 = await s.get('/api/titles/pioneer-one-2011/sources?season=1&episode=99');
   assert.equal(ep99.status, 200);
-  assert.equal(ep99.json.sources.length, 17);
+  assert.equal(ep99.json.sources.length, 23);
   assert.equal(ep99.json.sources[0].url, 'https://vidfast.vc/tv/7101/1/99');
 
   const llm = await s.get('/api/titles/caminandes-2013/sources?season=1&episode=3');
   assert.equal(llm.status, 200);
-  assert.equal(llm.json.sources.length, 17);
+  assert.equal(llm.json.sources.length, 23);
   assert.equal(llm.json.sources[0].url, 'https://vidfast.vc/tv/7102/1/3');
 
   const unknown = await s.get('/api/titles/nope/sources');

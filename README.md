@@ -65,7 +65,7 @@ TMDB syncs per section: Movies (trending/popular/top-rated), Series, Anime; Home
 
 Editable `direct`/`embed` rows in Admin; none built in.
 
-**Seeded free embeds** (`SEED_EMBED_PROVIDERS=true`): 17 no-key embeds, 3 batches, priority = test order (v1 12 headless-Chrome tested; v2 3 captcha-gated; v3 2 headless 2026-12-28):
+**Seeded free embeds** (`SEED_EMBED_PROVIDERS=true`): 23 no-key embeds, 4 batches, priority = test order (v1 12 headless-Chrome tested; v2 3 captcha-gated; v3 2 headless 2026-12-28; v4 6 headless 2026-12-30, non-captcha first):
 
 | id | name | prio | movie URL | series URL | notes |
 |---|---|---:|---|---|---|
@@ -86,8 +86,14 @@ Editable `direct`/`embed` rows in Admin; none built in.
 | `multiembed` | MultiEmbed | 150 | `https://multiembed.mov/?video_id={tmdb}&tmdb=1` | `https://multiembed.mov/?video_id={tmdb}&tmdb=1&s={season}&e={episode}` | Turnstile + `X-Frame-Options: SAMEORIGIN`; new tab |
 | `vidprime` | VidPrime | 160 | `https://vidprime.top/movie/{tmdb}` | `https://vidprime.top/tv/{tmdb}/{season}/{episode}` | vidsrc.pm redirect; HLS no captcha; some titles 502 |
 | `anyembed` | AnyEmbed | 170 | `https://anyembed.xyz/embed/tmdb-movie-{tmdb}` | `https://anyembed.xyz/embed/tmdb-tv-{tmdb}-{season}-{episode}` | smashystream redirect; HLS no captcha; "Tap to continue" ad/source list |
+| `cinesrc` | CineSRC | 180 | `https://cinesrc.st/embed/movie/{tmdb}` | `https://cinesrc.st/embed/tv/{tmdb}-{season}-{episode}` | 1080p HLS, no captcha; dashed series path |
+| `mappletv` | MappleTV | 190 | `https://mapple.rip/watch/movie/{tmdb}?autoPlay=true&theme=%239900ff` | `https://mapple.rip/watch/tv/{tmdb}-{season}-{episode}?nextButton=true&autoPlay=true&theme=%239900ff` | HLS, no captcha; redirects to mapple.fun |
+| `anthra` | Anthra | 200 | `https://player.anthra.to/movie/{tmdb}` | `https://player.anthra.to/tv/{tmdb}/{season}/{episode}` | HLS, no captcha; `frame-ancestors *` |
+| `atlantic` | Atlantic | 210 | `https://embed.atlantic.st/embed/movie/{tmdb}` | `https://embed.atlantic.st/embed/tv/{tmdb}/{season}/{episode}` | HLS, no captcha; click to start |
+| `vidgold` | VidGold | 220 | `https://player.vidgold.net/embed/movie/{tmdb}` | `https://player.vidgold.net/embed/tv/{tmdb}/{season}/{episode}` | in-frame Turnstile |
+| `1embed` | 1Embed | 230 | `https://1embed.lol/movie/{tmdb}` | `https://1embed.lol/tv/{tmdb}/{season}/{episode}` | Turnstile; `frame-ancestors *` |
 
-Markers `default_embed_providers_v1/v2/v3` (12/3/2) run once per DB/batch; later batches never revive deleted rows; edits/disables/deletes persist. Seeded rows need TMDB id; `SEED_EMBED_PROVIDERS=false` skips fresh DB.
+Markers `default_embed_providers_v1/v2/v3/v4` (12/3/2/6) run once per DB/batch; later batches never revive deleted rows; edits/disables/deletes persist. Seeded rows need TMDB id; `SEED_EMBED_PROVIDERS=false` skips fresh DB.
 
 - `direct`: MP4/WebM/MKV/MOV/HLS/DASH URL after `checkStream()`; signed `/api/proxy?t=…`, manifest-only for HLS/DASH, `directUrl` if header-free (consent); failures retry manifest-only then prompt for full proxy; header-bearing HLS/DASH try manifest-only first unless full proxy chosen.
 - `embed`: `<iframe>` (`frame-src https:`) when template fills; WAF/framing probe only.

@@ -9,7 +9,7 @@ Node 22.5+ ESM/Express 5/node:sqlite; vanilla SPA+JSON API, no bundler. Dev serv
 - config.js: import side effects: root .env (real wins), DATA_DIR from repo root, data/secret.key/admin-token.txt; empty TMDB_API_KEY=/TMDB_READ_TOKEN= disables TMDB.
 - db.js: node:sqlite at import; inline ALTER TABLE migrations; adding titles.cast_members clears detail_synced_at.
 - routes/api.js public API; routes/admin.js bearer admin; catalog.js home/browse/search/detail/sources, CW, TMDB sync/import, Stremio resolve.
-- providers.js: CRUD, seeded embeds v1/v2/v3, templates; resolveSources probes (STREAM_CHECK_CONCURRENCY=6); signs proxy url, HLS/DASH manifestProxyUrl (m:1), header-free directUrl.
+- providers.js: CRUD, seeded embeds v1-v4, templates; resolveSources probes (STREAM_CHECK_CONCURRENCY=6); signs proxy url, HLS/DASH manifestProxyUrl (m:1), header-free directUrl.
 - util.js: ApiError, slugify, strict toInt, MAX_SEASON/MAX_EPISODE, mapWithConcurrency.
 - tmdb.js: TMDB_API_BASE; find/search/trending/popular/top-rated/discover/details/seasons; detail movie videos/external_ids/credits, TV +aggregate_credits.
 - streamcheck.js: playability gate; ffprobe optional (else container/content-type) via auth loopback proxy (SSRF); >=1 video+audio if present, ignore attached_pic; cache codecs in stream_checks.codecs; unknown explicit video/* rejected, generic by extension; kinds hls|dash|mp4|webm|mkv|mov (mov/mkv stay, m4v->mp4).
