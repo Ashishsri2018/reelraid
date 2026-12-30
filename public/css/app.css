@@ -4224,12 +4224,19 @@ a.report-title:hover {
     justify-content: flex-start;
     flex-wrap: wrap;
   }
-  .provider-row,
+  .provider-row {
+    flex-direction: column;
+    gap: 12px;
+  }
+  .provider-main {
+    width: 100%;
+  }
   .report-row,
   .tmdb-row {
     flex-wrap: wrap;
   }
   .provider-actions {
+    width: 100%;
     max-width: none;
     justify-content: flex-start;
   }
