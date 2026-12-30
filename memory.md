@@ -790,3 +790,20 @@ Running log of changes shipped each session.
 ### Decisions / open follow-ups
 
 - Preserved the existing first-10-episodes inner scroll preview; only the scroll trap was removed. Not pushed.
+
+## 2026-12-30 — Required Stremio genre defaults (no fake All for AIO TVDB)
+
+### What changed
+
+- **Manifest genre defaults (`public/js/stremio.js`, `public/js/views.js`)** — `normalizeCatalogExtras` now keeps a declared `genre` `default` only when it canonicalizes to a cleaned real option, persists it in normalized/stored extras and conditional `genreDefault`, and recognizes stored normalized `required: true` extras during repair. `catalogGenreChoices` keeps **All** first only for optional genre extras (bare URL) or required catalogs that explicitly declare an `All` option; required catalogs without declared `All` expose only real genres and default to the manifest default or first declared option. Only a degenerate required-genre catalog with zero declared options still falls back to `genre=All` (no menu). Removed the synthetic optimistic-All probe/fallback/session state (`stremioAllUnsupported`) from `views.js`; rows now request the chosen real genre directly (AIO TVDB Trending requests `/genre=Action` and labels the menu **Action**; Cinemeta `year` starts at its first year option).
+- **Tests/docs/smoke/release** — added `tests/stremio.test.mjs` coverage for manifest default normalization/canonicalization/invalid fallback, stored default repair, and required genre choices (255 tests pass); updated `tests/views.test.mjs` static assertions; updated `scripts/smoke/stremio-aio.mjs` to assert TVDB Action requests/menu without fake All and adjusted Load more count check; updated `AGENTS.md`, `README.md`, `architecture.md`, `known-issues.md`, `scripts/smoke/README.md`; bumped `?v=20261230-7` → `?v=20261230-8`.
+
+### Verification
+
+- `npm test` **255/255 pass**; `git diff --check` clean.
+- Live AIO smoke passed: TVDB Trending Series/Movies request `genre=Action` (no `genre=All`), menus default to Action with real genres only and no All, optional TMDB rows still use All/bare URLs, MAL rows hide menus, expand/Load more/mobile/no-home-traffic/zero page errors pass.
+
+### Decisions / open follow-ups
+
+- Live AIO `/genre=All` currently returns unfiltered data (50 series) while bare/`Action` returns Action-filtered data (19 series); Reelraid no longer depends on that undeclared behavior and follows manifest default `Action`.
+- Stored addons whose saved extras predate default persistence fall back to their first declared genre until Settings **Refresh** fetches the manifest. Not pushed (commit only).

@@ -498,7 +498,13 @@ export function normalizeCatalogExtras(cat) {
         : [];
   const requiredNames = new Set();
   for (const entry of rawList) {
-    if (entry && typeof entry === 'object' && entry.isRequired === true && typeof entry.name === 'string') {
+    if (
+      entry &&
+      typeof entry === 'object' &&
+      (entry.isRequired === true || entry.required === true) &&
+      typeof entry.name === 'string'
+    ) {
+      // `isRequired` is the manifest field; `required` is this app's stored normalized shape.
       requiredNames.add(entry.name.trim().toLowerCase());
     }
   }
@@ -514,10 +520,18 @@ export function normalizeCatalogExtras(cat) {
     seenNames.add(name);
     if (name === 'genre') {
       const options = cleanCatalogGenreOptions(entry.options);
+      // Keep the manifest's declared default only when it is one of the real
+      // options (case-insensitive, canonicalized to the declared spelling).
+      // Placeholder-only defaults (e.g. None) are discarded with the options.
+      const rawDefault = cleanText(entry.default, 80);
+      const defaultGenre = rawDefault
+        ? options.find((option) => option.toLowerCase() === rawDefault.toLowerCase()) || ''
+        : '';
       out.push({
         name,
         options,
         required: requiredNames.has(name),
+        ...(defaultGenre ? { default: defaultGenre } : {}),
         ...(typeof entry.optionsLimit === 'number' && Number.isFinite(entry.optionsLimit)
           ? { optionsLimit: entry.optionsLimit }
           : {}),
@@ -573,6 +587,7 @@ function normalizeCatalogs(raw, types) {
     if (!id) continue;
     const { extras, unsupportedRequired } = normalizeCatalogExtras(cat);
     const genreExtra = extras.find((e) => e.name === 'genre');
+    const genreDefault = genreExtra?.default || '';
     out.push({
       type,
       id,
@@ -580,10 +595,11 @@ function normalizeCatalogs(raw, types) {
       requiredExtra: catalogNeedsExtra(cat),
       extras,
       unsupportedRequired,
-      // A catalog whose only required extra is `genre` is usable once the viewer
-      // picks one (e.g. Cinemeta `year`); it must not be fetched bare.
+      // A catalog whose only required extra is `genre` is usable once a genre is
+      // supplied (manifest default or first declared option on the home row).
       requiresGenre: Boolean(genreExtra?.required),
       genreOptions: genreExtra?.options || [],
+      ...(genreDefault ? { genreDefault } : {}),
     });
   }
   return out;
@@ -688,6 +704,7 @@ export function cleanStoredAddons(value) {
         extraRequired: cat.extraRequired,
       });
       const genreExtra = stored.extras.find((e) => e.name === 'genre');
+      const genreDefault = genreExtra?.default || '';
       catalogs.push({
         type,
         id: cid,
@@ -699,6 +716,7 @@ export function cleanStoredAddons(value) {
           cat.unsupportedRequired === true || stored.unsupportedRequired,
         requiresGenre: cat.requiresGenre === true || Boolean(genreExtra?.required),
         genreOptions: genreExtra?.options?.length ? genreExtra.options : [],
+        ...(genreDefault ? { genreDefault } : {}),
       });
     }
     out.push({
@@ -1829,12 +1847,14 @@ export function catalogGenreOptions(catalog) {
 export const CATALOG_ALL_GENRE = 'All';
 
 /**
- * Builds the home-row genre menu model. Every catalog with a genre extra gets an
- * `All` choice first. Optional extras use an omitted genre (`value: ''`) so the
- * addon serves its unfiltered catalog without relying on a synthetic `genre=All`
- * value (Cinemeta returns empty for that). Required extras default to a declared
- * `All` option when present, otherwise optimistically `All` with `fallbackGenre`
- * for callers to retry when the addon rejects or returns nothing for it.
+ * Builds the home-row genre menu model. Optional genre extras get an `All` choice
+ * first using an omitted genre (`value: ''`) so the addon serves its unfiltered
+ * catalog without relying on a synthetic `genre=All` value (Cinemeta returns
+ * empty for that). Required extras use a declared `All` option when present;
+ * otherwise they default to the manifest's declared default genre (if it matches
+ * a real option) or the first declared genre, and never label/show a fake `All`
+ * for that genre. Only a degenerate required-genre catalog with no declared
+ * options falls back to `genre=All` (no menu; there are no choices to show).
  */
 export function catalogGenreChoices(catalog) {
   const declared = catalogGenreOptions(catalog);
@@ -1846,18 +1866,29 @@ export function catalogGenreChoices(catalog) {
     return {
       options: [{ value: '', label: 'All' }, ...genres.map((genre) => ({ value: genre, label: genre }))],
       defaultValue: '',
-      allValue: '',
-      fallbackGenre: '',
-      optimisticAll: false,
     };
   }
-  const allValue = declaredAll || CATALOG_ALL_GENRE;
+  if (declaredAll) {
+    return {
+      options: [{ value: declaredAll, label: 'All' }, ...genres.map((genre) => ({ value: genre, label: genre }))],
+      defaultValue: declaredAll,
+    };
+  }
+  const extraGenreDefault = Array.isArray(catalog?.extras)
+    ? catalog.extras.find((extra) => extra?.name === 'genre')?.default
+    : '';
+  const rawDefault = cleanText(catalog?.genreDefault || extraGenreDefault || '', 80).toLowerCase();
+  const defaultGenre =
+    (rawDefault ? genres.find((genre) => genre.toLowerCase() === rawDefault) : '') || genres[0] || '';
+  if (!defaultGenre) {
+    return {
+      options: [{ value: CATALOG_ALL_GENRE, label: 'All' }],
+      defaultValue: CATALOG_ALL_GENRE,
+    };
+  }
   return {
-    options: [{ value: allValue, label: 'All' }, ...genres.map((genre) => ({ value: genre, label: genre }))],
-    defaultValue: allValue,
-    allValue,
-    fallbackGenre: genres[0] || '',
-    optimisticAll: !declaredAll,
+    options: genres.map((genre) => ({ value: genre, label: genre })),
+    defaultValue: defaultGenre,
   };
 }
 
@@ -1873,8 +1904,8 @@ export function selectStremioCatalogs(addons) {
     const catalogTypes = Array.isArray(addon.catalog?.types) ? addon.catalog.types : addon.types;
     for (const catalog of addon.catalogs) {
       // Skip catalogs that need extras Reelraid cannot supply (e.g. lastVideosIds).
-      // A genre-only requirement is NOT skipped here: home attaches All (falling
-      // back to the first declared genre) or the viewer's pick so rows still render.
+      // A genre-only requirement is NOT skipped here: home attaches the manifest
+      // default or first declared genre (or the viewer's pick) so rows can render.
       if (catalog.unsupportedRequired) continue;
       if (catalog.requiredExtra && !catalog.requiresGenre) continue;
       if (Array.isArray(catalogTypes) && !catalogTypes.includes(catalog.type)) continue;

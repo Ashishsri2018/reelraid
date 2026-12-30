@@ -334,6 +334,58 @@ test('normalizeManifest builds the stored addon shape and drops unsupported reso
   assert.throws(() => normalizeManifest({ name: 'No Id' }, 'https://addon.example/manifest.json'), (err) => err.code === 'bad_manifest');
 });
 
+test('normalizeManifest preserves a declared genre default matched to cleaned options', () => {
+  const manifest = normalizeManifest(
+    {
+      id: 'org.defaults',
+      name: 'Defaults',
+      types: ['movie', 'series', 'anime'],
+      resources: ['catalog'],
+      catalogs: [
+        {
+          type: 'series',
+          id: 'tvdb.trending',
+          name: 'TVDB Trending',
+          extra: [
+            { name: 'genre', options: ['Action', 'Comedy'], isRequired: true, default: 'action' },
+            { name: 'skip' },
+          ],
+        },
+        {
+          type: 'movie',
+          id: 'bad-default',
+          name: 'Bad Default',
+          extra: [{ name: 'genre', options: ['Drama', 'Comedy'], isRequired: true, default: 'Bogus' }],
+        },
+        {
+          type: 'anime',
+          id: 'mal.top',
+          name: 'MAL Top',
+          extra: [{ name: 'genre', options: ['None'], default: 'None' }],
+        },
+      ],
+    },
+    'https://defaults.example/manifest.json',
+  );
+  const tvdb = manifest.catalogs[0];
+  assert.equal(tvdb.genreDefault, 'Action', 'default canonicalizes to the declared option spelling');
+  assert.equal(tvdb.extras[0].default, 'Action');
+  assert.deepEqual(catalogGenreChoices(tvdb), {
+    options: [
+      { value: 'Action', label: 'Action' },
+      { value: 'Comedy', label: 'Comedy' },
+    ],
+    defaultValue: 'Action',
+  });
+  const bad = manifest.catalogs[1];
+  assert.equal(Object.hasOwn(bad, 'genreDefault'), false);
+  assert.equal(Object.hasOwn(bad.extras[0], 'default'), false);
+  assert.equal(catalogGenreChoices(bad).defaultValue, 'Drama', 'invalid default falls back to the first option');
+  const placeholder = manifest.catalogs[2];
+  assert.equal(Object.hasOwn(placeholder, 'genreDefault'), false);
+  assert.deepEqual(placeholder.genreOptions, []);
+});
+
 test('normalizeManifest accepts anime catalogs and selectStremioCatalogs labels them while skipping required-extra rows', () => {
   const manifest = normalizeManifest(
     {
@@ -494,6 +546,32 @@ test('cleanStoredAddons repairs fields, deduplicates by URL and caps stored entr
     },
   ]);
   assert.equal(clean[0].enabled, false, 'addons saved before the toggle existed stay disabled');
+
+  const withDefault = cleanStoredAddons([
+    {
+      url: 'https://defaults.example/manifest.json',
+      id: 'org.defaults',
+      name: 'Defaults',
+      types: ['series'],
+      resources: ['catalog'],
+      catalog: { types: ['series'], idPrefixes: [] },
+      catalogs: [
+        {
+          type: 'series',
+          id: 'tvdb.trending',
+          name: 'TVDB Trending',
+          extras: [{ name: 'genre', options: ['Action', 'Comedy'], required: true, default: 'Action' }],
+          requiresGenre: true,
+          genreOptions: ['Action', 'Comedy'],
+        },
+      ],
+    },
+  ]);
+  assert.equal(withDefault[0].catalogs[0].genreDefault, 'Action');
+  assert.deepEqual(withDefault[0].catalogs[0].extras, [
+    { name: 'genre', options: ['Action', 'Comedy'], required: true, default: 'Action' },
+  ]);
+  assert.equal(catalogGenreChoices(withDefault[0].catalogs[0]).defaultValue, 'Action');
 
   const legacy = cleanStoredAddons([
     {
@@ -2315,48 +2393,82 @@ test('catalog extras: genre/search/skip URL building and unsupported-required de
   assert.equal(rows[1].catalog.genreOptions[0], '2024');
 });
 
-test('catalogGenreChoices puts All first, uses bare extras when optional and an optimistic fallback when required', () => {
+test('catalogGenreChoices only shows All for optional or declared-All catalogs and defaults required genres to real options', () => {
   assert.equal(CATALOG_ALL_GENRE, 'All');
 
   const optional = catalogGenreChoices({ requiresGenre: false, genreOptions: ['Action', 'Drama'] });
-  assert.deepEqual(optional.options, [
-    { value: '', label: 'All' },
-    { value: 'Action', label: 'Action' },
-    { value: 'Drama', label: 'Drama' },
-  ]);
-  assert.equal(optional.defaultValue, '');
-  assert.equal(optional.allValue, '');
-  assert.equal(optional.fallbackGenre, '');
-  assert.equal(optional.optimisticAll, false);
+  assert.deepEqual(optional, {
+    options: [
+      { value: '', label: 'All' },
+      { value: 'Action', label: 'Action' },
+      { value: 'Drama', label: 'Drama' },
+    ],
+    defaultValue: '',
+  });
 
-  const optimistic = catalogGenreChoices({ requiresGenre: true, genreOptions: ['Action', 'Drama'] });
-  assert.deepEqual(optimistic.options, [
-    { value: 'All', label: 'All' },
-    { value: 'Action', label: 'Action' },
-    { value: 'Drama', label: 'Drama' },
-  ]);
-  assert.equal(optimistic.defaultValue, 'All');
-  assert.equal(optimistic.allValue, 'All');
-  assert.equal(optimistic.fallbackGenre, 'Action');
-  assert.equal(optimistic.optimisticAll, true);
+  const requiredDefault = catalogGenreChoices({
+    requiresGenre: true,
+    genreOptions: ['Action', 'Drama'],
+    genreDefault: 'Action',
+  });
+  assert.deepEqual(requiredDefault, {
+    options: [
+      { value: 'Action', label: 'Action' },
+      { value: 'Drama', label: 'Drama' },
+    ],
+    defaultValue: 'Action',
+  });
+
+  const requiredFirst = catalogGenreChoices({ requiresGenre: true, genreOptions: ['Drama', 'Action'] });
+  assert.deepEqual(
+    requiredFirst,
+    {
+      options: [
+        { value: 'Drama', label: 'Drama' },
+        { value: 'Action', label: 'Action' },
+      ],
+      defaultValue: 'Drama',
+    },
+    'required genre without a default uses the first declared option, not a fake All',
+  );
+
+  const defaultViaExtras = catalogGenreChoices({
+    requiresGenre: true,
+    genreOptions: ['Comedy', 'Drama'],
+    extras: [{ name: 'genre', options: ['Comedy', 'Drama'], required: true, default: 'Drama' }],
+  });
+  assert.equal(defaultViaExtras.defaultValue, 'Drama');
+  const invalidDefault = catalogGenreChoices({
+    requiresGenre: true,
+    genreOptions: ['Action', 'Drama'],
+    genreDefault: 'Comedy',
+  });
+  assert.equal(invalidDefault.defaultValue, 'Action');
+  const canonicalDefault = catalogGenreChoices({
+    requiresGenre: true,
+    genreOptions: ['Action', 'Drama'],
+    genreDefault: 'action',
+  });
+  assert.equal(canonicalDefault.defaultValue, 'Action');
+  assert.deepEqual(canonicalDefault.options.find((opt) => opt.label === 'All'), undefined);
 
   const declaredAll = catalogGenreChoices({ requiresGenre: true, genreOptions: ['all', 'Comedy'] });
-  assert.deepEqual(declaredAll.options, [
-    { value: 'all', label: 'All' },
-    { value: 'Comedy', label: 'Comedy' },
-  ]);
-  assert.equal(declaredAll.defaultValue, 'all');
-  assert.equal(declaredAll.fallbackGenre, 'Comedy');
-  assert.equal(declaredAll.optimisticAll, false);
+  assert.deepEqual(declaredAll, {
+    options: [
+      { value: 'all', label: 'All' },
+      { value: 'Comedy', label: 'Comedy' },
+    ],
+    defaultValue: 'all',
+  });
 
   const legacyOnly = catalogGenreChoices({ requiresGenre: true, genreOptions: [] });
-  assert.deepEqual(legacyOnly.options, [{ value: 'All', label: 'All' }]);
-  assert.equal(legacyOnly.defaultValue, 'All');
-  assert.equal(legacyOnly.fallbackGenre, '');
-  assert.equal(legacyOnly.optimisticAll, true);
+  assert.deepEqual(legacyOnly, {
+    options: [{ value: 'All', label: 'All' }],
+    defaultValue: 'All',
+  });
 
   const noneOnly = catalogGenreChoices({ requiresGenre: false, genreOptions: ['None'] });
-  assert.deepEqual(noneOnly.options, [{ value: '', label: 'All' }]);
+  assert.deepEqual(noneOnly, { options: [{ value: '', label: 'All' }], defaultValue: '' });
   assert.deepEqual(catalogGenreOptions({ genreOptions: ['None', 'Action'] }), ['Action']);
 });
 

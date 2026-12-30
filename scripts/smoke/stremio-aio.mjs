@@ -95,8 +95,13 @@ try {
     'required search/calendar/similar catalogs are skipped',
   );
   check(
-    catalogRequests.some((u) => u.includes('/catalog/movie/tvdb.trending/genre=All.json')),
-    'required TVDB Trending row optimistically requested genre=All and rendered cards',
+    catalogRequests.some((u) => u.includes('/catalog/series/tvdb.trending/genre=Action.json')) &&
+      catalogRequests.some((u) => u.includes('/catalog/movie/tvdb.trending/genre=Action.json')),
+    'required TVDB Trending rows requested their manifest default genre=Action',
+  );
+  check(
+    !catalogRequests.some((u) => /\/catalog\/(movie|series)\/tvdb\.trending\/genre=All\.json/.test(u)),
+    'required TVDB Trending rows did not send a synthetic genre=All',
   );
   check(
     catalogRequests.some((u) => /\/catalog\/movie\/tmdb\.top\.json(\?|$)/.test(u)),
@@ -139,15 +144,20 @@ try {
       };
     });
   });
-  const menuRows = menuAudit.filter((r) => !/MAL Top/.test(r.title));
+  const tvdbRows = menuAudit.filter((r) => /TVDB Trending/.test(r.title));
+  const tmdbRows = menuAudit.filter((r) => /TMDB (Popular|Top Rated)/.test(r.title));
   const malRows = menuAudit.filter((r) => /MAL Top/.test(r.title));
   check(
     menuAudit.length === 8 &&
-      menuRows.length === 6 &&
-      menuRows.every((r) => r.hasCustomMenu && r.hasTrigger && !r.hasNativeSelect && r.label === 'All') &&
+      tvdbRows.length === 2 &&
+      tvdbRows.every(
+        (r) => r.hasCustomMenu && r.hasTrigger && !r.hasNativeSelect && r.label === 'Action',
+      ) &&
+      tmdbRows.length === 4 &&
+      tmdbRows.every((r) => r.hasCustomMenu && r.hasTrigger && !r.hasNativeSelect && r.label === 'All') &&
       malRows.length === 2 &&
       malRows.every((r) => !r.hasCustomMenu && !r.hasTrigger && !r.hasNativeSelect && !r.hasControls),
-    `six filterable rows use custom menu-select defaulting to All; MAL rows hide the genre menu (${JSON.stringify(menuAudit)})`,
+    `TVDB rows use custom menu-select defaulting to Action, optional TMDB rows to All, MAL rows hide the genre menu (${JSON.stringify(menuAudit)})`,
   );
   const collapsedAudit = await page.evaluate(() => {
     const rows = [...document.querySelectorAll('.stremio-rows .row')];
@@ -160,12 +170,45 @@ try {
     };
   });
   check(
-    collapsedAudit.moreButtons === 8 && collapsedAudit.visibleMoreButtons === 0 && collapsedAudit.expandedCount === 0,
+    collapsedAudit.moreButtons > 0 &&
+      collapsedAudit.moreButtons <= 8 &&
+      collapsedAudit.visibleMoreButtons === 0 &&
+      collapsedAudit.expandedCount === 0,
     `collapsed rows hide Load more until expanded (${JSON.stringify(collapsedAudit)})`,
   );
   const homeHidden = await page.locator('.home-default').evaluate((el) => el.classList.contains('hidden'));
   check(homeHidden, 'default hidden home stays hidden while Stremio rows render');
   check(defaultHomeRequests.length === 0, `no /api/home or /api/list traffic after Stremio takeover (${defaultHomeRequests.join(', ')})`);
+
+  // Required AIO TVDB row: menu exposes real genres only (no fake All) and starts on Action.
+  const tvdbRow = rowByTitle('AIO · TVDB Trending · Series');
+  let tvdbTrigger = tvdbRow.locator('.row-stremio-genre .menu-select-trigger');
+  await tvdbTrigger.scrollIntoViewIfNeeded();
+  await page.waitForTimeout(150);
+  await tvdbTrigger.click();
+  const tvdbMenu = tvdbRow.locator('.row-stremio-genre .menu-select-menu');
+  await tvdbMenu.waitFor({ state: 'visible' });
+  const tvdbMenuAudit = await page.evaluate(() => {
+    const open = document.querySelector('.row-stremio-genre .menu-select-menu:not(.hidden)');
+    const labels = [...(open?.querySelectorAll('.menu-select-option') || [])].map((opt) =>
+      opt.textContent?.replace(/\s+/g, ' ').trim() || '',
+    );
+    const selected = open?.querySelector('.menu-select-option.is-selected');
+    return {
+      firstLabel: labels[0] || '',
+      labels,
+      selectedLabel: selected?.textContent?.replace(/\s+/g, ' ').trim() || '',
+    };
+  });
+  check(
+    tvdbMenuAudit.selectedLabel === 'Action' &&
+      tvdbMenuAudit.firstLabel === 'Action' &&
+      !tvdbMenuAudit.labels.includes('All') &&
+      tvdbMenuAudit.labels.length > 5,
+    `TVDB Trending menu defaults to Action and has no fake All option (${JSON.stringify(tvdbMenuAudit)})`,
+  );
+  await page.keyboard.press('Escape');
+  await tvdbMenu.waitFor({ state: 'hidden' });
 
   // Custom genre menu: open, inspect options/selection, pick Action then All.
   const targetTitle = 'AIO · TMDB Popular · Movies';

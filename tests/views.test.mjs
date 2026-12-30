@@ -285,12 +285,13 @@ test('home Stremio rows reuse custom menus, expand to multiline and hide Load mo
   assert.match(views, /catalogGenreChoices/);
   assert.match(home, /createMenuSelect\(\{\s*className:\s*'row-stremio-genre'/);
   assert.doesNotMatch(home, /h\(\s*'select',\s*\{\s*class:\s*'select row-stremio-genre'/);
-  assert.match(home, /choices\.options\.filter/);
+  assert.match(home, /const genreOptions = choices \? choices\.options : \[\]/);
   assert.match(home, /const showGenre = hasGenre && genreOptions\.length > 1/);
   assert.match(home, /if \(!showGenre && !hasSearch\) return null/);
-  assert.match(home, /stremioAllUnsupported/);
+  assert.match(views, /function stremioRowExtras\(row\)[\s\S]{0,220}choices\.defaultValue/);
+  assert.doesNotMatch(home, /stremioAllUnsupported/);
+  assert.doesNotMatch(home, /optimisticAttempt/);
   assert.match(home, /fetchRowCatalog/);
-  assert.match(home, /genre:\s*choices\.fallbackGenre/);
   assert.match(home, /syncStremioRowExpanded/);
   assert.match(home, /titleAction:\s*expandBtn/);
   assert.match(home, /class:\s*'row-expand-btn icon-btn'/);

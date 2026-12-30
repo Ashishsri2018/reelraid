@@ -1,10 +1,10 @@
-import { api, sendProgressBeacon } from './api.js?v=20261230-7';
+import { api, sendProgressBeacon } from './api.js?v=20261230-8';
 // player.js (92 KB) is loaded lazily by the watch view only — see ensurePlayer.
 // Download helpers live in ui.js so syncUnderbar does not need the player module.
 let playerModulePromise = null;
 function loadPlayerModule() {
   if (!playerModulePromise) {
-    playerModulePromise = import('./player.js?v=20261230-7').catch((err) => {
+    playerModulePromise = import('./player.js?v=20261230-8').catch((err) => {
       playerModulePromise = null;
       throw err;
     });
@@ -19,7 +19,7 @@ import {
   toggleFavoriteProvider,
   languageLabel,
   subtitleLanguageSummary,
-} from './prefs.js?v=20261230-7';
+} from './prefs.js?v=20261230-8';
 import {
   h,
   icon,
@@ -42,7 +42,7 @@ import {
   resumeTarget,
   watchTargetFor,
   progressLabel,
-} from './ui.js?v=20261230-7';
+} from './ui.js?v=20261230-8';
 import {
   STREMIO_CATALOG_FETCH_CONCURRENCY,
   STREMIO_MAX_CATALOG_ITEMS,
@@ -58,8 +58,8 @@ import {
   planStremioStreams,
   selectStremioCatalogs,
   stremioProviderId,
-} from './stremio.js?v=20261230-7';
-import { createKeyedSwrCache, createSwrCache } from './swr-cache.js?v=20261230-7';
+} from './stremio.js?v=20261230-8';
+import { createKeyedSwrCache, createSwrCache } from './swr-cache.js?v=20261230-8';
 
 /* Home data is identical across returns to `/`; cache the last response so
  * navigating back from a title paints immediately instead of refetching
@@ -174,11 +174,6 @@ const STREMIO_CATALOG_CACHE_MAX = 128;
 const stremioCatalogCache = createKeyedSwrCache(STREMIO_CATALOG_CACHE_TTL_MS, {
   maxEntries: STREMIO_CATALOG_CACHE_MAX,
 });
-// Optimistic `All` probes that an addon rejected or answered empty (e.g.
-// Cinemeta year catalogs); remember them for the SPA session so the row opens
-// on its fallback genre instead of re-probing on every home visit.
-const stremioAllUnsupported = new Set();
-
 function stremioRowKey(row) {
   return `${row.addon.base}\n${row.catalog.type}\n${row.catalog.id}`;
 }
@@ -190,13 +185,10 @@ function stremioCatalogKey(row, extras = null) {
   return `${row.addon.base}\n${row.catalog.type}\n${row.catalog.id}\ngenre=${genre}\nsearch=${search}`;
 }
 
-/** Default extras for a home row: All when possible, else its first declared genre. */
+/** Default extras for a home row: required genres send their default/first option; optional extras stay bare. */
 function stremioRowExtras(row) {
   if (!row?.catalog?.requiresGenre) return {};
   const choices = catalogGenreChoices(row.catalog);
-  if (choices.optimisticAll && stremioAllUnsupported.has(stremioRowKey(row))) {
-    return { genre: choices.fallbackGenre };
-  }
   return { genre: choices.defaultValue };
 }
 
@@ -646,7 +638,7 @@ export function homeView(el, ctx) {
   // Per-row catalog extras (cache key -> { genre, search }): viewer picks persist
   // only for this home mount; pagination and expanded-row state live beside the
   // rendered rows so re-renders and Load more keep them.
-  const stremioRowState = new Map(); // baseKey -> { genre, search, items, hasMore, nextSkip, busy, expanded, paged, allUnsupported }
+  const stremioRowState = new Map(); // baseKey -> { genre, search, items, hasMore, nextSkip, busy, expanded, paged }
   const stremioRowSections = new Map(); // baseKey -> { section, track, moreBtn, statusEl, expandBtn }
   ctx.setSearchInput('');
 
@@ -993,7 +985,6 @@ export function homeView(el, ctx) {
       const baseKey = rowBaseKey(row);
       let st = stremioRowState.get(baseKey);
       if (!st) {
-        const choices = catalogGenreChoices(row.catalog);
         st = {
           ...stremioRowExtras(row),
           items: null,
@@ -1002,7 +993,6 @@ export function homeView(el, ctx) {
           busy: false,
           expanded: false,
           paged: false,
-          allUnsupported: Boolean(choices.optimisticAll && stremioAllUnsupported.has(baseKey)),
         };
         stremioRowState.set(baseKey, st);
       }
@@ -1012,28 +1002,10 @@ export function homeView(el, ctx) {
       const st = ensureRowState(row);
       return { genre: st.genre || '', search: st.search || '' };
     };
-    const isOptimisticAllPending = (row) => {
-      const choices = catalogGenreChoices(row.catalog);
-      if (!choices.optimisticAll || !choices.fallbackGenre) return false;
-      const baseKey = rowBaseKey(row);
-      const st = stremioRowState.get(baseKey);
-      if (!st || st.allUnsupported || stremioAllUnsupported.has(baseKey)) return false;
-      return (st.genre || '') === choices.defaultValue;
-    };
     for (const row of rows) {
       const key = stremioCatalogKey(row, rowExtrasFor(row));
       const hit = stremioCatalogCache.peek(key, now);
-      // An empty page cached for an optimistic All probe is not proof the addon
-      // supports All: retry through the fallback genre instead of showing empty.
-      const usable =
-        hit &&
-        !(
-          hit.value?.ok &&
-          Array.isArray(hit.value.items) &&
-          hit.value.items.length === 0 &&
-          isOptimisticAllPending(row)
-        );
-      if (usable) {
+      if (hit) {
         cachedResults.set(key, hit.value);
         resultsByKey.set(key, hit.value);
         if (!hit.fresh) fetchRows.push(row);
@@ -1043,30 +1015,8 @@ export function homeView(el, ctx) {
     }
 
     async function fetchRowCatalog(row, requestSignal) {
-      const baseKey = rowBaseKey(row);
-      const choices = catalogGenreChoices(row.catalog);
       const extras = rowExtrasFor(row);
-      const optimisticAttempt =
-        choices.optimisticAll &&
-        Boolean(choices.fallbackGenre) &&
-        choices.fallbackGenre !== extras.genre &&
-        extras.genre === choices.defaultValue &&
-        !stremioAllUnsupported.has(baseKey) &&
-        !stremioRowState.get(baseKey)?.allUnsupported;
-      let res = await fetchCatalogPage(row.addon, row.catalog, { signal: requestSignal, extras });
-      if (optimisticAttempt && !res?.aborted && (!res?.ok || !res.items?.length)) {
-        const fallbackRes = await fetchCatalogPage(row.addon, row.catalog, {
-          signal: requestSignal,
-          extras: { ...extras, genre: choices.fallbackGenre },
-        });
-        if (!fallbackRes?.aborted) {
-          stremioAllUnsupported.add(baseKey);
-          const st = ensureRowState(row);
-          st.allUnsupported = true;
-          if (!st.genre || st.genre === choices.defaultValue) st.genre = choices.fallbackGenre;
-        }
-        return { res: fallbackRes, key: stremioCatalogKey(row, rowExtrasFor(row)) };
-      }
+      const res = await fetchCatalogPage(row.addon, row.catalog, { signal: requestSignal, extras });
       return { res, key: stremioCatalogKey(row, rowExtrasFor(row)) };
     }
 
@@ -1078,13 +1028,7 @@ export function homeView(el, ctx) {
       const hasSearch = extras.some((e) => e.name === 'search');
       if (!hasGenre && !hasSearch) return null;
       const choices = hasGenre ? catalogGenreChoices(row.catalog) : null;
-      const allUnsupported = Boolean(
-        choices?.optimisticAll &&
-          (st?.allUnsupported || stremioAllUnsupported.has(baseKey)),
-      );
-      const genreOptions = choices
-        ? choices.options.filter((opt) => !(allUnsupported && opt.value === choices.allValue))
-        : [];
+      const genreOptions = choices ? choices.options : [];
       // A genre extra with no real categories (just All) is not a filter; keep
       // the row head clean instead of rendering a fake single/None menu.
       const showGenre = hasGenre && genreOptions.length > 1;
