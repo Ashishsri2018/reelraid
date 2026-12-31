@@ -120,7 +120,7 @@ test('overview reports catalog, provider, report and client counters', async () 
   assert.equal(typeof res.json.ffprobe, 'boolean');
   assert.equal(res.json.adminTokenFromEnv, true);
   assert.deepEqual(res.json.catalog, { total: 10, movies: 8, series: 2, tmdb: 10, episodes: 5 });
-  assert.deepEqual(res.json.providers, { total: 23, enabled: 23, direct: 0, embed: 23 });
+  assert.deepEqual(res.json.providers, { total: 24, enabled: 24, direct: 0, embed: 24 });
   assert.equal(res.json.reportsOpen, 0);
   assert.equal(res.json.watchlistEntries, 0);
   assert.equal(res.json.progressEntries, 0);
@@ -147,7 +147,7 @@ test('overview reports catalog, provider, report and client counters', async () 
 
   const list = await admin.get('/api/admin/providers');
   assert.equal(list.status, 200);
-  assert.equal(list.json.providers.length, 23);
+  assert.equal(list.json.providers.length, 24);
   const seeded = list.json.providers;
   assert.deepEqual(
     seeded.map((p) => [p.id, p.kind, p.enabled, p.priority]),
@@ -175,6 +175,7 @@ test('overview reports catalog, provider, report and client counters', async () 
       ['atlantic', 'embed', true, 210],
       ['vidgold', 'embed', true, 220],
       ['1embed', 'embed', true, 230],
+      ['rive', 'embed', true, 240],
     ],
   );
   for (const p of seeded) {
@@ -326,10 +327,10 @@ test('embed providers can be added, updated in place and deleted with sanitized 
   assert.equal(Object.hasOwn(p, 'builtin'), false);
 
   let list = await admin.get('/api/admin/providers');
-  assert.equal(list.json.providers.length, 24);
+  assert.equal(list.json.providers.length, 25);
   assert.equal(list.json.providers.filter((x) => x.id === 'my-embeds').length, 1);
   let overview = await admin.get('/api/admin/overview');
-  assert.deepEqual(overview.json.providers, { total: 24, enabled: 24, direct: 0, embed: 24 });
+  assert.deepEqual(overview.json.providers, { total: 25, enabled: 25, direct: 0, embed: 25 });
 
   // Unknown provider in a test call is a 404.
   const unknownTest = await admin.post('/api/admin/providers/nope/test');
@@ -377,12 +378,12 @@ test('embed providers can be added, updated in place and deleted with sanitized 
   list = await admin.get('/api/admin/providers');
   assert.equal(list.json.providers.filter((x) => x.id === 'my-embeds').length, 1);
   overview = await admin.get('/api/admin/overview');
-  assert.deepEqual(overview.json.providers, { total: 24, enabled: 23, direct: 0, embed: 24 });
+  assert.deepEqual(overview.json.providers, { total: 25, enabled: 24, direct: 0, embed: 25 });
 
   // Disabled providers disappear from the public settings list, then return with updated metadata.
   const pubSession = new Session(srv.base);
   let publicProviders = await pubSession.get('/api/providers');
-  assert.equal(publicProviders.json.providers.length, 23);
+  assert.equal(publicProviders.json.providers.length, 24);
   assert.ok(!publicProviders.json.providers.some((x) => x.id === 'my-embeds'));
   assert.ok(!('headers' in publicProviders.json.providers[0]) && !('movieUrl' in publicProviders.json.providers[0]));
 
@@ -401,7 +402,7 @@ test('embed providers can be added, updated in place and deleted with sanitized 
   assert.deepEqual(partial.json.provider.subtitleLanguages, ['fr', 'en']);
 
   publicProviders = await pubSession.get('/api/providers');
-  assert.equal(publicProviders.json.providers.length, 24);
+  assert.equal(publicProviders.json.providers.length, 25);
   const publicMine = publicProviders.json.providers.find((x) => x.id === 'my-embeds');
   assert.deepEqual(publicMine, { id: 'my-embeds', name: 'My Embeds v2', kind: 'embed', priority: 5, language: 'fr', subtitleLanguages: ['fr', 'en'] });
   assert.deepEqual(Object.keys(publicMine).sort(), ['id', 'kind', 'language', 'name', 'priority', 'subtitleLanguages']);
@@ -416,7 +417,7 @@ test('embed providers can be added, updated in place and deleted with sanitized 
   assert.equal(badSubtitles.status, 400);
   assert.match(badSubtitles.json.error.message, /^Subtitle languages must be/);
   const still = await admin.get('/api/admin/providers');
-  assert.equal(still.json.providers.length, 24);
+  assert.equal(still.json.providers.length, 25);
   const stillMine = still.json.providers.find((x) => x.id === 'my-embeds');
   assert.equal(stillMine.language, 'fr');
   assert.deepEqual(stillMine.subtitleLanguages, ['fr', 'en']);
@@ -431,7 +432,7 @@ test('embed providers can be added, updated in place and deleted with sanitized 
   assert.equal(gone.json.error.message, 'Provider not found.');
 
   overview = await admin.get('/api/admin/overview');
-  assert.deepEqual(overview.json.providers, { total: 23, enabled: 23, direct: 0, embed: 23 });
+  assert.deepEqual(overview.json.providers, { total: 24, enabled: 24, direct: 0, embed: 24 });
 });
 
 /* ------------------------------------------------------------------ */
@@ -443,7 +444,7 @@ test('seeded embed providers can be disabled and re-enabled and sources follow',
   await pub.get('/api/list');
   const before = await pub.get('/api/titles/sintel-2010/sources');
   assert.equal(before.status, 200);
-  assert.equal(before.json.sources.length, 23);
+  assert.equal(before.json.sources.length, 24);
   assert.equal(before.json.sources[0].providerId, 'vidfast');
   assert.deepEqual(before.json.skipped, []);
 
@@ -459,12 +460,12 @@ test('seeded embed providers can be disabled and re-enabled and sources follow',
 
   const off = await pub.get('/api/titles/sintel-2010/sources');
   assert.equal(off.status, 200);
-  assert.equal(off.json.sources.length, 22);
+  assert.equal(off.json.sources.length, 23);
   assert.ok(!off.json.sources.some((s) => s.providerId === 'vidfast'));
   assert.deepEqual(off.json.skipped, []);
 
   const overview = await admin.get('/api/admin/overview');
-  assert.deepEqual(overview.json.providers, { total: 23, enabled: 22, direct: 0, embed: 23 });
+  assert.deepEqual(overview.json.providers, { total: 24, enabled: 23, direct: 0, embed: 24 });
 
   const enabled = await admin.post('/api/admin/providers', { id: 'vidfast', enabled: true, priority: 10 });
   assert.equal(enabled.status, 201);
@@ -472,7 +473,7 @@ test('seeded embed providers can be disabled and re-enabled and sources follow',
   assert.equal(enabled.json.provider.priority, 10);
 
   const after = await pub.get('/api/titles/sintel-2010/sources');
-  assert.equal(after.json.sources.length, 23);
+  assert.equal(after.json.sources.length, 24);
   assert.equal(after.json.sources[0].providerId, 'vidfast');
   assert.deepEqual(after.json.skipped, []);
 });

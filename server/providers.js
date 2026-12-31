@@ -19,6 +19,8 @@ const ALLOWED_PLACEHOLDERS = new Set(['tmdb', 'imdb', 'season', 'episode', 'type
  * The v4 batch was checked in headless Chrome on 2026-12-30 against TMDB 550 / 1399 S1E1:
  * the first four play HLS without a captcha and allow framing; VidGold and 1Embed are
  * Turnstile captcha-gated, so they sit after the non-captcha providers in the batch.
+ * The v5 batch adds Rive (rivestream.app) from the 2026-12-31 sweep; Cloudflare returns a
+ * managed challenge to plain HTTP probes and X-Frame-Options: SAMEORIGIN is set.
  */
 const CORE_EMBED_PROVIDERS = [
   {
@@ -232,11 +234,27 @@ const V4_EMBED_PROVIDERS = [
   },
 ];
 
+/**
+ * Free embed player added in the v5 seed batch (2026-12-31): Rive (rivestream.app). Its own
+ * batch keeps existing databases from re-inserting rows an admin already edited or deleted.
+ */
+const V5_EMBED_PROVIDERS = [
+  {
+    id: 'rive',
+    name: 'Rive',
+    priority: 240,
+    movie_url: 'https://www.rivestream.app/embed?type=movie&id={tmdb}',
+    series_url: 'https://www.rivestream.app/embed?type=tv&id={tmdb}&season={season}&episode={episode}',
+    note: 'Free embed player, no key, TMDB ids. Cloudflare challenge and X-Frame-Options: SAMEORIGIN on plain probes; open in a new tab if the frame blocks.',
+  },
+];
+
 export const DEFAULT_EMBED_PROVIDERS = [
   ...CORE_EMBED_PROVIDERS,
   ...CAPTCHA_EMBED_PROVIDERS,
   ...V3_EMBED_PROVIDERS,
   ...V4_EMBED_PROVIDERS,
+  ...V5_EMBED_PROVIDERS,
 ];
 
 // Separate markers let new batches seed into existing databases without reviving deleted rows.
@@ -245,6 +263,7 @@ const EMBED_SEED_BATCHES = [
   { marker: 'default_embed_providers_v2', providers: CAPTCHA_EMBED_PROVIDERS },
   { marker: 'default_embed_providers_v3', providers: V3_EMBED_PROVIDERS },
   { marker: 'default_embed_providers_v4', providers: V4_EMBED_PROVIDERS },
+  { marker: 'default_embed_providers_v5', providers: V5_EMBED_PROVIDERS },
 ];
 
 function seedDefaultEmbedProviders() {

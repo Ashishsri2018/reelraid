@@ -23,7 +23,7 @@ Reelraid — self-hosted movie/series streaming site. Rules only; detail lives i
 - Transport: **Play direct** consent → manifest-only (HLS/DASH) → **Use full proxy** prompt. Never silent full-proxy/auto-consent. Full contract: `architecture.md`.
 - DASH: static single-Period unencrypted VOD only. Never widen `/api/proxy/p/:token/*splat`. `scheduleWhilePaused:false` permanent. `m:1`/`s:1` tokens rejected on path proxy; raw addon subtitle URLs never survive.
 - Proxy URLs are expiring HMAC tokens; SSRF-guard DNS/redirects. Embed probes advisory/cached, never hide a source.
-- Seeded embeds: once-per-DB markers `default_embed_providers_v1..v4`; never revive admin-deleted rows. New providers need new marker + tests + `providers.md`/`known-issues.md` updates.
+- Seeded embeds: once-per-DB markers `default_embed_providers_v1..v5`; never revive admin-deleted rows. New providers need new marker + tests + `providers.md`/`known-issues.md` updates.
 
 ## Stremio
 
@@ -38,4 +38,4 @@ Reelraid — self-hosted movie/series streaming site. Rules only; detail lives i
 
 ## Tests
 
-- `tests/helpers.mjs` spawns a real server (free port, temp `DATA_DIR`, TMDB off, fixed admin token); proxy/WAF tests stub network — offline/deterministic. Provider tests assert seeded count/order (23), template shapes, validation messages.
+- `tests/helpers.mjs` spawns a real server (free port, temp `DATA_DIR`, TMDB off, fixed admin token); proxy/WAF tests stub network — offline/deterministic. Provider tests assert seeded count/order (24), template shapes, validation messages.

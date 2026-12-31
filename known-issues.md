@@ -34,6 +34,7 @@ Caveats and limitations only. Mechanics: [api.md](api.md) (player/proxy), [provi
 |atlantic|HLS, no captcha; click to start.|
 |vidgold|In-frame Turnstile.|
 |1embed|Turnstile; use `1embed.lol`.|
+|rive|Cloudflare challenge + `X-Frame-Options: SAMEORIGIN` on plain probes; use `www.rivestream.app` (`.org` was dropped).|
 
 Rejected/dropped (ads-only or broken, not seeded): bingeapi.st, zoryva.me, vidly.pro, vidfast.pro, vidsrc.cc, vidrock.ru, vidsrcme.ru, superembed.stream, vidsrc.to, embed.su, 111movies.com, rivestream.org, moviesapi.club, player.videasy.net, embedwave.cc, vidzen.fun, www.nontongo.win, vidapi.xyz, bare vidgold.net/play4u.org/1embed.cc, viduki.net, videm.buzz (homepage).
 

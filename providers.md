@@ -24,7 +24,7 @@ The public list (`GET /api/providers`) only returns enabled providers with `{id,
 
 ## Built-in free embeds
 
-On a fresh database (unless `SEED_EMBED_PROVIDERS=false`), Reelraid seeds 23 free, no-key embed providers in 4 batches. Per-provider quirks: [known-issues.md](known-issues.md). Lower numbers play first. Each batch runs **once per database** (markers `default_embed_providers_v1`–`v4`), so your edits, disables, and deletes in Admin are never overwritten, and deleted providers never come back.
+On a fresh database (unless `SEED_EMBED_PROVIDERS=false`), Reelraid seeds 24 free, no-key embed providers in 5 batches. Per-provider quirks: [known-issues.md](known-issues.md). Lower numbers play first. Each batch runs **once per database** (markers `default_embed_providers_v1`–`v5`), so your edits, disables, and deletes in Admin are never overwritten, and deleted providers never come back.
 
 | Priority | Name | Movie | Series | Notes |
 |---:|---|---|---|---|
@@ -51,6 +51,7 @@ On a fresh database (unless `SEED_EMBED_PROVIDERS=false`), Reelraid seeds 23 fre
 | 210 | Atlantic | `https://embed.atlantic.st/embed/movie/{tmdb}` | `https://embed.atlantic.st/embed/tv/{tmdb}/{season}/{episode}` | click to play |
 | 220 | VidGold | `https://player.vidgold.net/embed/movie/{tmdb}` | `https://player.vidgold.net/embed/tv/{tmdb}/{season}/{episode}` | captcha |
 | 230 | 1Embed | `https://1embed.lol/movie/{tmdb}` | `https://1embed.lol/tv/{tmdb}/{season}/{episode}` | captcha |
+| 240 | Rive | `https://www.rivestream.app/embed?type=movie&id={tmdb}` | `https://www.rivestream.app/embed?type=tv&id={tmdb}&season={season}&episode={episode}` | Cloudflare challenge, framing blocked |
 
 Seeded embeds need a TMDB id to play. You can rename, re-prioritize, disable, or delete any of them in Admin — your changes stick.
 

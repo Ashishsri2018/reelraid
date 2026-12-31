@@ -44,7 +44,7 @@ The full list of settings is in [configuration.md](configuration.md) — most pe
 
 Two kinds of providers, both managed in **Admin → Providers**:
 
-- **Embeds** — third-party pages that play the video in their own player. Out of the box, Reelraid seeds 23 free ones (VidFast, VidNest, VidSrc, and others). They need a TMDB id to work, and you can reorder, disable, edit, or delete any of them — your changes stick. Some show ads or ask you to click play; a few show a captcha (the player helps you solve it or open it in a new tab). The full list and how to add your own providers: [providers.md](providers.md).
+- **Embeds** — third-party pages that play the video in their own player. Out of the box, Reelraid seeds 24 free ones (VidFast, VidNest, VidSrc, and others). They need a TMDB id to work, and you can reorder, disable, edit, or delete any of them — your changes stick. Some show ads or ask you to click play; a few show a captcha (the player helps you solve it or open it in a new tab). The full list and how to add your own providers: [providers.md](providers.md).
 - **Direct links** — URLs to actual video files/streams that you add yourself. Reelraid checks each link actually serves browser-playable video before offering it, and can play it directly, relay just its manifest, or proxy the whole stream — your choice, asked the first time.
 
 ### Stremio addons (optional)
