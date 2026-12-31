@@ -2637,6 +2637,8 @@ test('settings places Stremio addons above favorites with icon controls and auto
   assert.match(settings, /settings-addon-refresh/);
   assert.match(settings, /settings-addon-replace/);
   assert.match(settings, /settings-addon-configure/);
+  assert.match(settings, /class: `icon-btn settings-addon-action settings-addon-configure \$\{configRequired \? 'is-required' : ''\}`\.trim\(\)/);
+  assert.match(settings, /h\('span', \{ class: 'settings-addon-actions' \}, configureLink, refreshBtn, replaceBtn\)/);
   assert.match(settings, /icon\('refresh', 15\)/);
   assert.match(settings, /icon\('edit', 15\)/);
   assert.match(settings, /icon\('gear', 15\)/);

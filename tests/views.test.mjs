@@ -200,6 +200,23 @@ test('watch underbar actions collapse behind an accessible toggle by default', (
   assert.match(css, /\.watch-underbar\.is-open \.watch-underbar-chevron\s*\{[^}]*rotate\(180deg\)/);
 });
 
+test('watch overview collapses long descriptions behind a show-more toggle', () => {
+  const watch = views.slice(views.indexOf('export function watchView'), views.indexOf('/* ----------------------------------- list'));
+  assert.match(watch, /class: 'watch-overview is-collapsed', id: 'watch-overview'/);
+  assert.match(watch, /class: 'watch-overview-toggle hidden'/);
+  assert.match(watch, /'aria-controls': 'watch-overview'/);
+  assert.match(watch, /'aria-expanded': 'false'/);
+  assert.match(watch, /overviewExpanded \? 'Show less' : 'Show more'/);
+  assert.match(watch, /aboutTextEl\.classList\.toggle\('is-collapsed', !overviewExpanded\)/);
+  assert.match(watch, /aboutTextEl\.scrollHeight > aboutTextEl\.clientHeight \+ 1/);
+  assert.match(watch, /icon\('chevronDown', 14, 'watch-overview-chevron'\)/);
+
+  const css = fs.readFileSync(new URL('../public/css/app.css', import.meta.url), 'utf8');
+  assert.match(css, /\.watch-overview\.is-collapsed\s*\{[^}]*-webkit-line-clamp:\s*4[^}]*overflow:\s*hidden/);
+  assert.match(css, /\.watch-overview-toggle\s*\{/);
+  assert.match(css, /\.watch-overview-toggle\[aria-expanded='true'\] \.watch-overview-chevron svg\s*\{[^}]*rotate\(180deg\)/);
+});
+
 test('watch source picks and underbar state stay wired to the player', () => {
   const watch = views.slice(views.indexOf('export function watchView'), views.indexOf('/* ----------------------------------- list'));
   assert.match(watch, /if \(player\) player\.selectSource\(idx, \{ gesture: true \}\);/);

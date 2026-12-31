@@ -1,10 +1,10 @@
-import { api, sendProgressBeacon } from './api.js?v=20261230-10';
+import { api, sendProgressBeacon } from './api.js?v=20261231-1';
 // player.js (92 KB) is loaded lazily by the watch view only — see ensurePlayer.
 // Download helpers live in ui.js so syncUnderbar does not need the player module.
 let playerModulePromise = null;
 function loadPlayerModule() {
   if (!playerModulePromise) {
-    playerModulePromise = import('./player.js?v=20261230-10').catch((err) => {
+    playerModulePromise = import('./player.js?v=20261231-1').catch((err) => {
       playerModulePromise = null;
       throw err;
     });
@@ -19,7 +19,7 @@ import {
   toggleFavoriteProvider,
   languageLabel,
   subtitleLanguageSummary,
-} from './prefs.js?v=20261230-10';
+} from './prefs.js?v=20261231-1';
 import {
   h,
   icon,
@@ -43,7 +43,7 @@ import {
   resumeTarget,
   watchTargetFor,
   progressLabel,
-} from './ui.js?v=20261230-10';
+} from './ui.js?v=20261231-1';
 import {
   STREMIO_CATALOG_FETCH_CONCURRENCY,
   STREMIO_MAX_CATALOG_ITEMS,
@@ -59,8 +59,8 @@ import {
   planStremioStreams,
   selectStremioCatalogs,
   stremioProviderId,
-} from './stremio.js?v=20261230-10';
-import { createKeyedSwrCache, createSwrCache } from './swr-cache.js?v=20261230-10';
+} from './stremio.js?v=20261231-1';
+import { createKeyedSwrCache, createSwrCache } from './swr-cache.js?v=20261231-1';
 
 /* Home data is identical across returns to `/`; cache the last response so
  * navigating back from a title paints immediately instead of refetching
@@ -3561,6 +3561,40 @@ export function watchView(el, ctx, params = {}) {
 
     const aboutText = isSeries ? currentEpisode?.overview || detail.overview : detail.overview;
 
+    // Long overviews clamp to four lines; the toggle only appears when the text actually overflows.
+    let overviewExpanded = false;
+    let aboutTextEl = null;
+    let aboutToggle = null;
+    const syncAboutToggle = () => {
+      if (!aboutTextEl || !aboutToggle) return;
+      const overflows = overviewExpanded || aboutTextEl.scrollHeight > aboutTextEl.clientHeight + 1;
+      aboutToggle.classList.toggle('hidden', !overflows);
+      aboutToggle.setAttribute('aria-expanded', overviewExpanded ? 'true' : 'false');
+      aboutToggle.replaceChildren(
+        document.createTextNode(overviewExpanded ? 'Show less' : 'Show more'),
+        icon('chevronDown', 14, 'watch-overview-chevron'),
+      );
+    };
+    if (aboutText) {
+      aboutTextEl = h('p', { class: 'watch-overview is-collapsed', id: 'watch-overview' }, aboutText);
+      aboutToggle = h(
+        'button',
+        {
+          class: 'watch-overview-toggle hidden',
+          type: 'button',
+          'aria-controls': 'watch-overview',
+          'aria-expanded': 'false',
+          onclick: () => {
+            overviewExpanded = !overviewExpanded;
+            aboutTextEl.classList.toggle('is-collapsed', !overviewExpanded);
+            syncAboutToggle();
+          },
+        },
+        'Show more',
+        icon('chevronDown', 14, 'watch-overview-chevron'),
+      );
+    }
+
     const infoColumn = h(
       'div',
       { class: 'watch-info' },
@@ -3569,7 +3603,8 @@ export function watchView(el, ctx, params = {}) {
         { class: 'watch-about' },
         h('h2', { class: 'watch-about-title' }, isSeries ? `${epCode(season, episode)} · ${epName}` : detail.title),
         aboutBits.length ? h('div', { class: 'watch-about-meta' }, aboutBits.join(' · ')) : null,
-        aboutText ? h('p', { class: 'watch-overview' }, aboutText) : null,
+        aboutTextEl,
+        aboutToggle,
       ),
       h(
         'div',
@@ -3676,6 +3711,13 @@ export function watchView(el, ctx, params = {}) {
       el,
       h('div', { class: 'page-watch' }, h('div', { class: 'watch-wrap' }, topbar, layout, stripEl)),
     );
+
+    if (aboutTextEl) {
+      requestAnimationFrame(() => {
+        if (disposed) return;
+        syncAboutToggle();
+      });
+    }
 
     /* ---------------------------------- player ---------------------------------- */
 

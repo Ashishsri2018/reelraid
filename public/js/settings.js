@@ -1,5 +1,5 @@
-import { api } from './api.js?v=20261230-10';
-import { h, icon, toast, openModal } from './ui.js?v=20261230-10';
+import { api } from './api.js?v=20261231-1';
+import { h, icon, toast, openModal } from './ui.js?v=20261231-1';
 import {
   DEFAULT_PREFS,
   LANGUAGE_OPTIONS,
@@ -10,7 +10,7 @@ import {
   prefsPersisted,
   savePrefs,
   toggleFavoriteProvider,
-} from './prefs.js?v=20261230-10';
+} from './prefs.js?v=20261231-1';
 import {
   STREMIO_TIMEOUT_DEFAULT,
   STREMIO_TIMEOUT_MAX,
@@ -23,7 +23,7 @@ import {
   refreshStoredAddon,
   stremioConfigureUrl,
   stremioProviderId,
-} from './stremio.js?v=20261230-10';
+} from './stremio.js?v=20261231-1';
 
 function languageOptions(current, { includeOff = false, anyLabel }) {
   const options = [h('option', { value: 'any', selected: current === 'any' }, anyLabel)];
@@ -264,7 +264,7 @@ export function openSettingsModal() {
         ? h(
             'a',
             {
-              class: `settings-addon-configure ${configRequired ? 'is-required' : ''}`.trim(),
+              class: `icon-btn settings-addon-action settings-addon-configure ${configRequired ? 'is-required' : ''}`.trim(),
               href: configureUrl,
               target: '_blank',
               rel: 'noopener',
@@ -339,10 +339,9 @@ export function openSettingsModal() {
             { class: 'settings-addon-title' },
             h('span', { class: 'settings-addon-name' }, addon.name),
             flag,
-            configureLink,
           ),
           h('span', { class: 'settings-addon-meta' }, addonMeta(addon)),
-          h('span', { class: 'settings-addon-actions' }, refreshBtn, replaceBtn),
+          h('span', { class: 'settings-addon-actions' }, configureLink, refreshBtn, replaceBtn),
         ),
         enableBtn,
         removeBtn,

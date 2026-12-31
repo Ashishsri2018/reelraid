@@ -2329,6 +2329,36 @@ textarea.input {
   line-height: 1.6;
 }
 
+.watch-overview.is-collapsed {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  line-clamp: 4;
+  overflow: hidden;
+}
+
+.watch-overview-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent-soft);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.watch-overview-toggle:hover {
+  color: var(--accent);
+}
+
+.watch-overview-toggle[aria-expanded='true'] .watch-overview-chevron svg {
+  transform: rotate(180deg);
+}
+
 .watch-sources-head {
   display: flex;
   align-items: center;
@@ -4499,8 +4529,8 @@ a.report-title:hover {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
+  width: 32px;
+  height: 32px;
   border: 1px solid var(--line-strong);
   border-radius: 50%;
   background: rgba(255, 255, 255, 0.04);
