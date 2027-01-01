@@ -1,10 +1,10 @@
-import { api, sendProgressBeacon } from './api.js?v=20270101-4';
+import { api, sendProgressBeacon } from './api.js?v=20270101-5';
 // player.js (92 KB) is loaded lazily by the watch view only — see ensurePlayer.
 // Download helpers live in ui.js so syncUnderbar does not need the player module.
 let playerModulePromise = null;
 function loadPlayerModule() {
   if (!playerModulePromise) {
-    playerModulePromise = import('./player.js?v=20270101-4').catch((err) => {
+    playerModulePromise = import('./player.js?v=20270101-5').catch((err) => {
       playerModulePromise = null;
       throw err;
     });
@@ -19,7 +19,7 @@ import {
   toggleFavoriteProvider,
   languageLabel,
   subtitleLanguageSummary,
-} from './prefs.js?v=20270101-4';
+} from './prefs.js?v=20270101-5';
 import {
   h,
   icon,
@@ -43,7 +43,7 @@ import {
   resumeTarget,
   watchTargetFor,
   progressLabel,
-} from './ui.js?v=20270101-4';
+} from './ui.js?v=20270101-5';
 import {
   STREMIO_CATALOG_FETCH_CONCURRENCY,
   STREMIO_MAX_CATALOG_ITEMS,
@@ -59,8 +59,8 @@ import {
   planStremioStreams,
   selectStremioCatalogs,
   stremioProviderId,
-} from './stremio.js?v=20270101-4';
-import { createKeyedSwrCache, createSwrCache } from './swr-cache.js?v=20270101-4';
+} from './stremio.js?v=20270101-5';
+import { createKeyedSwrCache, createSwrCache } from './swr-cache.js?v=20270101-5';
 
 /* Home data is identical across returns to `/`; cache the last response so
  * navigating back from a title paints immediately instead of refetching
