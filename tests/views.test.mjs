@@ -407,3 +407,22 @@ test('billboard shortens when Continue Watching has entries', () => {
   assert.match(paint, /if \(cont\.length\) bb\.el\.classList\.add\('billboard-short'\)/);
   assert.equal([...paint.matchAll(/const cont =/g)].length, 1, 'cont is read once, before the billboard');
 });
+
+test('Stremio open failures toast instead of writing the end-of-page status note', () => {
+  const openStart = views.indexOf('async function openStremioItem');
+  const openBlock = views.slice(openStart, views.indexOf('function ensureRoot', openStart));
+  assert.match(openBlock, /toast\(`Could not open/);
+  assert.match(openBlock, /toast\(`“\$\{item\.title\}” has no IMDb or TMDB id/);
+  assert.doesNotMatch(openBlock, /setStremioNote\(/);
+  const rootStart = views.indexOf('function ensureRoot');
+  const rootBlock = views.slice(rootStart, views.indexOf('function paintDefaultHome', rootStart));
+  assert.match(rootBlock, /stremioNote, stremioHost/);
+});
+
+test('watch episode strip scrolls the active chip into view on mount', () => {
+  const mountAt = views.indexOf("mountKids(\n      el,\n      h('div', { class: 'page-watch'");
+  const block = views.slice(mountAt, views.indexOf('/* ---------------------------------- player', mountAt));
+  assert.match(block, /\.ep-chip\.is-active/);
+  assert.match(block, /strip\.scrollLeft \+=/);
+  assert.doesNotMatch(block, /scrollIntoView/);
+});

@@ -1,10 +1,10 @@
-import { api, sendProgressBeacon } from './api.js?v=20270101-5';
+import { api, sendProgressBeacon } from './api.js?v=20270101-7';
 // player.js (92 KB) is loaded lazily by the watch view only — see ensurePlayer.
 // Download helpers live in ui.js so syncUnderbar does not need the player module.
 let playerModulePromise = null;
 function loadPlayerModule() {
   if (!playerModulePromise) {
-    playerModulePromise = import('./player.js?v=20270101-5').catch((err) => {
+    playerModulePromise = import('./player.js?v=20270101-7').catch((err) => {
       playerModulePromise = null;
       throw err;
     });
@@ -19,7 +19,7 @@ import {
   toggleFavoriteProvider,
   languageLabel,
   subtitleLanguageSummary,
-} from './prefs.js?v=20270101-5';
+} from './prefs.js?v=20270101-7';
 import {
   h,
   icon,
@@ -43,7 +43,7 @@ import {
   resumeTarget,
   watchTargetFor,
   progressLabel,
-} from './ui.js?v=20270101-5';
+} from './ui.js?v=20270101-7';
 import {
   STREMIO_CATALOG_FETCH_CONCURRENCY,
   STREMIO_MAX_CATALOG_ITEMS,
@@ -59,8 +59,8 @@ import {
   planStremioStreams,
   selectStremioCatalogs,
   stremioProviderId,
-} from './stremio.js?v=20270101-5';
-import { createKeyedSwrCache, createSwrCache } from './swr-cache.js?v=20270101-5';
+} from './stremio.js?v=20270101-7';
+import { createKeyedSwrCache, createSwrCache } from './swr-cache.js?v=20270101-7';
 
 /* Home data is identical across returns to `/`; cache the last response so
  * navigating back from a title paints immediately instead of refetching
@@ -764,7 +764,7 @@ export function homeView(el, ctx) {
       }
     }
     if (!payload.imdbId && !payload.tmdbId && !payload.genericId) {
-      setStremioNote(`“${item.title}” has no IMDb or TMDB id in the catalog, so it cannot be matched.`);
+      toast(`“${item.title}” has no IMDb or TMDB id in the catalog, so it cannot be matched.`, 'error', 8000);
       return;
     }
     // Include genericId: tvdb-only items of the same type otherwise collide
@@ -786,7 +786,7 @@ export function homeView(el, ctx) {
       if (disposed || err?.name === 'AbortError') return;
       node.classList.remove('is-loading');
       node.removeAttribute('aria-busy');
-      setStremioNote(`Could not open “${item.title}”: ${err?.message || 'matching title failed'}`);
+      toast(`Could not open “${item.title}”: ${err?.message || 'matching title failed'}`, 'error', 8000);
     }
   }
 
@@ -796,7 +796,9 @@ export function homeView(el, ctx) {
     defaultHomeHost = h('div', { class: 'home-default' });
     stremioHost = h('div', { class: 'stremio-rows' });
     stremioNote = h('p', { class: 'stremio-home-status hidden', role: 'status' });
-    stremioPage = h('div', { class: 'page home-page stremio-home hidden' }, stremioHost, stremioNote);
+    // Note first: home-level status (partial catalog failures, fallback
+    // notice) must be visible without scrolling past every row.
+    stremioPage = h('div', { class: 'page home-page stremio-home hidden' }, stremioNote, stremioHost);
     mountKids(el, defaultHomeHost, stremioPage);
     ctx.setTitle('');
     stremioHomePrefsHandler = () => {
@@ -3782,6 +3784,23 @@ export function watchView(el, ctx, params = {}) {
       requestAnimationFrame(() => {
         if (disposed) return;
         syncAboutToggle();
+      });
+    }
+
+    if (stripEl) {
+      // Bring the playing episode into view inside the strip only (never
+      // scroll the page, which would move the player): the strip starts at
+      // episode 1, so deep picks start off-screen on narrow viewports.
+      requestAnimationFrame(() => {
+        if (disposed) return;
+        const activeChip = stripEl.querySelector('.ep-chip.is-active');
+        const strip = stripEl.querySelector('.ep-strip');
+        if (!activeChip || !strip) return;
+        const chipRect = activeChip.getBoundingClientRect();
+        const stripRect = strip.getBoundingClientRect();
+        if (chipRect.left < stripRect.left || chipRect.right > stripRect.right) {
+          strip.scrollLeft += chipRect.left - stripRect.left - (strip.clientWidth - chipRect.width) / 2;
+        }
       });
     }
 

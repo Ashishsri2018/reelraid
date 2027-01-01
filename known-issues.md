@@ -58,11 +58,13 @@ Rejected/dropped (ads-only or broken, not seeded): bingeapi.st, zoryva.me, vidly
 - On free/ephemeral hosting (e.g. Render free), the disk is wiped on restart/sleep: database, admin providers/imports, watchlists, progress, and reports are lost and re-seeded. Cold starts wait for TMDB sync.
 - Egress: proxied (full-proxy) video counts against hosting bandwidth; direct and manifest-only playback mostly don't. Consider `PROXY_CACHE_MB=0` on tight budgets.
 - DASH is VOD-only (static, single-Period, unencrypted); live/multi-Period/DRM manifests fail over. Stream kinds are preserved exactly — FLV/MPEG-TS/AVI are skipped, never guessed as MP4.
+- Serverless hosting (e.g. Vercel): every request — HTML, JS modules, APIs — runs through the function with `no-cache` (edge MISS; ETag revalidation still costs a full round trip per file), and the first hit after idle pays cold start (~1s+ observed). Lazy chunks (Settings, player) can take seconds on a cold function; warm and self-hosted timings are unaffected. Not yet applied: immutable caching for `?v=`-stamped modules, keep-warm ping.
 
 ## Player and tabs
 
 - Hidden tabs: stall/error handling pauses and fatal errors defer until visible; `pauseWhenHidden` pauses direct playback (PiP exempt). Progress saves every 30 s — a hard kill can lose the last interval.
 - Autoplay-blocked or saver-skipped starts stop HLS segment loading until you press play. Lazy hls.js/dash.js loads time out after 15 s and then fail over.
+- Watch loads title -> season (series) -> sources sequentially, so on remote/high-latency hosting each step adds a round trip before playback can start.
 
 ## OS media controls
 

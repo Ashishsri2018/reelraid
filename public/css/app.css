@@ -4832,7 +4832,7 @@ a.report-title:hover {
 }
 
 .stremio-home-status {
-  margin: 10px 0 0;
+  margin: 0 0 14px;
   padding: 10px 13px;
   border-radius: var(--radius);
   border: 1px solid var(--line);
