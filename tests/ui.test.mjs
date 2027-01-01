@@ -124,3 +124,29 @@ test('season 0 specials are preserved in resume targets and labels', () => {
     label: 'Watch Special 5',
   });
 });
+
+test('toasts can carry an Undo action and card links keep visible text as their name', () => {
+  const ui = fs.readFileSync(new URL('../public/js/ui.js', import.meta.url), 'utf8');
+  const toastStart = ui.indexOf('export function toast(');
+  const toastBlock = ui.slice(toastStart, ui.indexOf('/*', toastStart + 10));
+  assert.match(toastBlock, /action = null/);
+  assert.match(toastBlock, /toast-action/);
+  assert.match(toastBlock, /action\.onClick\?\.\(\)/);
+  const cardStart = ui.indexOf('export function cardEl(');
+  const cardBlock = ui.slice(cardStart, ui.indexOf('export function rowSection', cardStart));
+  assert.doesNotMatch(cardBlock, /'aria-label': item\.title/);
+});
+
+test('primary buttons, card remove, billboard dots, and player focus stay usable', () => {
+  const css = fs.readFileSync(new URL('../public/css/app.css', import.meta.url), 'utf8');
+  const btnPrimary = css.slice(css.indexOf('.btn-primary {'), css.indexOf('.btn-primary:hover'));
+  assert.match(btnPrimary, /color:\s*var\(--accent-ink\)/);
+  const cardRemove = css.slice(css.indexOf('.card-remove {'), css.indexOf('.card-wrap:hover .card-remove'));
+  assert.doesNotMatch(cardRemove, /opacity:\s*0/);
+  assert.match(cardRemove, /width:\s*38px/);
+  const bbDot = css.slice(css.indexOf('.bb-dot {'), css.indexOf('.bb-dot::before'));
+  assert.match(bbDot, /height:\s*24px/);
+  assert.match(css, /\.player:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--accent-soft\)/);
+  assert.match(css, /\.pc-vol:focus-visible::-webkit-slider-thumb/);
+  assert.match(css, /\.toast-action\s*\{/);
+});

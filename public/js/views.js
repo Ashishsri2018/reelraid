@@ -1,10 +1,10 @@
-import { api, sendProgressBeacon } from './api.js?v=20261231-1';
+import { api, sendProgressBeacon } from './api.js?v=20270101-1';
 // player.js (92 KB) is loaded lazily by the watch view only — see ensurePlayer.
 // Download helpers live in ui.js so syncUnderbar does not need the player module.
 let playerModulePromise = null;
 function loadPlayerModule() {
   if (!playerModulePromise) {
-    playerModulePromise = import('./player.js?v=20261231-1').catch((err) => {
+    playerModulePromise = import('./player.js?v=20270101-1').catch((err) => {
       playerModulePromise = null;
       throw err;
     });
@@ -19,7 +19,7 @@ import {
   toggleFavoriteProvider,
   languageLabel,
   subtitleLanguageSummary,
-} from './prefs.js?v=20261231-1';
+} from './prefs.js?v=20270101-1';
 import {
   h,
   icon,
@@ -43,7 +43,7 @@ import {
   resumeTarget,
   watchTargetFor,
   progressLabel,
-} from './ui.js?v=20261231-1';
+} from './ui.js?v=20270101-1';
 import {
   STREMIO_CATALOG_FETCH_CONCURRENCY,
   STREMIO_MAX_CATALOG_ITEMS,
@@ -59,8 +59,8 @@ import {
   planStremioStreams,
   selectStremioCatalogs,
   stremioProviderId,
-} from './stremio.js?v=20261231-1';
-import { createKeyedSwrCache, createSwrCache } from './swr-cache.js?v=20261231-1';
+} from './stremio.js?v=20270101-1';
+import { createKeyedSwrCache, createSwrCache } from './swr-cache.js?v=20270101-1';
 
 /* Home data is identical across returns to `/`; cache the last response so
  * navigating back from a title paints immediately instead of refetching
@@ -392,7 +392,7 @@ function openReportModal({ titleId, title, season = null, episode = null, provid
         note: note.value.trim(),
       });
       modal.close();
-      toast('Report sent — an admin will take a look.', 'ok');
+      toast('Report sent. An admin will take a look.', 'ok');
     } catch (err) {
       errBox.textContent = err.message || 'Could not send the report.';
       errBox.classList.remove('hidden');
@@ -515,13 +515,13 @@ function buildBillboard(slides) {
     root.appendChild(slide);
   });
 
-  const dots = h('div', { class: 'bb-dots', role: 'tablist', 'aria-label': 'Choose featured title' });
+  const dots = h('div', { class: 'bb-dots', role: 'group', 'aria-label': 'Choose featured title' });
   slides.forEach((item, i) => {
     const dot = h('button', {
       class: 'bb-dot',
       type: 'button',
-      role: 'tab',
       'aria-label': `Show ${item.title}`,
+      'aria-current': i === 0 ? 'true' : null,
       onclick: () => show(i, true),
     });
     dotBtns.push(dot);
@@ -554,7 +554,8 @@ function buildBillboard(slides) {
     });
     dotBtns.forEach((d, i) => {
       d.classList.toggle('is-active', i === index);
-      d.setAttribute('aria-selected', i === index ? 'true' : 'false');
+      if (i === index) d.setAttribute('aria-current', 'true');
+      else d.removeAttribute('aria-current');
     });
     if (manual) restart();
   }
@@ -821,13 +822,15 @@ export function homeView(el, ctx) {
 
     const wrap = h('div', { class: 'page home-page' });
 
+    let headSub = null;
     if (!home.billboard?.length) {
+      headSub = h('p', { class: 'page-sub' }, 'Press play on anything below.');
       wrap.appendChild(
         h(
           'div',
           { class: 'page-head' },
           h('h1', { class: 'page-title' }, 'Movies and series'),
-          h('p', { class: 'page-sub' }, 'Press play on anything below.'),
+          headSub,
         ),
       );
     }
@@ -851,18 +854,60 @@ export function homeView(el, ctx) {
               return async (it) => {
                 if (removing) return;
                 removing = true;
+                const node = continueNodes.get(it.id) || null;
+                const track = node?.parentNode || null;
+                const nextSibling = node?.nextSibling || null;
+                const sectionNext = section.nextSibling;
+                const idx = cont.findIndex((x) => x.id === it.id);
                 try {
                   await api.removeProgress(it.id);
                   if (disposed) return;
-                  continueNodes.get(it.id)?.remove();
+                  node?.remove();
                   continueNodes.delete(it.id);
-                  toast(`Removed “${it.title}” from Continue Watching.`, 'ok');
                   if (section.querySelector('.row-track')?.children.length === 0) section.remove();
                   updateCachedListEntries((cachedList) => {
                     if (!Array.isArray(cachedList.continue)) return false;
                     const before = cachedList.continue.length;
                     cachedList.continue = cachedList.continue.filter((entry) => entry.id !== it.id);
                     return cachedList.continue.length !== before;
+                  });
+                  toast(`Removed “${it.title}” from Continue Watching.`, 'ok', 8000, {
+                    label: 'Undo',
+                    onClick: async () => {
+                      if (disposed) return;
+                      const p = it.progress || {};
+                      try {
+                        await api.saveProgress({
+                          titleId: it.id,
+                          season: p.season ?? 0,
+                          episode: p.episode ?? 0,
+                          position: p.position ?? 0,
+                          duration: p.duration ?? 0,
+                        });
+                      } catch {
+                        toast(`Could not restore “${it.title}”.`, 'error');
+                        return;
+                      }
+                      if (disposed) return;
+                      if (node && track) {
+                        if (!section.isConnected && wrap.isConnected) {
+                          wrap.insertBefore(section, sectionNext);
+                        }
+                        if (section.isConnected) track.insertBefore(node, nextSibling);
+                        continueNodes.set(it.id, node);
+                      }
+                      updateCachedListEntries((cachedList) => {
+                        if (!Array.isArray(cachedList.continue)) return false;
+                        if (cachedList.continue.some((entry) => entry.id === it.id)) return false;
+                        cachedList.continue.splice(
+                          Math.max(0, Math.min(idx, cachedList.continue.length)),
+                          0,
+                          it,
+                        );
+                        return true;
+                      });
+                      toast(`Restored “${it.title}” in Continue Watching.`, 'ok');
+                    },
                   });
                 } catch (err) {
                   if (disposed || err?.name === 'AbortError') return;
@@ -890,12 +935,29 @@ export function homeView(el, ctx) {
     }
 
     if (!home.billboard?.length && !cont.length && !rows.length) {
+      headSub?.remove();
       wrap.appendChild(
         emptyEl(
           'No catalog available',
           home.tmdb
             ? 'TMDB returned no titles right now. Try again shortly.'
-            : 'Add TMDB_API_KEY or TMDB_READ_TOKEN on the server, or enable a Stremio addon in Settings.',
+            : 'No titles to show yet. Add TMDB_API_KEY or TMDB_READ_TOKEN on the server, or enable a Stremio addon in Settings.',
+          [
+            h(
+              'button',
+              {
+                class: 'btn btn-primary',
+                type: 'button',
+                onclick: () => document.dispatchEvent(new CustomEvent('rr:open-settings')),
+              },
+              'Open Settings',
+            ),
+            h(
+              'a',
+              { class: 'btn btn-ghost', href: '/admin', target: '_blank', rel: 'noopener' },
+              'Admin',
+            ),
+          ],
         ),
       );
     }
@@ -3973,6 +4035,8 @@ export function listView(el, ctx) {
           onRemove: async (it) => {
             if (removing) return;
             removing = true;
+            const nextSibling = node.nextSibling;
+            const idx = items.findIndex((x) => x.id === it.id);
             try {
               await api.removeProgress(it.id);
               if (disposed) return;
@@ -3983,7 +4047,39 @@ export function listView(el, ctx) {
                 cachedList.continue = cachedList.continue.filter((entry) => entry.id !== it.id);
                 return cachedList.continue.length !== before;
               });
-              toast(`Removed “${it.title}” from Continue Watching.`, 'ok');
+              toast(`Removed “${it.title}” from Continue Watching.`, 'ok', 8000, {
+                label: 'Undo',
+                onClick: async () => {
+                  if (disposed) return;
+                  const p = it.progress || {};
+                  try {
+                    await api.saveProgress({
+                      titleId: it.id,
+                      season: p.season ?? 0,
+                      episode: p.episode ?? 0,
+                      position: p.position ?? 0,
+                      duration: p.duration ?? 0,
+                    });
+                  } catch {
+                    toast(`Could not restore “${it.title}”.`, 'error');
+                    return;
+                  }
+                  if (disposed) return;
+                  mountKids(contHost, grid);
+                  grid.insertBefore(node, nextSibling);
+                  updateCachedListEntries((cachedList) => {
+                    if (!Array.isArray(cachedList.continue)) return false;
+                    if (cachedList.continue.some((entry) => entry.id === it.id)) return false;
+                    cachedList.continue.splice(
+                      Math.max(0, Math.min(idx, cachedList.continue.length)),
+                      0,
+                      it,
+                    );
+                    return true;
+                  });
+                  toast(`Restored “${it.title}” in Continue Watching.`, 'ok');
+                },
+              });
               if (!grid.children.length) renderContinue([]);
             } catch (err) {
               if (disposed || err?.name === 'AbortError') return;
@@ -4019,6 +4115,8 @@ export function listView(el, ctx) {
           onRemove: async (it) => {
             if (removing) return;
             removing = true;
+            const nextSibling = node.nextSibling;
+            const idx = items.findIndex((x) => x.id === it.id);
             try {
               await api.toggleWatchlist(it.id);
               if (disposed) return;
@@ -4029,7 +4127,32 @@ export function listView(el, ctx) {
                 cachedList.watchlist = cachedList.watchlist.filter((entry) => entry.id !== it.id);
                 return cachedList.watchlist.length !== before;
               });
-              toast(`Removed “${it.title}” from My List.`, 'ok');
+              toast(`Removed “${it.title}” from My List.`, 'ok', 8000, {
+                label: 'Undo',
+                onClick: async () => {
+                  if (disposed) return;
+                  try {
+                    await api.toggleWatchlist(it.id);
+                  } catch {
+                    toast(`Could not restore “${it.title}”.`, 'error');
+                    return;
+                  }
+                  if (disposed) return;
+                  mountKids(wlHost, grid);
+                  grid.insertBefore(node, nextSibling);
+                  updateCachedListEntries((cachedList) => {
+                    if (!Array.isArray(cachedList.watchlist)) return false;
+                    if (cachedList.watchlist.some((entry) => entry.id === it.id)) return false;
+                    cachedList.watchlist.splice(
+                      Math.max(0, Math.min(idx, cachedList.watchlist.length)),
+                      0,
+                      it,
+                    );
+                    return true;
+                  });
+                  toast(`Added “${it.title}” back to My List.`, 'ok');
+                },
+              });
               if (!grid.children.length) renderWatchlist([]);
             } catch (err) {
               if (disposed || err?.name === 'AbortError') return;

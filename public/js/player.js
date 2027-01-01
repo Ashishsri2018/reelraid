@@ -1,5 +1,5 @@
-import { h, icon, fmtTime, toast, isSafeMediaUrl, downloadFileTarget, downloadFileName } from './ui.js?v=20261231-1';
-import { loadPrefs, languageLabel } from './prefs.js?v=20261231-1';
+import { h, icon, fmtTime, toast, isSafeMediaUrl, downloadFileTarget, downloadFileName } from './ui.js?v=20270101-1';
+import { loadPrefs, languageLabel } from './prefs.js?v=20270101-1';
 
 // Re-exported so existing imports/tests keep working; definitions live in ui.js
 // so the watch view can use them without loading this module.
@@ -1600,7 +1600,7 @@ export function createPlayer({
     if (!currentSource || !probe?.waf?.captcha || probe.frameBlocked) return;
     if (bannerDismissedFor === currentSource || suppressedProbes.has(currentSource)) return;
     const label = probe.waf.label || 'verification check';
-    wafBannerText.textContent = `${currentSource.providerName} may ask for a ${label}. Solve it in the frame — or open a new tab, finish it there, then reload.`;
+    wafBannerText.textContent = `${currentSource.providerName} may ask for a ${label}. Solve it in the frame, or open a new tab, finish it there, then reload.`;
     wafBanner.classList.remove('hidden');
     root.classList.add('has-waf-banner');
   }

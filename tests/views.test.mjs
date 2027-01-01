@@ -360,3 +360,30 @@ test('title detail shows cast names and caps long seasons to a scrollable first 
   );
   assert.match(css, /\.ep-card\s*\{[^}]*flex:\s*0 0 auto/);
 });
+
+test('card removals offer Undo and restore server state before repainting', () => {
+  const undoCount = [...views.matchAll(/label: 'Undo'/g)].length;
+  assert.ok(undoCount >= 3, `expected Undo on all three removal sites, found ${undoCount}`);
+  assert.match(views, /api\.saveProgress\(\{[\s\S]{0,200}titleId: it\.id/);
+  assert.ok([...views.matchAll(/api\.toggleWatchlist\(it\.id\)/g)].length >= 2, 'watchlist undo toggles back on');
+  assert.match(views, /back to My List/);
+});
+
+test('billboard dots are plain buttons with aria-current, not tabs', () => {
+  const start = views.indexOf('function buildBillboard(slides)');
+  const block = views.slice(start, views.indexOf('/* ----------------------------------- home', start));
+  assert.doesNotMatch(block, /role:\s*'tab'/);
+  assert.doesNotMatch(block, /aria-selected/);
+  assert.match(block, /aria-current/);
+});
+
+test('empty catalog offers Settings and drops the press-play subhead', () => {
+  assert.match(views, /rr:open-settings/);
+  assert.match(views, /headSub\?\.remove\(\)/);
+});
+
+test('router moves focus to main on navigation and opens Settings on request', () => {
+  const app = fs.readFileSync(new URL('../public/js/app.js', import.meta.url), 'utf8');
+  assert.match(app, /main\.focus\(\{ preventScroll: true \}\)/);
+  assert.match(app, /addEventListener\('rr:open-settings'/);
+});

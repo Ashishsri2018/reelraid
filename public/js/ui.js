@@ -282,16 +282,43 @@ export function progressLabel(item) {
 
 /* ----------------------------------- toasts ----------------------------------- */
 
-export function toast(message, kind = 'info', ms = 3600) {
+export function toast(message, kind = 'info', ms = 3600, action = null) {
   const root = document.getElementById('toasts');
   if (!root) return;
-  const el = h('div', { class: `toast toast-${kind}`, role: 'status' }, message);
-  root.appendChild(el);
-  requestAnimationFrame(() => el.classList.add('show'));
-  setTimeout(() => {
+  let timer = null;
+  let gone = false;
+  const dismiss = () => {
+    if (gone) return;
+    gone = true;
+    if (timer !== null) clearTimeout(timer);
     el.classList.remove('show');
     setTimeout(() => el.remove(), 260);
-  }, ms);
+  };
+  const kids = [message];
+  if (action) {
+    kids.push(
+      h(
+        'button',
+        {
+          class: 'toast-action',
+          type: 'button',
+          onclick: () => {
+            dismiss();
+            action.onClick?.();
+          },
+        },
+        action.label || 'Undo',
+      ),
+    );
+  }
+  const el = h(
+    'div',
+    { class: `toast toast-${kind}${action ? ' has-action' : ''}`, role: 'status' },
+    ...kids,
+  );
+  root.appendChild(el);
+  requestAnimationFrame(() => el.classList.add('show'));
+  timer = setTimeout(dismiss, ms);
 }
 
 /* ----------------------------------- modals ----------------------------------- */
@@ -722,9 +749,11 @@ export function cardEl(
   else if (item.runtime) metaParts.push(fmtRuntime(item.runtime));
   const metaLine = typeof metaText === 'string' ? metaText : metaParts.join(' · ');
 
+  // No aria-label: the link name comes from the visible title + meta text, so
+  // both are announced together instead of the title alone.
   const anchor = h(
     'a',
-    { class: 'card', href: link, 'data-link': '', 'aria-label': item.title },
+    { class: 'card', href: link, 'data-link': '' },
     h(
       'div',
       { class: 'card-poster' },

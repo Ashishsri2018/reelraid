@@ -214,13 +214,14 @@ p {
 
 .btn-primary {
   background: linear-gradient(135deg, var(--accent-soft), var(--accent) 55%, var(--accent-2));
-  color: #fff;
-  box-shadow: 0 8px 26px var(--accent-glow);
+  /* Ink on the orange gradient clears 4.5:1; white text does not (2.6-3.5:1). */
+  color: var(--accent-ink);
+  box-shadow: var(--shadow-sm);
 }
 
 .btn-primary:hover {
   filter: brightness(1.08);
-  box-shadow: 0 10px 32px rgba(255, 91, 58, 0.5);
+  box-shadow: var(--shadow);
 }
 
 .btn-ghost {
@@ -277,7 +278,6 @@ p {
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.04em;
-  text-transform: uppercase;
   white-space: nowrap;
 }
 
@@ -615,7 +615,6 @@ textarea.input {
   font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.05em;
-  text-transform: uppercase;
   color: var(--muted);
 }
 
@@ -712,6 +711,28 @@ textarea.input {
 
 .toast-error {
   border-color: rgba(255, 107, 122, 0.5);
+}
+
+.toast.has-action {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.toast-action {
+  flex: none;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--accent-soft);
+  font-size: 13.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.toast-action:hover {
+  background: rgba(255, 255, 255, 0.08);
 }
 
 /* ---------------------------------- modals ---------------------------------- */
@@ -873,7 +894,6 @@ textarea.input {
   font-size: 12.5px;
   font-weight: 750;
   letter-spacing: 0.06em;
-  text-transform: uppercase;
   color: var(--text-2);
 }
 
@@ -960,7 +980,6 @@ textarea.input {
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.05em;
-  text-transform: uppercase;
 }
 
 .settings-reset {
@@ -1387,24 +1406,39 @@ textarea.input {
   gap: 8px;
 }
 
+/* 24px hit area; the visible bar is drawn by ::before so it stays 5px. */
 .bb-dot {
+  position: relative;
   width: 26px;
-  height: 5px;
+  height: 24px;
   padding: 0;
   border: 0;
-  border-radius: 99px;
-  background: rgba(255, 255, 255, 0.25);
-  transition:
-    background 0.2s,
-    width 0.25s var(--ease);
+  background: transparent;
+  transition: width 0.25s var(--ease);
 }
 
-.bb-dot:hover {
+.bb-dot::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 5px;
+  transform: translateY(-50%);
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.25);
+  transition: background 0.2s;
+}
+
+.bb-dot:hover::before {
   background: rgba(255, 255, 255, 0.5);
 }
 
 .bb-dot.is-active {
   width: 44px;
+}
+
+.bb-dot.is-active::before {
   background: var(--accent);
 }
 
@@ -1605,7 +1639,6 @@ textarea.input {
 
 .row-arrow:hover {
   background: var(--surface-3);
-  transform: scale(1.06);
 }
 
 .row-prev {
@@ -1697,7 +1730,7 @@ textarea.input {
   border-radius: 50%;
   background: rgba(255, 91, 58, 0.94);
   color: #fff;
-  box-shadow: 0 10px 28px rgba(255, 91, 58, 0.45);
+  box-shadow: var(--shadow-sm);
   opacity: 0;
   transform: translate(-50%, -50%) scale(0.82);
   transition:
@@ -1766,9 +1799,9 @@ textarea.input {
   z-index: 8;
   top: 6px;
   right: 6px;
-  width: 30px;
-  height: 30px;
-  opacity: 0;
+  width: 38px;
+  height: 38px;
+  /* Visible at rest: hover-only opacity hid a destructive control from touch users. */
   background: rgba(8, 10, 15, 0.85);
   transition:
     opacity 0.15s,
@@ -2031,7 +2064,6 @@ textarea.input {
   font-size: 11.5px;
   font-weight: 700;
   letter-spacing: 0.06em;
-  text-transform: uppercase;
 }
 
 .detail-actions {
@@ -2193,7 +2225,6 @@ textarea.input {
   color: var(--text-2);
   font-size: 11px;
   font-weight: 700;
-  text-transform: uppercase;
   letter-spacing: 0.04em;
 }
 
@@ -2643,7 +2674,6 @@ textarea.input {
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.04em;
-  text-transform: uppercase;
 }
 
 .ep-chip-name {
@@ -2730,6 +2760,13 @@ textarea.input {
   outline: none;
   user-select: none;
   -webkit-user-select: none;
+}
+
+/* The player surface is a tab stop (keyboard shortcuts); keep its focus visible
+   even though the resting outline is off. Inset so fullscreen edges stay clear. */
+.player:focus-visible {
+  outline: 2px solid var(--accent-soft);
+  outline-offset: -2px;
 }
 
 .player:fullscreen {
@@ -2936,15 +2973,15 @@ textarea.input {
   border: 0;
   border-radius: 50%;
   background: linear-gradient(135deg, var(--accent-soft), var(--accent) 55%, var(--accent-2));
-  color: #fff;
-  box-shadow: 0 14px 40px rgba(255, 91, 58, 0.5);
+  /* Ink clears 3:1 for the play icon at every gradient stop; white does not at the light end. */
+  color: var(--accent-ink);
+  box-shadow: var(--shadow);
   transition:
     transform 0.18s var(--ease),
     filter 0.15s;
 }
 
 .player-bigplay:hover {
-  transform: translate(-50%, -50%) scale(1.07);
   filter: brightness(1.08);
 }
 
@@ -3018,7 +3055,6 @@ textarea.input {
   font-size: 11.5px;
   font-weight: 800;
   letter-spacing: 0.14em;
-  text-transform: uppercase;
   color: var(--accent-soft);
 }
 
@@ -3227,7 +3263,6 @@ textarea.input {
   font-size: 10.5px;
   font-weight: 750;
   letter-spacing: 0.08em;
-  text-transform: uppercase;
   color: var(--muted);
 }
 
@@ -3317,6 +3352,18 @@ textarea.input {
 
 .player input[type='range']:focus-visible {
   outline: none;
+}
+
+/* The seek bar shows focus by growing its track (below); the volume slider
+   needs its own visible focus, so grow and tint its thumb. */
+.player .pc-vol:focus-visible::-webkit-slider-thumb {
+  transform: scale(1.4);
+  background: var(--accent-soft);
+}
+
+.player .pc-vol:focus-visible::-moz-range-thumb {
+  transform: scale(1.4);
+  background: var(--accent-soft);
 }
 
 /* seek bar: --played, --buffered */
@@ -3615,7 +3662,6 @@ textarea.input {
   font-size: 11.5px;
   font-weight: 700;
   letter-spacing: 0.06em;
-  text-transform: uppercase;
   color: var(--muted);
 }
 
@@ -3833,7 +3879,6 @@ textarea.input {
   min-width: 50px;
   font-size: 10.5px;
   font-weight: 800;
-  text-transform: uppercase;
   letter-spacing: 0.06em;
   color: var(--muted);
 }
@@ -4514,7 +4559,6 @@ a.report-title:hover {
   font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.04em;
-  text-transform: uppercase;
   line-height: 1.5;
 }
 
@@ -4647,7 +4691,6 @@ a.report-title:hover {
   font-size: 11.5px;
   font-weight: 700;
   letter-spacing: 0.06em;
-  text-transform: uppercase;
   color: var(--muted);
 }
 

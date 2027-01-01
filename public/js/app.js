@@ -1,7 +1,7 @@
-import { api } from './api.js?v=20261231-1';
-import { loadPrefs } from './prefs.js?v=20261231-1';
-import { activeStremioAddons, selectStremioCatalogs } from './stremio.js?v=20261231-1';
-import { h, icon, closeAllModals, closeMenuSelects } from './ui.js?v=20261231-1';
+import { api } from './api.js?v=20270101-1';
+import { loadPrefs } from './prefs.js?v=20270101-1';
+import { activeStremioAddons, selectStremioCatalogs } from './stremio.js?v=20270101-1';
+import { h, icon, closeAllModals, closeMenuSelects } from './ui.js?v=20270101-1';
 import {
   homeView,
   browseView,
@@ -10,14 +10,14 @@ import {
   watchView,
   listView,
   notFoundView,
-} from './views.js?v=20261231-1';
+} from './views.js?v=20270101-1';
 // Admin (39 KB) and Settings (18 KB) load only when opened — not on every
 // page. Both are pure views/dialogs, so a dynamic import keeps them off the
 // initial bundle without changing behavior.
 let adminModulePromise = null;
 function loadAdminModule() {
   if (!adminModulePromise) {
-    adminModulePromise = import('./admin.js?v=20261231-1').catch((err) => {
+    adminModulePromise = import('./admin.js?v=20270101-1').catch((err) => {
       adminModulePromise = null;
       throw err;
     });
@@ -27,7 +27,7 @@ function loadAdminModule() {
 let settingsModulePromise = null;
 function loadSettingsModule() {
   if (!settingsModulePromise) {
-    settingsModulePromise = import('./settings.js?v=20261231-1').catch((err) => {
+    settingsModulePromise = import('./settings.js?v=20270101-1').catch((err) => {
       settingsModulePromise = null;
       throw err;
     });
@@ -67,6 +67,7 @@ const NAV = [
 
 let cleanup = null;
 let renderSeq = 0;
+let hasRendered = false;
 let shell = null; // { header, main, searchInput, menuBtn }
 let pendingHomePrefetch = null;
 
@@ -240,6 +241,11 @@ function render({ restoreScroll = false } = {}) {
     );
   }
   cleanup = typeof result === 'function' ? result : null;
+  // The clicked control lived inside the replaced main, so focus fell to
+  // <body>; move it to the new page instead of making keyboard/SR users
+  // re-tab through the header. First paint and back/forward keep theirs.
+  if (!restoreScroll && hasRendered) main.focus({ preventScroll: true });
+  hasRendered = true;
   scrollTrackKey = locationKey;
   scrollTrackY = 0;
   if (restoreScroll) {
@@ -282,6 +288,9 @@ function buildShell() {
     h('span', { class: 'nav-settings-label' }, 'Settings'),
   );
   settingsBtn.addEventListener('click', () => openSettingsLazy());
+  // Views dispatch this (e.g. the empty-catalog state) without importing the
+  // lazy settings module, keeping it off the initial bundle.
+  document.addEventListener('rr:open-settings', () => openSettingsLazy());
 
   const menuBtn = h(
     'button',

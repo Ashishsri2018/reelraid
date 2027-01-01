@@ -1,4 +1,4 @@
-import { api, getAdminToken, setAdminToken } from './api.js?v=20261231-1';
+import { api, getAdminToken, setAdminToken } from './api.js?v=20270101-1';
 import {
   h,
   icon,
@@ -12,7 +12,7 @@ import {
   epCode,
   timeAgo,
   titleHref,
-} from './ui.js?v=20261231-1';
+} from './ui.js?v=20270101-1';
 
 function fmtBytes(bytes) {
   const n = Number(bytes);
