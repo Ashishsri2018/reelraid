@@ -7,9 +7,10 @@ Visits: on
 ## Top tasks
 1. Find a title and press play (home/browse/search -> title detail -> watch)
 2. Resume a half-watched title (Continue Watching on home, My List page)
+3. Browse a cast member's other movies and series (title detail cast face -> person page filmography)
 
 ## Users and context
-Self-hosted for the owner and household; the operator is usually also the viewer. Couch/desktop/phone, often ambient TV-like viewing in a dark room. No accounts; lists and progress live in the browser.
+Self-hosted for the owner and household; the operator is usually also the viewer. Couch/desktop/phone, often ambient TV-like viewing in a dark room. No accounts; lists and progress are keyed server-side to a per-browser cookie identity, preferences and the person-page cache live in browser storage.
 
 ## Brand
 - Color: Orange-red accent `#ff5b3a` (`--accent` in `public/css/app.css` `:root`) on near-black `#080a0f`; dark ink text on accent buttons for contrast

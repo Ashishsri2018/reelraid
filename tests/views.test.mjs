@@ -381,6 +381,9 @@ test('person pages route cast faces to a filmography view cached as JSON only (n
   assert.doesNotMatch(views, /readAsDataURL|toDataURL|canvas\.toBlob/);
 
   const css = fs.readFileSync(new URL('../public/css/app.css', import.meta.url), 'utf8');
+  assert.match(css, /\.cast-list\s*\{[^}]*flex-wrap:\s*nowrap[^}]*overflow-x:\s*auto/);
+  assert.match(css, /\.cast-card\s*\{[^}]*flex:\s*0 0 auto/);
+  assert.match(views, /class: 'cast-list', tabindex: 0, role: 'region'/);
   assert.match(css, /\.cast-card\s*\{/);
   assert.match(css, /\.cast-face\s*\{[^}]*border-radius:\s*50%/);
   assert.match(css, /\.person-photo-wrap\s*\{/);
