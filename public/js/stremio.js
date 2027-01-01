@@ -671,8 +671,21 @@ export function cleanStoredAddons(value) {
     const url = normalizeManifestUrl(item.url);
     if (!url || seen.has(url)) continue;
     const id = cleanText(item.id, 120);
-    const name = cleanText(item.name, 80);
-    if (!id || !name) continue;
+    // Some addons ship a blank-looking name (e.g. a lone U+3164 filler) that
+    // survives whitespace cleaning and would lead every row title with "·".
+    // Strip filler/zero-width characters; fall back to the manifest host.
+    const cleanedName = cleanText(item.name, 80)
+      .replace(/[\u115f\u1160\u2800\u3164\uffa0\u200b-\u200d\ufeff\u00ad]+/g, '')
+      .trim();
+    let name = cleanedName;
+    if (!name) {
+      try {
+        name = new URL(url).hostname;
+      } catch {
+        name = 'Stremio addon';
+      }
+    }
+    if (!id) continue;
     const types = cleanStringList(item.types, { max: 20, maxLen: 40, lower: true });
     const resources = cleanStringList(item.resources, { max: 20, maxLen: 40, lower: true });
     const manifestPrefixes = manifestIdPrefixes(item);

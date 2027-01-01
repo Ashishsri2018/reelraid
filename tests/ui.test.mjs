@@ -164,4 +164,10 @@ test('brand mark carries no glow and the short billboard keeps its bleed', () =>
   assert.match(css, /\.billboard-short\s*\{[^}]*height:\s*clamp\(380px, 58vh, 540px\)/);
   const short = css.slice(css.indexOf('.billboard-short {'), css.indexOf('.billboard-short {') + 200);
   assert.doesNotMatch(short, /margin-top/);
+  const master = css.slice(
+    css.indexOf('.settings-stremio-master input'),
+    css.indexOf('.switch {', css.indexOf('.settings-stremio-master input')),
+  );
+  assert.match(master, /width:\s*38px/);
+  assert.match(master, /height:\s*22px/);
 });

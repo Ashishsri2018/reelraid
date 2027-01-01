@@ -2660,3 +2660,28 @@ test('settings places Stremio addons above favorites with icon controls and auto
   assert.ok(gridAt >= 0 && stremioAt > gridAt, 'Stremio section must follow the preference grid');
   assert.ok(favoriteAt > stremioAt, 'Stremio section must appear before Favorite providers');
 });
+
+test('blank filler addon names fall back to the manifest host in row titles', () => {
+  const cleaned = cleanStoredAddons([
+    {
+      id: 'aio.metadata',
+      name: 'ㅤ',
+      url: 'https://aiometadata.elfhosted.com/stremio/abc/manifest.json',
+      types: ['movie'],
+      resources: ['catalog'],
+      catalogs: [
+        {
+          type: 'movie',
+          id: 'tmdb.top',
+          name: 'TMDB Popular',
+          extra: [{ name: 'genre', options: ['Action'] }],
+        },
+      ],
+    },
+  ]);
+  assert.equal(cleaned.length, 1);
+  assert.equal(cleaned[0].name, 'aiometadata.elfhosted.com');
+  const rows = selectStremioCatalogs([{ ...cleaned[0], enabled: true }]);
+  assert.equal(rows.length, 1);
+  assert.match(rows[0].title, /^aiometadata\.elfhosted\.com · TMDB Popular/);
+});
