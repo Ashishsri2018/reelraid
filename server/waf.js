@@ -277,7 +277,10 @@ export function classifyEmbedResponse({ status, headers, body = '', finalUrl = '
   const httpStatus = Number.isFinite(status) ? status : null;
 
   let probeStatus = 'ok';
-  if (frameBlocked) probeStatus = 'frame_blocked';
+  // Framing headers on a challenge response describe the challenge page, not the
+  // player behind it: a real browser may clear the check and then frame the player
+  // normally. Only treat framing as a hard block when no solvable check is present.
+  if (frameBlocked && !waf?.captcha) probeStatus = 'frame_blocked';
   else if (waf?.captcha) probeStatus = 'challenge';
   else if (waf) probeStatus = 'blocked';
   else if (httpStatus !== null && httpStatus >= 400) probeStatus = 'http_error';
@@ -443,7 +446,7 @@ export function describeEmbedProbe(probe) {
         waf?.captcha ? ' and solve the captcha there' : ''
       }.`;
     case 'challenge':
-      return `${waf?.label || 'Verification check'} (HTTP ${code}). Viewers can solve the captcha in the frame or open a new tab.`;
+      return `${waf?.label || 'Verification check'} (HTTP ${code})${frame ? ` · Blocks embedding (${frame}) while the check is shown` : ''}. Viewers can solve the captcha in the frame or open a new tab.`;
     case 'blocked':
       return `${waf?.label || 'WAF block'} (HTTP ${code})${frame ? ` · ${frame}` : ''}. Server probe was blocked; a real browser may still load it or ask for verification.`;
     case 'http_error':

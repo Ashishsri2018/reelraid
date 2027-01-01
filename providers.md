@@ -75,7 +75,7 @@ Embed pages are probed in the background (desktop user agent, 64 KB cap, `EMBED_
 - `ok` — reachable, no challenge detected
 - `challenge` — a captcha/WAF page (Turnstile, reCAPTCHA, hCaptcha, Friendly Captcha, or generic)
 - `blocked` — blocked
-- `frame_blocked` — the page refuses to be embedded (`X-Frame-Options` or CSP `frame-ancestors`); can appear alongside a challenge
+- `frame_blocked` — the page refuses to be embedded (`X-Frame-Options` or CSP `frame-ancestors`) with no solvable check behind it. Framing headers seen only on a challenge response stay `challenge` (`frameBlocked` still records them): a real browser may clear the check and frame the player, so the watch page shows a dismissible banner instead of the new-tab overlay. Dismissing the hint (or “load frame anyway”) is remembered per provider in `localStorage` (`rr_embed_dismiss_v1`)
 - `http_error`, `unreachable`
 
 Checks are lazy and advisory: the normal sources request doesn't run them; the watch page asks for them in the background (`?embedProbe=1`), and they never hide a source. If a provider shows a captcha, the player offers to solve it in-frame (when framing is allowed) or open it in a new tab and return. Details and caveats: [known-issues.md](known-issues.md).

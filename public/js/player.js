@@ -1,5 +1,5 @@
-import { h, icon, fmtTime, toast, isSafeMediaUrl, downloadFileTarget, downloadFileName } from './ui.js?v=20270101-9';
-import { loadPrefs, languageLabel } from './prefs.js?v=20270101-9';
+import { h, icon, fmtTime, toast, isSafeMediaUrl, downloadFileTarget, downloadFileName } from './ui.js?v=20270101-10';
+import { loadPrefs, languageLabel } from './prefs.js?v=20270101-10';
 
 // Re-exported so existing imports/tests keep working; definitions live in ui.js
 // so the watch view can use them without loading this module.
@@ -920,6 +920,43 @@ export function createPlayer({
   let lastPointerControlsAt = 0;
   let bannerDismissedFor = null; // source object whose WAF banner was explicitly dismissed
   const suppressedProbes = new Set(); // source objects whose probe hint should not pop again during this load
+  // Providers whose probe hint the viewer already dismissed ("load frame anyway",
+  // reload after solving a check elsewhere, or closing the hint) — persisted in
+  // localStorage so the choice survives reloads. Keyed by provider id/name, not
+  // the per-title source object, so it applies across titles.
+  const EMBED_DISMISS_KEY = 'rr_embed_dismiss_v1';
+  function embedProviderKey(source) {
+    const id = String(source?.providerId || source?.providerName || '').trim().toLowerCase();
+    if (id) return id;
+    try {
+      return new URL(source?.url || '').hostname.toLowerCase();
+    } catch {
+      return '';
+    }
+  }
+  function loadPersistedEmbedDismissals() {
+    try {
+      if (typeof localStorage === 'undefined') return new Set();
+      const raw = JSON.parse(localStorage.getItem(EMBED_DISMISS_KEY) || '[]');
+      return new Set(Array.isArray(raw) ? raw.map((v) => String(v)) : []);
+    } catch {
+      return new Set();
+    }
+  }
+  const persistedProbeDismissals = loadPersistedEmbedDismissals();
+  function rememberProbeDismissal(source) {
+    const key = embedProviderKey(source);
+    if (!key) return;
+    persistedProbeDismissals.add(key);
+    try {
+      localStorage.setItem(EMBED_DISMISS_KEY, JSON.stringify([...persistedProbeDismissals]));
+    } catch {
+      /* storage blocked/full: dismissal stays session-only */
+    }
+  }
+  function probeDismissed(source) {
+    return !!source && (suppressedProbes.has(source) || persistedProbeDismissals.has(embedProviderKey(source)));
+  }
   const failed = new Set();
   const proxyFallback = new Set(); // source objects already retried via full proxy (identity-keyed)
   const manifestFallback = new Set(); // source objects already retried via manifest-only proxy (identity-keyed)
@@ -1509,12 +1546,16 @@ export function createPlayer({
     if (currentSource) {
       bannerDismissedFor = currentSource;
       suppressedProbes.add(currentSource);
+      rememberProbeDismissal(currentSource);
     }
     hideWafBanner();
   }
 
   function dismissWafOverlay() {
-    if (currentSource) suppressedProbes.add(currentSource);
+    if (currentSource) {
+      suppressedProbes.add(currentSource);
+      rememberProbeDismissal(currentSource);
+    }
     hideWafOverlay();
     hideWafBanner();
   }
@@ -1597,8 +1638,8 @@ export function createPlayer({
   }
 
   function showWafBannerFor(probe) {
-    if (!currentSource || !probe?.waf?.captcha || probe.frameBlocked) return;
-    if (bannerDismissedFor === currentSource || suppressedProbes.has(currentSource)) return;
+    if (!currentSource || !probe?.waf?.captcha) return;
+    if (bannerDismissedFor === currentSource || probeDismissed(currentSource)) return;
     const label = probe.waf.label || 'verification check';
     wafBannerText.textContent = `${currentSource.providerName} may ask for a ${label}. Solve it in the frame, or open a new tab, finish it there, then reload.`;
     wafBanner.classList.remove('hidden');
@@ -1609,8 +1650,11 @@ export function createPlayer({
     hideWafBanner();
     hideWafOverlay();
     const probe = source?.embedProbe;
-    if (!probe || suppressedProbes.has(source)) return;
-    if (probe.frameBlocked) {
+    if (!probe || probeDismissed(source)) return;
+    // A framing block on a challenge page only condemns that page: a real browser
+    // may clear the check and frame the player. Hard-overlay only when the probe
+    // found framing headers with no solvable check behind them.
+    if (probe.frameBlocked && !probe.waf?.captcha) {
       showWafOverlay(probe);
       return;
     }
@@ -1676,6 +1720,7 @@ export function createPlayer({
       return;
     }
     suppressedProbes.add(currentSource);
+    rememberProbeDismissal(currentSource);
     externalReturn = null;
     hideWafOverlay();
     hideWafBanner();
@@ -4116,7 +4161,7 @@ export function createPlayer({
       for (const s of sources) {
         if (s && Object.prototype.hasOwnProperty.call(probes, s.id)) s.embedProbe = probes[s.id];
       }
-      if (mode === 'embed' && currentSource && !suppressedProbes.has(currentSource)) {
+      if (mode === 'embed' && currentSource && !probeDismissed(currentSource)) {
         applyProbeUi(currentSource);
       }
     },

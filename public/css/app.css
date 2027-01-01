@@ -2004,6 +2004,7 @@ textarea.input {
 
 .detail-info {
   flex: 1;
+  width: 100%;
   min-width: 0;
   max-width: 840px;
   display: flex;
@@ -2061,6 +2062,8 @@ textarea.input {
 
 .detail-cast {
   margin-top: 2px;
+  width: 100%;
+  min-width: 0;
   max-width: 720px;
   color: #cfd4df;
   font-size: 13.5px;
@@ -2079,6 +2082,8 @@ textarea.input {
 .cast-list {
   display: flex;
   flex-wrap: nowrap;
+  min-width: 0;
+  max-width: 100%;
   overflow-x: auto;
   gap: 16px;
   padding-bottom: 6px;

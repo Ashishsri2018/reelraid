@@ -156,7 +156,10 @@ test('probeEmbed classifies Cloudflare challenge, framing blocks, captchas and o
   assert.equal(cf.frameBlocked, false);
 
   const cfBlocked = await waf.probeEmbed(`${base}/cf-challenge-blocked`, {}, { useCache: false });
-  assert.equal(cfBlocked.status, 'frame_blocked');
+  // Framing headers on a challenge page are not a hard framing block: the real
+  // browser may clear the check and frame the player, so this stays 'challenge'
+  // (frameBlocked still records what the probe response carried).
+  assert.equal(cfBlocked.status, 'challenge');
   assert.equal(cfBlocked.frameBlocked, true);
   assert.equal(cfBlocked.frameReason, 'X-Frame-Options: SAMEORIGIN');
   assert.equal(cfBlocked.waf.captcha, true);
@@ -285,7 +288,7 @@ test('annotateEmbedSources attaches probes to embeds only and leaves direct sour
   ];
   await waf.annotateEmbedSources(sources, { useCache: false });
   assert.equal('embedProbe' in sources[0], false);
-  assert.equal(sources[1].embedProbe.status, 'frame_blocked');
+  assert.equal(sources[1].embedProbe.status, 'challenge');
   assert.equal(sources[1].embedProbe.waf.vendor, 'cloudflare');
   assert.equal(sources[2].embedProbe.status, 'ok');
 

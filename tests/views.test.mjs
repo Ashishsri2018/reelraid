@@ -390,6 +390,17 @@ test('person pages route cast faces to a filmography view cached as JSON only (n
   assert.match(css, /\.person-bio\s*\{[^}]*white-space:\s*pre-line/);
 });
 
+test('embed probe UI hard-blocks only framing without a solvable check and persists dismissals per provider', () => {
+  const player = fs.readFileSync(new URL('../public/js/player.js', import.meta.url), 'utf8');
+  assert.match(player, /if \(probe\.frameBlocked && !probe\.waf\?\.captcha\) \{/);
+  assert.match(player, /EMBED_DISMISS_KEY = 'rr_embed_dismiss_v1';/);
+  assert.match(player, /localStorage\.setItem\(EMBED_DISMISS_KEY, JSON\.stringify\(\[\.\.\.persistedProbeDismissals\]\)\)/);
+  assert.match(player, /function probeDismissed\(source\)/);
+  assert.match(player, /rememberProbeDismissal\(currentSource\);/);
+  assert.doesNotMatch(player, /!probe\?\.waf\?\.captcha \|\| probe\.frameBlocked\) return;/);
+  assert.match(views, /probe\?\.frameBlocked && !probe\?\.waf\?\.captcha/);
+});
+
 test('card removals offer Undo and restore server state before repainting', () => {
   const undoCount = [...views.matchAll(/label: 'Undo'/g)].length;
   assert.ok(undoCount >= 3, `expected Undo on all three removal sites, found ${undoCount}`);
