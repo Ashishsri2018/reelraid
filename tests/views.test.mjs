@@ -388,6 +388,18 @@ test('router moves focus to main on navigation and opens Settings on request', (
   assert.match(app, /addEventListener\('rr:open-settings'/);
 });
 
+test('billboard secondary action keeps a short visible label', () => {
+  const start = views.indexOf('function buildBillboard(slides)');
+  const block = views.slice(start, views.indexOf('/* ----------------------------------- home', start));
+  assert.match(block, /'aria-label': `More info about \$\{item\.title\}`/);
+  assert.match(block, /'More info',/);
+  assert.equal(
+    [...block.matchAll(/More info about \$\{item\.title\}/g)].length,
+    1,
+    'the long label lives only in the aria-label, not the visible text',
+  );
+});
+
 test('billboard shortens when Continue Watching has entries', () => {
   const paintStart = views.indexOf('function paintDefaultHome');
   const paint = views.slice(paintStart, views.indexOf("rowSection('Continue Watching'", paintStart));

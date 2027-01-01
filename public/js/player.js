@@ -1,5 +1,5 @@
-import { h, icon, fmtTime, toast, isSafeMediaUrl, downloadFileTarget, downloadFileName } from './ui.js?v=20270101-2';
-import { loadPrefs, languageLabel } from './prefs.js?v=20270101-2';
+import { h, icon, fmtTime, toast, isSafeMediaUrl, downloadFileTarget, downloadFileName } from './ui.js?v=20270101-3';
+import { loadPrefs, languageLabel } from './prefs.js?v=20270101-3';
 
 // Re-exported so existing imports/tests keep working; definitions live in ui.js
 // so the watch view can use them without loading this module.
