@@ -355,6 +355,12 @@ test('title detail serves movies and series with seasons and episodes', async ()
   assert.ok(movie.json.tagline.length > 0);
   assert.ok(movie.json.genres.includes('Animation'));
   assert.deepEqual(movie.json.cast, ['Mira Vale', 'Tomas Reed', 'Nadia Frost']);
+  // Legacy name-only cast rows serialize as id-less, photo-less members.
+  assert.deepEqual(movie.json.castMembers, [
+    { id: null, name: 'Mira Vale', character: '', profile: null },
+    { id: null, name: 'Tomas Reed', character: '', profile: null },
+    { id: null, name: 'Nadia Frost', character: '', profile: null },
+  ]);
   assert.equal(movie.json.inWatchlist, false);
   assert.equal(movie.json.progress, null);
   assert.deepEqual(movie.json.seasons, []);
@@ -414,6 +420,17 @@ test('title detail serves movies and series with seasons and episodes', async ()
 
   const unknownSeason = await s.get('/api/titles/nope/season/1');
   assert.equal(unknownSeason.status, 404);
+});
+
+test('person endpoint without TMDB or a cached person is unavailable, and bad ids are rejected', async () => {
+  const s = new Session(srv.base);
+  const unavailable = await s.get('/api/person/555');
+  assert.equal(unavailable.status, 503);
+  assert.equal(unavailable.json.error.code, 'tmdb_unavailable');
+
+  const badId = await s.get('/api/person/abc');
+  assert.equal(badId.status, 400);
+  assert.equal(badId.json.error.message, 'Person id must be a positive integer.');
 });
 
 /* ------------------------------------------------------------------ */

@@ -209,6 +209,10 @@ api.get('/titles/:slug', rateLimit(120, 'title-detail'), async (req, res) => {
   res.json(await catalog.getTitleDetail(req.params.slug, { clientId: req.clientId }));
 });
 
+api.get('/person/:id', rateLimit(60, 'person'), async (req, res) => {
+  res.json(await catalog.getPerson(req.params.id));
+});
+
 api.get('/titles/:slug/season/:season', rateLimit(120, 'season'), async (req, res) => {
   const row = catalog.getTitleRow(req.params.slug);
   if (!row) throw new ApiError(404, 'not_found', 'Title not found.');

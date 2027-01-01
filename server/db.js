@@ -62,6 +62,20 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_titles_tmdb ON titles(tmdb_id);
   CREATE INDEX IF NOT EXISTS idx_titles_source ON titles(source);
 
+  CREATE TABLE IF NOT EXISTS persons (
+    tmdb_id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL DEFAULT '',
+    profile_path TEXT,
+    biography TEXT NOT NULL DEFAULT '',
+    birthday TEXT,
+    deathday TEXT,
+    place_of_birth TEXT,
+    known_for_department TEXT,
+    imdb_id TEXT,
+    detail_synced_at INTEGER NOT NULL DEFAULT 0,
+    added_at INTEGER NOT NULL
+  );
+
   CREATE TABLE IF NOT EXISTS seasons (
     title_id TEXT NOT NULL REFERENCES titles(id) ON DELETE CASCADE,
     season INTEGER NOT NULL,
@@ -171,6 +185,17 @@ db.exec(`
     // Existing TMDB rows predate cast storage: clear their detail marker so the next
     // title visit refetches credits and backfills cast names.
     db.exec("UPDATE titles SET detail_synced_at = 0 WHERE source = 'tmdb' AND tmdb_id IS NOT NULL");
+  }
+}
+
+// Rich cast (person id + character + profile) replaces name-only cast_members.
+// One-time backfill: clear fresh detail markers so titles re-sync credits with
+// person ids/photos on their next visit (legacy string entries still serialize).
+{
+  const done = db.prepare("SELECT value FROM meta WHERE key = 'cast_members_v2'").get();
+  if (!done) {
+    db.exec("UPDATE titles SET detail_synced_at = 0 WHERE source = 'tmdb' AND tmdb_id IS NOT NULL AND detail_synced_at != 0");
+    db.prepare("INSERT OR REPLACE INTO meta (key, value, updated_at) VALUES ('cast_members_v2', '1', ?)").run(Date.now());
   }
 }
 

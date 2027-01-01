@@ -1,7 +1,7 @@
 import { config, tmdbConfigured } from './config.js';
 import { all, get, run, transaction, getMeta, setMeta } from './db.js';
 import { ApiError, slugify, parseJson, clamp, toInt, MAX_SEASON, MAX_EPISODE } from './util.js';
-import { tmdb, mapTmdb, mapTmdbSeason, TmdbError } from './tmdb.js';
+import { tmdb, mapTmdb, mapTmdbSeason, mapPerson, mapPersonCredits, normalizeCastMember, TmdbError } from './tmdb.js';
 
 const COLLECTIONS = [
   { key: 'trending_movies', label: 'Trending Movies', type: 'movie', load: () => tmdb.trending('movie') },
@@ -106,7 +106,45 @@ function slugFor(t) {
   return `${slugify(t.title)}-${t.year || 'na'}-${tail}`;
 }
 
+/** Low-quality TMDB profile URL: cast faces use w45, the person hero w185. */
+export function profileUrl(profilePath, size = 'w45') {
+  if (!profilePath) return null;
+  const path = String(profilePath);
+  if (/^https?:\/\//i.test(path)) return path;
+  return `${config.tmdbImageBase}/${size}${path.startsWith('/') ? path : `/${path}`}`;
+}
+
+function normalizedCastInput(t) {
+  const list = Array.isArray(t.castMembers) && t.castMembers.length ? t.castMembers : t.cast;
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const entry of list) {
+    const m = normalizeCastMember(entry);
+    if (m) out.push(m);
+    if (out.length >= 10) break;
+  }
+  return out;
+}
+
+/** Keeps a minimal persons row per credited cast member so person pages have a
+ *  stub (name/photo) even before the full person detail is fetched. */
+function upsertPersonStub(member) {
+  if (!member?.id || !member.name) return;
+  run(
+    `INSERT INTO persons (tmdb_id, name, profile_path, biography, birthday, deathday, place_of_birth, known_for_department, imdb_id, detail_synced_at, added_at)
+     VALUES (?, ?, ?, '', NULL, NULL, NULL, NULL, NULL, 0, ?)
+     ON CONFLICT(tmdb_id) DO UPDATE SET
+       name = excluded.name,
+       profile_path = COALESCE(excluded.profile_path, persons.profile_path)`,
+    member.id,
+    member.name,
+    member.profile_path || null,
+    Date.now(),
+  );
+}
+
 export function upsertTitle(t) {
+  const castMembersInput = normalizedCastInput(t);
   const existing = get('SELECT id, slug FROM titles WHERE id = ?', t.id);
   const slug = existing?.slug || uniqueSlug(t.slug || slugFor(t), t.id);
   run(
@@ -150,7 +188,7 @@ export function upsertTitle(t) {
     Number(t.rating) || 0,
     Number(t.votes) || 0,
     JSON.stringify(t.genres || []),
-    JSON.stringify(Array.isArray(t.cast) ? t.cast : []),
+    JSON.stringify(castMembersInput),
     t.poster_path || null,
     t.backdrop_path || null,
     t.trailer_key || null,
@@ -161,6 +199,7 @@ export function upsertTitle(t) {
     t.detail_synced_at || 0,
     t.added_at || Date.now(),
   );
+  for (const member of castMembersInput) upsertPersonStub(member);
   return get('SELECT * FROM titles WHERE id = ?', t.id);
 }
 
@@ -202,8 +241,22 @@ export function serializeCard(row) {
   };
 }
 
+export function serializeCastMembers(row) {
+  const stored = parseJson(row?.cast_members, []);
+  if (!Array.isArray(stored)) return [];
+  const out = [];
+  for (const entry of stored) {
+    const m = normalizeCastMember(entry);
+    if (!m) continue;
+    // Faces are decorative thumbnails: w45 (TMDB's smallest profile size).
+    out.push({ id: m.id, name: m.name, character: m.character, profile: profileUrl(m.profile_path, 'w45') });
+    if (out.length >= 10) break;
+  }
+  return out;
+}
+
 export function serializeTitle(row) {
-  const cast = parseJson(row.cast_members, []);
+  const castMembers = serializeCastMembers(row);
   return {
     ...serializeCard(row),
     originalTitle: row.original_title,
@@ -215,7 +268,10 @@ export function serializeTitle(row) {
     tmdbId: row.tmdb_id,
     imdbId: row.imdb_id,
     addedAt: row.added_at,
-    cast: Array.isArray(cast) ? cast.filter((name) => typeof name === 'string' && name).slice(0, 10) : [],
+    // `cast` stays a plain name list for older clients; `castMembers` carries
+    // the TMDB person id / character / low-quality face for person pages.
+    cast: castMembers.map((m) => m.name),
+    castMembers,
   };
 }
 
@@ -838,6 +894,182 @@ export async function getTitleDetail(key, { clientId: cid } = {}) {
     inWatchlist,
     similar: similarTitles(row),
   };
+}
+
+/* ------------------------------------------------------------------ */
+/* Person pages                                                        */
+/* ------------------------------------------------------------------ */
+
+const PERSON_CREDIT_IMPORT_MAX = 100;
+const personInFlight = new Map(); // tmdb person id -> Promise<payload>
+const personMisses = new Map(); // tmdb person id -> {at, ttlMs, status}
+
+function personMissStatus(id) {
+  const entry = personMisses.get(id);
+  if (!entry) return null;
+  if (Date.now() - entry.at >= entry.ttlMs) {
+    personMisses.delete(id);
+    return null;
+  }
+  return entry.status;
+}
+
+function rememberPersonMiss(id, err) {
+  const ttlMs = missTtlFor(err, config.detailTtlMs);
+  const status = Number.isInteger(err?.status) ? err.status : 502;
+  if (personMisses.size >= NEGATIVE_CACHE_MAX) personMisses.delete(personMisses.keys().next().value);
+  personMisses.delete(id);
+  personMisses.set(id, { at: Date.now(), ttlMs, status });
+}
+
+function getPersonRow(id) {
+  return get('SELECT * FROM persons WHERE tmdb_id = ?', id);
+}
+
+function upsertPersonFull(mapped) {
+  run(
+    `INSERT INTO persons (tmdb_id, name, profile_path, biography, birthday, deathday, place_of_birth, known_for_department, imdb_id, detail_synced_at, added_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(tmdb_id) DO UPDATE SET
+       name = excluded.name,
+       profile_path = COALESCE(excluded.profile_path, persons.profile_path),
+       biography = excluded.biography,
+       birthday = excluded.birthday,
+       deathday = excluded.deathday,
+       place_of_birth = excluded.place_of_birth,
+       known_for_department = excluded.known_for_department,
+       imdb_id = COALESCE(excluded.imdb_id, persons.imdb_id),
+       detail_synced_at = excluded.detail_synced_at`,
+    mapped.tmdb_id,
+    mapped.name,
+    mapped.profile_path || null,
+    mapped.biography || '',
+    mapped.birthday || null,
+    mapped.deathday || null,
+    mapped.place_of_birth || null,
+    mapped.known_for_department || null,
+    mapped.imdb_id || null,
+    Date.now(),
+    Date.now(),
+  );
+}
+
+/** Local titles crediting this TMDB person (rich cast rows only; legacy
+ *  name-only cast has no id to match). The LIKE preselects candidates on the
+ *  stored JSON shape; exact ids are verified after parsing. */
+function localFilmography(personId) {
+  const rows = all(
+    `SELECT * FROM titles WHERE cast_members LIKE ? ORDER BY release_date DESC NULLS LAST, popularity DESC, id ASC`,
+    `%"id":${personId},%`,
+  );
+  const out = [];
+  for (const row of rows) {
+    const member = serializeCastMembers(row).find((m) => m.id === personId);
+    if (!member) continue;
+    out.push({ ...serializeCard(row), character: member.character || '' });
+  }
+  return out;
+}
+
+function personPayload(row) {
+  const filmography = localFilmography(row.tmdb_id);
+  return {
+    id: row.tmdb_id,
+    tmdbId: row.tmdb_id,
+    name: row.name,
+    // Hero photo at w185 — still a small profile variant, never the original.
+    profile: profileUrl(row.profile_path, 'w185'),
+    biography: row.biography || '',
+    birthday: row.birthday || null,
+    deathday: row.deathday || null,
+    placeOfBirth: row.place_of_birth || null,
+    knownForDepartment: row.known_for_department || null,
+    imdbId: row.imdb_id || null,
+    filmography,
+    movies: filmography.filter((i) => i.type === 'movie'),
+    series: filmography.filter((i) => i.type === 'series'),
+  };
+}
+
+async function getPersonInner(id, cached) {
+  try {
+    const raw = await tmdb.person(id);
+    const mapped = mapPerson(raw);
+    if (!mapped) throw new TmdbError(502, 'TMDB returned a malformed person payload.');
+    const credits = mapPersonCredits(raw)
+      .sort((a, b) => {
+        const da = a.raw.release_date || a.raw.first_air_date || '';
+        const db = b.raw.release_date || b.raw.first_air_date || '';
+        return db.localeCompare(da) || (Number(b.raw.popularity) || 0) - (Number(a.raw.popularity) || 0);
+      })
+      .slice(0, PERSON_CREDIT_IMPORT_MAX);
+    transaction(() => {
+      upsertPersonFull(mapped);
+      for (const credit of credits) {
+        const mappedTitle = mapTmdb(credit.raw, credit.type);
+        if (!mappedTitle) continue;
+        // List-shaped credits carry no cast. Seed/merge this person into the
+        // title's cast so the filmography stays discoverable from
+        // cast_members after the import (top-10 cap still applies).
+        const existingRow = get('SELECT cast_members FROM titles WHERE id = ?', mappedTitle.id);
+        const parsedCast = parseJson(existingRow?.cast_members, []);
+        const existingCast = Array.isArray(parsedCast) ? parsedCast : [];
+        const merged = [];
+        for (const entry of existingCast) {
+          const m = normalizeCastMember(entry);
+          if (m) merged.push(m);
+        }
+        if (!merged.some((m) => m.id === id)) {
+          merged.push({
+            id,
+            name: mapped.name,
+            character: credit.character,
+            profile_path: mapped.profile_path || null,
+          });
+        }
+        mappedTitle.castMembers = merged.slice(0, 10);
+        mappedTitle.cast = mappedTitle.castMembers.map((m) => m.name);
+        upsertTitle(mappedTitle);
+      }
+    });
+    personMisses.delete(id);
+    const row = getPersonRow(id);
+    return personPayload(row || cached || { ...mapped, profile_path: mapped.profile_path });
+  } catch (err) {
+    console.error(`[tmdb] person ${id}: ${err.message}`);
+    rememberPersonMiss(id, err);
+    if (cached) return personPayload(cached);
+    if (err instanceof ApiError) throw err;
+    const status = Number.isInteger(err?.status) ? err.status : 502;
+    if (status === 404) throw new ApiError(404, 'not_found', 'Person not found.');
+    if (status === 503) throw new ApiError(503, 'tmdb_unavailable', 'TMDB is not configured.');
+    throw new ApiError(status >= 400 && status < 600 ? status : 502, 'tmdb_error', err?.message || 'TMDB request failed.');
+  }
+}
+
+export async function getPerson(personId) {
+  const id = toInt(personId, null);
+  if (id === null || id <= 0) throw new ApiError(400, 'bad_request', 'Person id must be a positive integer.');
+  const cached = getPersonRow(id);
+  const fresh = cached && cached.detail_synced_at && Date.now() - cached.detail_synced_at < config.detailTtlMs;
+  if (fresh) return personPayload(cached);
+  if (!tmdbConfigured()) {
+    if (cached) return personPayload(cached);
+    throw new ApiError(503, 'tmdb_unavailable', 'TMDB is not configured, so that person page cannot be loaded.');
+  }
+  const missStatus = personMissStatus(id);
+  if (missStatus !== null) {
+    if (cached) return personPayload(cached);
+    if (missStatus === 404) throw new ApiError(404, 'not_found', 'Person not found.');
+    throw new ApiError(missStatus >= 400 && missStatus < 600 ? missStatus : 502, 'tmdb_error', 'TMDB request failed.');
+  }
+  if (personInFlight.has(id)) return personInFlight.get(id);
+  const job = getPersonInner(id, cached);
+  personInFlight.set(id, job);
+  job.finally(() => {
+    if (personInFlight.get(id) === job) personInFlight.delete(id);
+  }).catch(() => {});
+  return job;
 }
 
 /* ------------------------------------------------------------------ */

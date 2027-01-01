@@ -70,20 +70,20 @@ before(async () => {
         runtime: 111,
         credits: {
           cast: [
-            { name: 'Cast 5', order: 5 },
-            { name: 'Cast 1', order: 0 },
-            { name: 'Cast 12', order: 12 },
-            { name: 'Cast 2', order: 2 },
-            { name: 'Cast 3', order: 3 },
-            { name: 'Cast 4', order: 4 },
-            { name: 'Cast 11', order: 11 },
-            { name: '', order: 1 },
-            { name: 'Cast 6', order: 6 },
-            { name: 'Cast 7', order: 7 },
-            { name: 'Cast 8', order: 8 },
-            { name: 'Cast 9', order: 9 },
-            { name: 'Cast 10', order: 10 },
-            { name: 'Cast 1', order: 13 },
+            { id: 1005, name: 'Cast 5', order: 5, character: 'Role 5', profile_path: '/cast5.jpg' },
+            { id: 1001, name: 'Cast 1', order: 0, character: 'Role 1', profile_path: '/cast1.jpg' },
+            { id: 1012, name: 'Cast 12', order: 12, character: 'Role 12', profile_path: '/cast12.jpg' },
+            { id: 1002, name: 'Cast 2', order: 2, character: 'Role 2', profile_path: '/cast2.jpg' },
+            { id: 1003, name: 'Cast 3', order: 3, character: 'Role 3', profile_path: '/cast3.jpg' },
+            { id: 1004, name: 'Cast 4', order: 4, character: 'Role 4', profile_path: '/cast4.jpg' },
+            { id: 1011, name: 'Cast 11', order: 11, character: 'Role 11', profile_path: '/cast11.jpg' },
+            { id: 1099, name: '', order: 1, character: 'Nobody', profile_path: '/castx.jpg' },
+            { id: 1006, name: 'Cast 6', order: 6, character: 'Role 6', profile_path: '/cast6.jpg' },
+            { id: 1007, name: 'Cast 7', order: 7, character: 'Role 7', profile_path: '/cast7.jpg' },
+            { id: 1008, name: 'Cast 8', order: 8, character: 'Role 8', profile_path: '/cast8.jpg' },
+            { id: 1009, name: 'Cast 9', order: 9, character: 'Role 9', profile_path: '/cast9.jpg' },
+            { id: 1010, name: 'Cast 10', order: 10, character: 'Role 10', profile_path: '/cast10.jpg' },
+            { id: 1001, name: 'Cast 1', order: 13, character: 'Role 1 (voice)', profile_path: '/cast1.jpg' },
           ],
         },
       });
@@ -97,10 +97,23 @@ before(async () => {
         credits: { cast: [{ name: 'Credits Fallback', order: 0 }] },
         aggregate_credits: {
           cast: [
-            { name: 'Show Second', order: 1 },
-            { name: 'Show Lead', order: 0 },
+            { id: 2002, name: 'Show Second', order: 1, profile_path: '/second.jpg', roles: [{ character: 'Sidekick' }] },
+            { id: 2001, name: 'Show Lead', order: 0, profile_path: '/lead.jpg', roles: [{ character: 'Hero' }] },
           ],
         },
+      });
+    }
+    if (pathname === '/person/1001') {
+      return send(200, {
+        id: 1001,
+        name: 'Cast 1',
+        profile_path: '/cast1.jpg',
+        biography: 'A test biography.',
+        birthday: '1990-01-02',
+        place_of_birth: 'Testville',
+        known_for_department: 'Acting',
+        movie_credits: { cast: [{ ...movie(101, 'TMDB Movie A'), character: 'Role 1' }] },
+        tv_credits: { cast: [{ ...show(201, 'TMDB Show A'), character: 'Lead' }] },
       });
     }
     if (pathname === '/tv/201/season/1') {
@@ -312,6 +325,14 @@ test('TMDB detail captures top 10 unique cast names and prefers TV aggregate cre
     'Cast 1', 'Cast 2', 'Cast 3', 'Cast 4', 'Cast 5',
     'Cast 6', 'Cast 7', 'Cast 8', 'Cast 9', 'Cast 10',
   ]);
+  assert.equal(movie.json.castMembers.length, 10);
+  assert.deepEqual(movie.json.castMembers[0], {
+    id: 1001,
+    name: 'Cast 1',
+    character: 'Role 1',
+    profile: 'https://image.tmdb.org/t/p/w45/cast1.jpg',
+  });
+  assert.ok(movie.json.castMembers.every((m) => m.profile.startsWith('https://image.tmdb.org/t/p/w45/')), 'cast faces use the low-quality w45 profile size');
   assert.deepEqual(detailAppends.find((x) => x.path === '/movie/101'), {
     path: '/movie/101',
     append: 'videos,external_ids,credits',
@@ -320,9 +341,45 @@ test('TMDB detail captures top 10 unique cast names and prefers TV aggregate cre
   const showDetail = await s.get('/api/titles/tmdb-show-a-2024-s201');
   assert.equal(showDetail.status, 200);
   assert.deepEqual(showDetail.json.cast, ['Show Lead', 'Show Second']);
+  assert.deepEqual(showDetail.json.castMembers.map((m) => [m.id, m.name, m.character]), [
+    [2001, 'Show Lead', 'Hero'],
+    [2002, 'Show Second', 'Sidekick'],
+  ]);
   assert.equal(
     detailAppends.find((x) => x.path === '/tv/201')?.append,
     'videos,external_ids,aggregate_credits,credits',
   );
   assert.equal(showDetail.json.episodes.length, 2);
+});
+
+test('person endpoint serves bio and imported filmography, validates ids and caches fresh detail', async () => {
+  const s = new Session(srv.base);
+  const personHits = () => hits.filter((p) => p === '/person/1001').length;
+
+  const person = await s.get('/api/person/1001');
+  assert.equal(person.status, 200);
+  assert.equal(person.json.id, 1001);
+  assert.equal(person.json.name, 'Cast 1');
+  assert.equal(person.json.profile, 'https://image.tmdb.org/t/p/w185/cast1.jpg');
+  assert.equal(person.json.knownForDepartment, 'Acting');
+  assert.deepEqual(person.json.movies.map((i) => [i.title, i.character, i.slug]), [
+    ['TMDB Movie A', 'Role 1', 'tmdb-movie-a-2024-m101'],
+  ]);
+  assert.deepEqual(person.json.series.map((i) => [i.title, i.character]), [['TMDB Show A', 'Lead']]);
+  assert.equal(person.json.filmography.length, 2);
+  assert.equal(personHits(), 1);
+
+  // Fresh detail is served from the persons table without another TMDB call.
+  const again = await s.get('/api/person/1001');
+  assert.equal(again.status, 200);
+  assert.equal(again.json.name, 'Cast 1');
+  assert.equal(personHits(), 1);
+
+  const badId = await s.get('/api/person/abc');
+  assert.equal(badId.status, 400);
+  const zeroId = await s.get('/api/person/0');
+  assert.equal(zeroId.status, 400);
+  const missing = await s.get('/api/person/999999');
+  assert.equal(missing.status, 404);
+  assert.equal(missing.json.error.code, 'not_found');
 });

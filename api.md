@@ -66,7 +66,8 @@ Public `/api` (per-IP limits; errors `{error:{code,message}}`; JSON ≤128 KB):
 | `GET /genres?type=movie\|series\|anime` | Genre counts |
 | `GET /titles?type=&genre=&sort=&q=&page=&perPage=` | Browse (`popular\|rating\|newest\|release\|title`) |
 | `GET /search?q=` | Local + TMDB search, deduped |
-| `GET /titles/:slug`, `/titles/:slug/season/:season` | Detail (cast/seasons/progress/similar); season episodes 0–500 |
+| `GET /titles/:slug`, `/titles/:slug/season/:season` | Detail (cast + `castMembers` id/character/`w45` face, seasons/progress/similar); season episodes 0–500 |
+| `GET /person/:id` | TMDB person (bio, `w185` profile) + imported filmography (`movies`/`series` with character); 400 bad id, 404 unknown, 503 TMDB-off without a cached person |
 | `GET /titles/:slug/sources?season=&episode=&embedProbe=1` | Sources + skipped; `embedProbe=1` adds embed checks |
 | `POST /watchlist/:id`, `GET /list`, `POST /progress`, `DELETE /progress/:id` | Per-browser watchlist/progress |
 | `POST /reports` | Report title/episode/provider |
@@ -77,7 +78,7 @@ Admin (`/api/admin`, bearer): `POST /auth`, `GET /overview`, `GET|POST /provider
 
 ## Routes, tests, layout
 
-Routes: `/` · `/movies` · `/series` · `/anime` · `/search?q=` · `/title/:slug` · `/watch/:slug?season=&episode=` · `/list` · `/admin`. Vanilla JS SPA, no bundler (`npm run build` → `dist/public/`); CSP/headers: [architecture.md](architecture.md).
+Routes: `/` · `/movies` · `/series` · `/anime` · `/search?q=` · `/title/:slug` · `/person/:id` · `/watch/:slug?season=&episode=` · `/list` · `/admin`. Vanilla JS SPA, no bundler (`npm run build` → `dist/public/`); CSP/headers: [architecture.md](architecture.md). Person pages cache their JSON payload (image URLs only, never image bytes) in browser `localStorage` (`rr_person_v1:<id>`, 24 h) for instant paints and revalidate against the server.
 
 `npm test` (`tests/*.test.mjs`): real server on a free port, temp `DATA_DIR`, TMDB off, network stubbed — fully offline. Manual Playwright smokes in `scripts/smoke/` (not in `npm test`).
 

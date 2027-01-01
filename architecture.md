@@ -13,12 +13,12 @@ Node 22.5+ ESM, Express 5, `node:sqlite`; vanilla SPA, no bundler. Dev serves `p
 - `db.js` `node:sqlite` at import, inline migrations; adding `titles.cast_members` clears `detail_synced_at`.
 - `routes/api.js` public API; `routes/admin.js` bearer admin; `catalog.js` home/browse/search/detail/sources, Continue Watching, TMDB sync/import, Stremio resolve.
 - `providers.js` provider CRUD + seeded batches; `resolveSources` (concurrency 6) signs proxy/`manifestProxyUrl`/`directUrl`.
-- `util.js` `ApiError`, `slugify`, strict `toInt`, `mapWithConcurrency`. `tmdb.js` TMDB calls (movie/TV details, credits, find).
+- `util.js` `ApiError`, `slugify`, strict `toInt`, `mapWithConcurrency`. `tmdb.js` TMDB calls (movie/TV details, credits, person filmography, find).
 - `streamcheck.js`, `waf.js`, `dash.js`, `proxy.js`, `stremio-media.js`, `memory.js`, `auth.js`, `art.js` — see [providers.md](providers.md) and [api.md](api.md).
 
 ## Client modules
 
-- `app.js` routes `/`, `/movies`, `/series`, `/anime`, `/search`, `/title/:slug`, `/watch/:slug`, `/list`, `/admin`; admin links open new tab outside the SPA; lazy `admin.js`/`settings.js`.
+- `app.js` routes `/`, `/movies`, `/series`, `/anime`, `/search`, `/title/:slug`, `/person/:id`, `/watch/:slug`, `/list`, `/admin`; admin links open new tab outside the SPA; lazy `admin.js`/`settings.js`. Person views paint from the `rr_person_v1:<id>` localStorage JSON cache (URLs only, no image bytes) and revalidate.
 - `api.js` 30 s timeouts; `withTimeoutSignal` separates caller abort from timeout (caller → `AbortError`). `ui.js` safe-URL `h()`, toasts/modals, `createMenuSelect` (one global menu, `clampMenuLeft`, Escape closes topmost only).
 - `views.js` pages; `swr-cache.js` home/catalog caches; `player.js` `<video>` + lazy hls.js/dash.js + embeds; `prefs.js` `rr_prefs_v1` (in-memory fallback on failed writes); `settings.js`/`stremio.js` addon UI and pure helpers.
 
@@ -34,7 +34,7 @@ Node 22.5+ ESM, Express 5, `node:sqlite`; vanilla SPA, no bundler. Dev serves `p
 - Sync per type (`collections_synced_at:<type>`, `COLLECTIONS_TTL_HOURS`, 5-min failure backoff); `/api/titles` and `/api/genres` ensure their section.
 - No demo catalog (migration purges legacy rows; seed = embeds only).
 - Continue Watching: grouped by title, latest unfinished wins; finished series rolls to next episode (later unfinished preserved; finales/movies drop).
-- Cast: up to 10 names in `titles.cast_members`; preserved across upserts; shown only when non-empty.
+- Cast: up to 10 members in `titles.cast_members` as `{id, name, character, profile_path}` (TMDB person id; legacy name strings serialize id-less); `cast` stays the name list, `castMembers` adds the low-quality `w45` face. Preserved across upserts; shown only when non-empty. Person stubs/details live in `persons` (keyed by TMDB id); `/person/:id` imports up to 100 cast credits (merging the person into each title's cast) so filmography cards resolve to local titles.
 - Episodes: seasons >10 get a focusable inner scroll region capped at 10 rows.
 
 ## Stremio invariants

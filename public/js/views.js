@@ -1,10 +1,10 @@
-import { api, sendProgressBeacon } from './api.js?v=20270101-7';
+import { api, sendProgressBeacon } from './api.js?v=20270101-8';
 // player.js (92 KB) is loaded lazily by the watch view only — see ensurePlayer.
 // Download helpers live in ui.js so syncUnderbar does not need the player module.
 let playerModulePromise = null;
 function loadPlayerModule() {
   if (!playerModulePromise) {
-    playerModulePromise = import('./player.js?v=20270101-7').catch((err) => {
+    playerModulePromise = import('./player.js?v=20270101-8').catch((err) => {
       playerModulePromise = null;
       throw err;
     });
@@ -19,7 +19,7 @@ import {
   toggleFavoriteProvider,
   languageLabel,
   subtitleLanguageSummary,
-} from './prefs.js?v=20270101-7';
+} from './prefs.js?v=20270101-8';
 import {
   h,
   icon,
@@ -40,10 +40,12 @@ import {
   epCode,
   watchHref,
   titleHref,
+  personHref,
+  personInitials,
   resumeTarget,
   watchTargetFor,
   progressLabel,
-} from './ui.js?v=20270101-7';
+} from './ui.js?v=20270101-8';
 import {
   STREMIO_CATALOG_FETCH_CONCURRENCY,
   STREMIO_MAX_CATALOG_ITEMS,
@@ -59,8 +61,8 @@ import {
   planStremioStreams,
   selectStremioCatalogs,
   stremioProviderId,
-} from './stremio.js?v=20270101-7';
-import { createKeyedSwrCache, createSwrCache } from './swr-cache.js?v=20270101-7';
+} from './stremio.js?v=20270101-8';
+import { createKeyedSwrCache, createSwrCache } from './swr-cache.js?v=20270101-8';
 
 /* Home data is identical across returns to `/`; cache the last response so
  * navigating back from a title paints immediately instead of refetching
@@ -1762,6 +1764,85 @@ export function searchView(el, ctx, params = {}) {
 
 const EPISODE_PREVIEW_COUNT = 10;
 
+/** Rich cast (`castMembers` with id/character/low-quality face) with a fallback
+ *  to the legacy name-only `cast` list from older payloads/rows. */
+function normalizeCastMembers(detail) {
+  const rich = Array.isArray(detail?.castMembers) ? detail.castMembers : [];
+  if (rich.length) {
+    return rich
+      .map((m) => ({
+        id: Number.isSafeInteger(Number(m?.id)) && Number(m.id) > 0 ? Number(m.id) : null,
+        name: String(m?.name || '').trim(),
+        character: String(m?.character || '').trim(),
+        profile: typeof m?.profile === 'string' && m.profile ? m.profile : null,
+      }))
+      .filter((m) => m.name);
+  }
+  const names = Array.isArray(detail?.cast) ? detail.cast : [];
+  return names
+    .map((name) => ({ id: null, name: String(name || '').trim(), character: '', profile: null }))
+    .filter((m) => m.name);
+}
+
+function castInitialsEl(name, className = 'cast-initials') {
+  return h('span', { class: className, 'aria-hidden': 'true' }, personInitials(name));
+}
+
+function castCard(member) {
+  const face = member.profile
+    ? h('img', {
+        class: 'cast-img',
+        src: member.profile,
+        alt: '',
+        loading: 'lazy',
+        decoding: 'async',
+        width: 72,
+        height: 72,
+        onerror: (e) => {
+          e.currentTarget.replaceWith(castInitialsEl(member.name));
+        },
+      })
+    : castInitialsEl(member.name);
+  const body = [
+    h('span', { class: 'cast-face' }, face),
+    h('span', { class: 'cast-name' }, member.name),
+    member.character ? h('span', { class: 'cast-character' }, member.character) : null,
+  ];
+  if (member.id) {
+    return h('a', { class: 'cast-card', href: personHref(member.id), 'data-link': '', title: member.name }, body);
+  }
+  return h('div', { class: 'cast-card is-static' }, body);
+}
+
+/* Person payloads are cached in localStorage for instant paints on revisit;
+ * the server DB/TMDB response remains authoritative and revalidates in the
+ * background (painted cache wins only when the refetch fails). */
+const PERSON_CACHE_PREFIX = 'rr_person_v1:';
+const PERSON_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+
+function readPersonCache(id) {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(PERSON_CACHE_PREFIX + id);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || !parsed.person || !Array.isArray(parsed.person.filmography)) return null;
+    if (!Number.isFinite(Number(parsed.at)) || Date.now() - Number(parsed.at) >= PERSON_CACHE_TTL_MS) return null;
+    return parsed.person;
+  } catch {
+    return null;
+  }
+}
+
+function writePersonCache(id, person) {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(PERSON_CACHE_PREFIX + id, JSON.stringify({ at: Date.now(), person }));
+  } catch {
+    /* storage full/blocked: cache is best-effort */
+  }
+}
+
 export function detailView(el, ctx, params = {}) {
   const slug = String(params.slug || '');
   const ac = new AbortController();
@@ -1827,9 +1908,15 @@ function renderDetail(el, ctx, detail, isDisposed, signal = undefined, registerC
   if (detail.status && !['Released', 'Ended', 'Returning Series'].includes(detail.status)) {
     metaBits.push(detail.status);
   }
-  const castNames = (Array.isArray(detail.cast) ? detail.cast : [])
-    .map((name) => String(name || '').trim())
-    .filter(Boolean);
+  const castMembers = normalizeCastMembers(detail);
+  const castSection = castMembers.length
+    ? h(
+        'div',
+        { class: 'detail-cast' },
+        h('span', { class: 'detail-cast-label' }, 'Cast'),
+        h('div', { class: 'cast-list' }, castMembers.map((member) => castCard(member))),
+      )
+    : null;
 
   /* ------------------------------- primary actions ------------------------------- */
 
@@ -1967,14 +2054,7 @@ function renderDetail(el, ctx, detail, isDisposed, signal = undefined, registerC
             )
           : null,
         h('p', { class: 'detail-overview' }, detail.overview || 'No overview yet.'),
-        castNames.length
-          ? h(
-              'p',
-              { class: 'detail-cast' },
-              h('span', { class: 'detail-cast-label' }, 'Cast'),
-              castNames.join(', '),
-            )
-          : null,
+        castSection,
         h(
           'div',
           { class: 'detail-actions' },
@@ -2203,6 +2283,110 @@ function buildSeriesSection(detail, isDisposed, signal = undefined) {
       }
     },
   };
+}
+
+/* ---------------------------------- person ---------------------------------- */
+
+export function personView(el, ctx, params = {}) {
+  const id = String(params.id || '');
+  const ac = new AbortController();
+  let disposed = false;
+  ctx.setSearchInput('');
+  let painted = false;
+  let paintedSig = '';
+  const cached = readPersonCache(id);
+  if (cached) {
+    painted = true;
+    paintedSig = JSON.stringify(cached);
+    ctx.setTitle(cached.name);
+    renderPerson(el, cached);
+  } else {
+    mountKids(el, loadingEl('Loading person…'));
+  }
+
+  (async () => {
+    let person;
+    try {
+      person = await api.person(id, ac.signal);
+    } catch (err) {
+      if (disposed || err?.name === 'AbortError') return;
+      if (painted) return;
+      if (err?.status === 404) {
+        mountKids(el, notFoundEl('Person not found', 'That person is not in the database (yet).'));
+      } else {
+        mountKids(el, errorEl('Could not load this person', err.message, () => ctx.navigate(location.pathname)));
+      }
+      return;
+    }
+    if (disposed) return;
+    writePersonCache(id, person);
+    if (painted && paintedSig === JSON.stringify(person)) return;
+    ctx.setTitle(person.name);
+    renderPerson(el, person);
+  })();
+
+  return () => {
+    disposed = true;
+    ac.abort();
+  };
+}
+
+function renderPerson(el, person) {
+  const metaBits = [];
+  if (person.birthday) {
+    metaBits.push(person.deathday ? `${fmtDate(person.birthday)} – ${fmtDate(person.deathday)}` : `Born ${fmtDate(person.birthday)}`);
+  }
+  if (person.placeOfBirth) metaBits.push(person.placeOfBirth);
+
+  const photo = person.profile
+    ? h('img', {
+        class: 'person-photo-img',
+        src: person.profile,
+        alt: `${person.name} photo`,
+        width: 185,
+        height: 278,
+        loading: 'lazy',
+        decoding: 'async',
+        onerror: (e) => {
+          e.currentTarget.replaceWith(castInitialsEl(person.name, 'person-photo person-initials-lg'));
+        },
+      })
+    : castInitialsEl(person.name, 'person-photo person-initials-lg');
+  const photoWrap = h('div', { class: 'person-photo-wrap' }, photo);
+
+  const head = h(
+    'section',
+    { class: 'person-head' },
+    photoWrap,
+    h(
+      'div',
+      { class: 'person-info' },
+      h(
+        'div',
+        { class: 'person-badges' },
+        person.knownForDepartment ? h('span', { class: 'badge badge-accent' }, person.knownForDepartment) : null,
+      ),
+      h('h1', { class: 'person-name' }, person.name),
+      metaBits.length ? h('div', { class: 'person-meta' }, metaBits.join(' · ')) : null,
+      h('p', { class: 'person-bio' }, person.biography || 'No biography yet.'),
+    ),
+  );
+
+  const filmography = Array.isArray(person.filmography) ? person.filmography : [];
+  const movies = Array.isArray(person.movies) ? person.movies : filmography.filter((i) => i.type === 'movie');
+  const series = Array.isArray(person.series) ? person.series : filmography.filter((i) => i.type === 'series');
+  const filmographyCard = (item) => cardEl(item, { note: item.character ? `as ${item.character}` : '' });
+  const body = h(
+    'div',
+    { class: 'detail-body person-body' },
+    movies.length ? rowSection('Movies', movies, { renderItem: filmographyCard }) : null,
+    series.length ? rowSection('Series', series, { renderItem: filmographyCard }) : null,
+    !movies.length && !series.length
+      ? h('div', { class: 'empty-state' }, h('h2', null, 'No filmography yet'), h('p', null, 'No linked movies or series are in the library for this person.'))
+      : null,
+  );
+
+  mountKids(el, h('div', { class: 'page-person' }, head, body));
 }
 
 /* ---------------------------------- watch ---------------------------------- */

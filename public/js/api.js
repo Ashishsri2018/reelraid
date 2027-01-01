@@ -159,6 +159,7 @@ export const api = {
   titles: (params, signal) => request(`/api/titles${qs(params)}`, { signal }),
   search: (q, signal) => request(`/api/search${qs({ q })}`, { signal }),
   title: (slug, signal) => request(`/api/titles/${encodeURIComponent(slug)}`, { signal }),
+  person: (id, signal) => request(`/api/person/${encodeURIComponent(id)}`, { signal }),
   season: (slug, season, signal) =>
     request(`/api/titles/${encodeURIComponent(slug)}/season/${encodeURIComponent(season)}`, { signal }),
   sources: (slug, params, signal) =>

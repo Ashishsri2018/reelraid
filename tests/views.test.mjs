@@ -337,9 +337,13 @@ test('home Stremio rows reuse custom menus, expand to multiline and hide Load mo
 test('title detail shows cast names and caps long seasons to a scrollable first 10 episodes', () => {
   const detail = views.slice(views.indexOf('export function detailView'), views.indexOf('/* ---------------------------------- watch'));
   assert.match(views, /const EPISODE_PREVIEW_COUNT = 10;/);
-  assert.match(detail, /detail\.cast/);
+  assert.match(views, /function normalizeCastMembers\(detail\)/);
+  assert.match(detail, /normalizeCastMembers\(detail\)/);
   assert.match(detail, /class: 'detail-cast'/);
   assert.match(detail, /class: 'detail-cast-label'/);
+  assert.match(detail, /class: 'cast-list'/);
+  assert.match(views, /class: 'cast-card'/);
+  assert.match(views, /href: personHref\(member\.id\)/);
   assert.match(detail, /const cards = listHost\.querySelectorAll\(':scope > \.ep-card'\);/);
   assert.match(detail, /cards\.length <= EPISODE_PREVIEW_COUNT/);
   assert.match(detail, /cards\[EPISODE_PREVIEW_COUNT - 1\]/);
@@ -359,6 +363,28 @@ test('title detail shows cast names and caps long seasons to a scrollable first 
     'episode list scroll chains to the title page',
   );
   assert.match(css, /\.ep-card\s*\{[^}]*flex:\s*0 0 auto/);
+});
+
+test('person pages route cast faces to a filmography view cached as JSON only (no images) in localStorage', () => {
+  const app = fs.readFileSync(new URL('../public/js/app.js', import.meta.url), 'utf8');
+  const apiJs = fs.readFileSync(new URL('../public/js/api.js', import.meta.url), 'utf8');
+  assert.match(app, /personView,/);
+  assert.match(app, /path\.match\(\/\^\\\/person\\\/\(\[\^\/\]\+\)\$\//);
+  assert.match(views, /export function personView\(el, ctx, params = \{\}\)/);
+  assert.match(views, /api\.person\(id, ac\.signal\)/);
+  assert.match(views, /rowSection\('Movies', movies/);
+  assert.match(views, /rowSection\('Series', series/);
+  assert.match(apiJs, /person: \(id, signal\) => request\(`\/api\/person\/\$\{encodeURIComponent\(id\)\}`/);
+  // localStorage holds the JSON payload (metadata + image URL strings), never image bytes/data URLs.
+  assert.match(views, /PERSON_CACHE_PREFIX = 'rr_person_v1:';/);
+  assert.match(views, /localStorage\.setItem\(PERSON_CACHE_PREFIX \+ id, JSON\.stringify\(\{ at: Date\.now\(\), person \}\)\)/);
+  assert.doesNotMatch(views, /readAsDataURL|toDataURL|canvas\.toBlob/);
+
+  const css = fs.readFileSync(new URL('../public/css/app.css', import.meta.url), 'utf8');
+  assert.match(css, /\.cast-card\s*\{/);
+  assert.match(css, /\.cast-face\s*\{[^}]*border-radius:\s*50%/);
+  assert.match(css, /\.person-photo-wrap\s*\{/);
+  assert.match(css, /\.person-bio\s*\{[^}]*white-space:\s*pre-line/);
 });
 
 test('card removals offer Undo and restore server state before repainting', () => {

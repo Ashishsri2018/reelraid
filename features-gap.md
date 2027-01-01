@@ -5,7 +5,6 @@ Ideas from comparing LibreTV, MoonTVPlus, p-stream, 101movies, AIOStreams, Jelly
 ## P0 — quick wins
 
 - **Rankings page** (S): TMDB-discover browse by genre × year/decade × type with a year filter (today's browse only covers the synced pool).
-- **Person pages** (M): store TMDB person ids (cast is name-only today), add `/person/:id` filmography.
 - **Next Up rail** (S): dedicated rail + discard resumes under 5% (today next-episode folds silently into Continue Watching).
 - **Real recommendations** (S): TMDB `recommendations` + collections rows instead of genre-only similar titles.
 - **Skip intro/outro** (M): per-season manual marks, tail-anchored ending, colored progress band.

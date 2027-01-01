@@ -33,7 +33,7 @@ The full list of settings is in [configuration.md](configuration.md) — most pe
 
 ## What you get
 
-- **Browse** movies, series, and anime — home page with featured picks and rows, genre browsing, search, and title pages with cast, seasons/episodes, and similar titles.
+- **Browse** movies, series, and anime — home page with featured picks and rows, genre browsing, search, and title pages with cast photos/person pages, seasons/episodes, and similar titles.
 - **Play** MP4, HLS, and DASH streams, or provider embeds, in a single player with captions, quality choices, resume, next-episode, and automatic failover to the next working source.
 - **Your lists, per browser** — watchlist and continue-watching are tied to your browser (no accounts). Clearing site data resets them.
 - **Your preferences** — preferred audio language, subtitle language, resolution, and favorite providers, saved in your browser and used to rank sources. You can also let a bad source switch automatically, or be asked first.

@@ -234,6 +234,20 @@ export function titleHref(item) {
   return `/title/${encodeURIComponent(item.slug)}`;
 }
 
+export function personHref(id) {
+  return `/person/${encodeURIComponent(id)}`;
+}
+
+export function personInitials(name) {
+  return String(name || '?')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((w) => w[0].toUpperCase())
+    .join('') || '?';
+}
+
 export function resumeTarget(item) {
   const p = item.progress;
   if (!p) return null;

@@ -63,7 +63,39 @@ function pickTrailer(videos) {
   return youtube[0]?.key || null;
 }
 
-function castNames(raw) {
+function tmdbNumericId(value) {
+  const n = Number(value);
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+function characterOf(person) {
+  // TV aggregate credits carry characters as roles[]; movie/TV credits use `character`.
+  if (Array.isArray(person?.roles) && person.roles.length) {
+    const roles = [...new Set(person.roles.map((r) => String(r?.character || '').trim()).filter(Boolean))];
+    if (roles.length) return roles.join(', ');
+  }
+  return String(person?.character || '').trim();
+}
+
+/** Normalizes one cast entry (legacy name string or rich object) to
+ *  `{id, name, character, profile_path}`; null when there is no usable name. */
+export function normalizeCastMember(entry) {
+  if (typeof entry === 'string') {
+    const name = entry.trim();
+    return name ? { id: null, name, character: '', profile_path: null } : null;
+  }
+  if (!entry || typeof entry !== 'object') return null;
+  const name = String(entry.name || '').trim();
+  if (!name) return null;
+  return {
+    id: tmdbNumericId(entry.id),
+    name,
+    character: String(entry.character || '').trim(),
+    profile_path: entry.profile_path || entry.profile || null,
+  };
+}
+
+function castMembers(raw) {
   const aggregate = Array.isArray(raw?.aggregate_credits?.cast) ? raw.aggregate_credits.cast : [];
   const credits = Array.isArray(raw?.credits?.cast) ? raw.credits.cast : [];
   const source = aggregate.length ? aggregate : credits;
@@ -75,16 +107,75 @@ function castNames(raw) {
       const bo = Number.isFinite(Number(b.person.order)) ? Number(b.person.order) : Number.MAX_SAFE_INTEGER;
       return ao - bo || a.index - b.index;
     });
-  const names = [];
-  const seen = new Set();
+  const members = [];
+  const byKey = new Map();
   for (const { person } of sorted) {
-    const name = String(person.name || '').trim();
-    if (!name || seen.has(name)) continue;
-    seen.add(name);
-    names.push(name);
-    if (names.length >= 10) break;
+    const member = normalizeCastMember({
+      id: person.id,
+      name: person.name,
+      character: characterOf(person),
+      profile_path: person.profile_path || null,
+    });
+    if (!member) continue;
+    const key = member.id !== null ? `id:${member.id}` : `name:${member.name}`;
+    const existing = byKey.get(key);
+    if (existing) {
+      // Dual-role credit for the same person: keep billing order, merge characters/photos.
+      if (member.character && member.character !== existing.character) {
+        existing.character = [existing.character, member.character].filter(Boolean).join(', ');
+      }
+      if (!existing.profile_path && member.profile_path) existing.profile_path = member.profile_path;
+      continue;
+    }
+    byKey.set(key, member);
+    members.push(member);
+    if (members.length >= 10) break;
   }
-  return names;
+  return members;
+}
+
+/** Maps a TMDB person detail payload to the internal person record. */
+export function mapPerson(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const tmdbId = tmdbNumericId(raw.id);
+  const name = String(raw.name || '').trim();
+  if (!tmdbId || !name) return null;
+  return {
+    tmdb_id: tmdbId,
+    name,
+    profile_path: raw.profile_path || null,
+    biography: raw.biography || '',
+    birthday: raw.birthday || null,
+    deathday: raw.deathday || null,
+    place_of_birth: raw.place_of_birth || null,
+    known_for_department: raw.known_for_department || null,
+    imdb_id: raw.imdb_id || raw.external_ids?.imdb_id || null,
+  };
+}
+
+/** Person cast credits as `{type, raw, character}` entries, merging dual-role
+ *  duplicates of the same title (characters joined). Movie credits are
+ *  `movie_credits.cast`, TV credits are `tv_credits.cast`. */
+export function mapPersonCredits(raw) {
+  const byKey = new Map();
+  const add = (item, type) => {
+    if (!item || typeof item !== 'object') return;
+    const tmdbId = tmdbNumericId(item.id);
+    if (!tmdbId) return;
+    const character = String(item.character || '').trim();
+    const key = `${type}:${tmdbId}`;
+    const existing = byKey.get(key);
+    if (existing) {
+      if (character && character !== existing.character) {
+        existing.character = [existing.character, character].filter(Boolean).join(', ');
+      }
+      return;
+    }
+    byKey.set(key, { type, raw: item, character });
+  };
+  for (const item of Array.isArray(raw?.movie_credits?.cast) ? raw.movie_credits.cast : []) add(item, 'movie');
+  for (const item of Array.isArray(raw?.tv_credits?.cast) ? raw.tv_credits.cast : []) add(item, 'series');
+  return [...byKey.values()];
 }
 
 function genreNames(raw) {
@@ -120,6 +211,7 @@ export function mapTmdb(raw, type) {
   const runtime = isMovie
     ? Number(raw.runtime) || null
     : Number(Array.isArray(raw.episode_run_time) ? raw.episode_run_time[0] : 0) || null;
+  const members = castMembers(raw);
 
   return {
     id: `tmdb:${type}:${tmdbId}`,
@@ -136,7 +228,8 @@ export function mapTmdb(raw, type) {
     rating: round1(raw.vote_average),
     votes: Number(raw.vote_count) || 0,
     genres: genreList,
-    cast: castNames(raw),
+    cast: members.map((m) => m.name),
+    castMembers: members,
     poster_path: raw.poster_path || null,
     backdrop_path: raw.backdrop_path || null,
     trailer_key: pickTrailer(raw.videos),
@@ -200,6 +293,8 @@ export const tmdb = {
       append_to_response: type === 'tv' ? 'videos,external_ids,aggregate_credits,credits' : 'videos,external_ids,credits',
     }),
   season: (id, seasonNumber) => request(`/tv/${id}/season/${seasonNumber}`),
+  person: (id) =>
+    request(`/person/${encodeURIComponent(id)}`, { append_to_response: 'movie_credits,tv_credits,external_ids' }),
   /** Resolves an IMDb id (`tt...`) to TMDB movie/tv results. */
   find: (imdbId) =>
     request(`/find/${encodeURIComponent(imdbId)}`, { external_source: 'imdb_id' }),

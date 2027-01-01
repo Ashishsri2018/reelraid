@@ -1,23 +1,24 @@
-import { api } from './api.js?v=20270101-7';
-import { loadPrefs } from './prefs.js?v=20270101-7';
-import { activeStremioAddons, selectStremioCatalogs } from './stremio.js?v=20270101-7';
-import { h, icon, closeAllModals, closeMenuSelects } from './ui.js?v=20270101-7';
+import { api } from './api.js?v=20270101-8';
+import { loadPrefs } from './prefs.js?v=20270101-8';
+import { activeStremioAddons, selectStremioCatalogs } from './stremio.js?v=20270101-8';
+import { h, icon, closeAllModals, closeMenuSelects } from './ui.js?v=20270101-8';
 import {
   homeView,
   browseView,
   searchView,
   detailView,
+  personView,
   watchView,
   listView,
   notFoundView,
-} from './views.js?v=20270101-7';
+} from './views.js?v=20270101-8';
 // Admin (39 KB) and Settings (18 KB) load only when opened — not on every
 // page. Both are pure views/dialogs, so a dynamic import keeps them off the
 // initial bundle without changing behavior.
 let adminModulePromise = null;
 function loadAdminModule() {
   if (!adminModulePromise) {
-    adminModulePromise = import('./admin.js?v=20270101-7').catch((err) => {
+    adminModulePromise = import('./admin.js?v=20270101-8').catch((err) => {
       adminModulePromise = null;
       throw err;
     });
@@ -27,7 +28,7 @@ function loadAdminModule() {
 let settingsModulePromise = null;
 function loadSettingsModule() {
   if (!settingsModulePromise) {
-    settingsModulePromise = import('./settings.js?v=20270101-7').catch((err) => {
+    settingsModulePromise = import('./settings.js?v=20270101-8').catch((err) => {
       settingsModulePromise = null;
       throw err;
     });
@@ -98,6 +99,8 @@ function matchRoute(path) {
   if (path === '/admin') return { view: adminViewLazy, params: {}, title: 'Admin' };
   let m = path.match(/^\/title\/([^/]+)$/);
   if (m) return { view: detailView, params: { slug: m[1] }, title: '' };
+  m = path.match(/^\/person\/([^/]+)$/);
+  if (m) return { view: personView, params: { id: m[1] }, title: 'Person' };
   m = path.match(/^\/watch\/([^/]+)$/);
   if (m) return { view: watchView, params: { slug: m[1] }, title: 'Watch' };
   return { view: notFoundView, params: {}, title: 'Not found' };
