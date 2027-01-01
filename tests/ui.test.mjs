@@ -150,3 +150,18 @@ test('primary buttons, card remove, billboard dots, and player focus stay usable
   assert.match(css, /\.pc-vol:focus-visible::-webkit-slider-thumb/);
   assert.match(css, /\.toast-action\s*\{/);
 });
+
+test('brand mark carries no glow and the short billboard keeps its bleed', () => {
+  const css = fs.readFileSync(new URL('../public/css/app.css', import.meta.url), 'utf8');
+  const markStart = css.indexOf('.brand-mark {');
+  const mark = css.slice(markStart, css.indexOf('.brand-name {', markStart));
+  assert.ok(mark.length > 0);
+  assert.doesNotMatch(mark, /drop-shadow/);
+  assert.doesNotMatch(css, /--accent-glow/);
+  const nameStart = css.indexOf('.brand-name {');
+  assert.match(css.slice(nameStart, nameStart + 400), /background-clip:\s*text/);
+  assert.match(css, /\.billboard-short\s*\{[^}]*height:\s*clamp\(360px, 54vh, 580px\)/);
+  assert.match(css, /\.billboard-short\s*\{[^}]*height:\s*clamp\(380px, 58vh, 540px\)/);
+  const short = css.slice(css.indexOf('.billboard-short {'), css.indexOf('.billboard-short {') + 200);
+  assert.doesNotMatch(short, /margin-top/);
+});

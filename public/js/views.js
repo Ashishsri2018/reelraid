@@ -1,10 +1,10 @@
-import { api, sendProgressBeacon } from './api.js?v=20270101-1';
+import { api, sendProgressBeacon } from './api.js?v=20270101-2';
 // player.js (92 KB) is loaded lazily by the watch view only — see ensurePlayer.
 // Download helpers live in ui.js so syncUnderbar does not need the player module.
 let playerModulePromise = null;
 function loadPlayerModule() {
   if (!playerModulePromise) {
-    playerModulePromise = import('./player.js?v=20270101-1').catch((err) => {
+    playerModulePromise = import('./player.js?v=20270101-2').catch((err) => {
       playerModulePromise = null;
       throw err;
     });
@@ -19,7 +19,7 @@ import {
   toggleFavoriteProvider,
   languageLabel,
   subtitleLanguageSummary,
-} from './prefs.js?v=20270101-1';
+} from './prefs.js?v=20270101-2';
 import {
   h,
   icon,
@@ -43,7 +43,7 @@ import {
   resumeTarget,
   watchTargetFor,
   progressLabel,
-} from './ui.js?v=20270101-1';
+} from './ui.js?v=20270101-2';
 import {
   STREMIO_CATALOG_FETCH_CONCURRENCY,
   STREMIO_MAX_CATALOG_ITEMS,
@@ -59,8 +59,8 @@ import {
   planStremioStreams,
   selectStremioCatalogs,
   stremioProviderId,
-} from './stremio.js?v=20270101-1';
-import { createKeyedSwrCache, createSwrCache } from './swr-cache.js?v=20270101-1';
+} from './stremio.js?v=20270101-2';
+import { createKeyedSwrCache, createSwrCache } from './swr-cache.js?v=20270101-2';
 
 /* Home data is identical across returns to `/`; cache the last response so
  * navigating back from a title paints immediately instead of refetching
@@ -814,9 +814,14 @@ export function homeView(el, ctx) {
       billboardCleanup = null;
     }
     const kids = [];
+    const cont = list.continue || [];
     if (home.billboard?.length) {
       const bb = buildBillboard(home.billboard);
       billboardCleanup = bb.cleanup;
+      // A shorter hero when there is progress to resume puts Continue
+      // Watching in the first viewport without reordering the page (the
+      // billboard's negative margin bleeds it under the sticky topbar).
+      if (cont.length) bb.el.classList.add('billboard-short');
       kids.push(bb.el);
     }
 
@@ -835,7 +840,6 @@ export function homeView(el, ctx) {
       );
     }
 
-    const cont = list.continue || [];
     if (cont.length) {
       const continueNodes = new Map();
       const section = rowSection('Continue Watching', cont, {

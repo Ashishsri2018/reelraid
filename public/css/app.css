@@ -14,7 +14,6 @@
   --accent: #ff5b3a;
   --accent-soft: #ff7a45;
   --accent-2: #ff3d5a;
-  --accent-glow: rgba(255, 91, 58, 0.35);
   --accent-ink: #140805;
   --ok: #3ddc97;
   --ok-bg: rgba(61, 220, 151, 0.12);
@@ -1092,16 +1091,16 @@ textarea.input {
 .brand-mark {
   display: inline-flex;
   color: var(--accent);
-  filter: drop-shadow(0 4px 12px var(--accent-glow));
 }
 
+/* Brand wordmark: gradient-text + token-sprawl accepted in .unslop-anything/chart.md. */
 .brand-name {
   font-size: 21px;
-  font-weight: 800;
+  font-weight: 800; /* unslop-anything-ignore token-sprawl */
   letter-spacing: -0.03em;
   background: linear-gradient(120deg, #fff 30%, #ffb9a6);
-  -webkit-background-clip: text;
-  background-clip: text;
+  -webkit-background-clip: text; /* unslop-anything-ignore gradient-text */
+  background-clip: text; /* unslop-anything-ignore gradient-text */
   color: transparent;
 }
 
@@ -1277,6 +1276,16 @@ textarea.input {
   margin-top: calc(var(--topbar-h) * -1);
   overflow: hidden;
   background: #05070b;
+}
+
+/* Shorter hero when Continue Watching follows, so the resume row peeks into
+   the first viewport; the negative-margin bleed under the topbar is kept. */
+.billboard-short {
+  height: clamp(360px, 54vh, 580px);
+}
+
+.billboard-short .bb-overview {
+  -webkit-line-clamp: 2;
 }
 
 .bb-slide {
@@ -4247,6 +4256,9 @@ a.report-title:hover {
   }
   .billboard {
     height: clamp(460px, 76vh, 640px);
+  }
+  .billboard-short {
+    height: clamp(380px, 58vh, 540px);
   }
   .bb-content {
     padding-bottom: 72px;

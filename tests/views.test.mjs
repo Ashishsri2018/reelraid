@@ -387,3 +387,11 @@ test('router moves focus to main on navigation and opens Settings on request', (
   assert.match(app, /main\.focus\(\{ preventScroll: true \}\)/);
   assert.match(app, /addEventListener\('rr:open-settings'/);
 });
+
+test('billboard shortens when Continue Watching has entries', () => {
+  const paintStart = views.indexOf('function paintDefaultHome');
+  const paint = views.slice(paintStart, views.indexOf("rowSection('Continue Watching'", paintStart));
+  assert.match(paint, /const cont = list\.continue/);
+  assert.match(paint, /if \(cont\.length\) bb\.el\.classList\.add\('billboard-short'\)/);
+  assert.equal([...paint.matchAll(/const cont =/g)].length, 1, 'cont is read once, before the billboard');
+});

@@ -1,39 +1,10 @@
 {
   "version": 1,
   "targets": [
-    "public/js/app.js",
-    "public/js/ui.js",
     "public/js/views.js",
-    "public/js/player.js",
-    "public/js/settings.js",
-    "public/css/app.css",
-    "public/index.html"
+    "public/css/app.css"
   ],
   "items": [
-    {
-      "kind": "file",
-      "value": "public/js/app.js",
-      "file": "public/js/app.js",
-      "line": 1
-    },
-    {
-      "kind": "file",
-      "value": "public/js/ui.js",
-      "file": "public/js/ui.js",
-      "line": 1
-    },
-    {
-      "kind": "handler",
-      "value": "onChange null",
-      "line": 419,
-      "file": "public/js/ui.js"
-    },
-    {
-      "kind": "handler",
-      "value": "onRemove null",
-      "line": 716,
-      "file": "public/js/ui.js"
-    },
     {
       "kind": "file",
       "value": "public/js/views.js",
@@ -43,13 +14,13 @@
     {
       "kind": "link",
       "value": "/",
-      "line": 966,
+      "line": 1028,
       "file": "public/js/views.js"
     },
     {
       "kind": "link",
       "value": "/list",
-      "line": 3919,
+      "line": 3981,
       "file": "public/js/views.js"
     },
     {
@@ -61,74 +32,14 @@
     {
       "kind": "handler",
       "value": "onScreen entries.some",
-      "line": 598,
+      "line": 599,
       "file": "public/js/views.js"
-    },
-    {
-      "kind": "file",
-      "value": "public/js/player.js",
-      "file": "public/js/player.js",
-      "line": 1
-    },
-    {
-      "kind": "handler",
-      "value": "onProgress null",
-      "line": 859,
-      "file": "public/js/player.js"
-    },
-    {
-      "kind": "handler",
-      "value": "onSourceChange null",
-      "line": 860,
-      "file": "public/js/player.js"
-    },
-    {
-      "kind": "handler",
-      "value": "onAllFailed null",
-      "line": 861,
-      "file": "public/js/player.js"
-    },
-    {
-      "kind": "handler",
-      "value": "onEnded null",
-      "line": 862,
-      "file": "public/js/player.js"
-    },
-    {
-      "kind": "file",
-      "value": "public/js/settings.js",
-      "file": "public/js/settings.js",
-      "line": 1
     },
     {
       "kind": "file",
       "value": "public/css/app.css",
       "file": "public/css/app.css",
       "line": 1
-    },
-    {
-      "kind": "file",
-      "value": "public/index.html",
-      "file": "public/index.html",
-      "line": 1
-    },
-    {
-      "kind": "link",
-      "value": "/favicon.svg",
-      "line": 10,
-      "file": "public/index.html"
-    },
-    {
-      "kind": "link",
-      "value": "#view",
-      "line": 21,
-      "file": "public/index.html"
-    },
-    {
-      "kind": "id",
-      "value": "app",
-      "line": 22,
-      "file": "public/index.html"
     }
   ]
 }
